@@ -468,6 +468,10 @@ export class WorkerRuntime {
       await this.#flushWakes(name);
       return;
     }
+    // `agent_settled` clears the session's run flag before it emits the event, and the emit awaits
+    // extension handlers, so a wake can start a new turn before this listener runs. A late settle
+    // must not overwrite that turn's `working` with `waiting`: the worker is busy again.
+    if (live.dispatching || live.session.isStreaming) return;
     await this.roster.update(name, { state: "waiting" });
   }
 
