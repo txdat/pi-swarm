@@ -44,6 +44,18 @@ Inside an interactive Pi session:
 
 Board tools (`post_message`, `read_board`, `swarm_wait`) stay inactive in normal Pi sessions and activate automatically when a swarm starts.
 
+## Relationship to dev-mcp
+
+[`dev-mcp`](https://github.com/txdat/dev-mcp) also hands work to named workers, and the two are not interchangeable. `pi-swarm` runs Pi peers **in this session**: named members share an append-only board, wake each other with `@mention`, fork conversations, and switch models, and the swarm ends with the Pi process. `dev-mcp` runs workers **out of process**, as durable tasks in systemd scopes with sandboxes, spend caps, and flow-backed phases that survive a worker crash or a lost session.
+
+Keep one control plane per session:
+
+- `pi-swarm` for parallel exploration, review, or repair among Pi peers that talk to each other through the board.
+- `dev-mcp` for work that must outlive the session, needs OS isolation or a spend cap, or follows a `flow`.
+- Never nest them. A swarm worker must not own `dev-mcp` tasks, and a `dev-mcp` worker never loads extensions, which its runtime relies on.
+
+A `dev-mcp` session activates its pi orchestrator entry explicitly, with `pi -e <checkout>/extensions/pi/orchestrator/ext/dev-mcp.ts`, and never from the `extensions` list in `~/.pi/agent/settings.json`. A settings entry loads in every Pi session and is inherited by the sessions another host creates in Pi's own process, swarm workers included ([#36](https://github.com/txdat/pi-swarm/issues/36)).
+
 ## Architecture & Development
 
 - Architecture specification: [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html)
