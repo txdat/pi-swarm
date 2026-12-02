@@ -8,6 +8,7 @@ import type {
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getCapabilities } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../board/board-store.ts";
+import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
 import { renderWidget, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
@@ -333,5 +334,10 @@ export const createSwarmExtension = (
 };
 
 export default (pi: ExtensionAPI): void => {
+  // A worker session that loads the host's extensions re-enters this package in the worker's own
+  // cwd, so mounting a coordinator there would nest a swarm inside its own worker. The spawn
+  // context is the one signal every copy of this module reads, and nothing may be registered
+  // before this check: tools, the /swarm command, and the lifecycle hooks all belong to the host.
+  if (isWorkerSpawn()) return;
   createSwarmExtension(pi);
 };
