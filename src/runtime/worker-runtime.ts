@@ -192,6 +192,8 @@ export class WorkerRuntime {
   #live = new Map<string, LiveWorker>();
   /** One reopen per stopped member, so two mentions that arrive together share one session. */
   #reviving = new Map<string, Promise<void>>();
+  /** Set by `shutdown`; no wake, revive, or spawn may start a session after teardown began. */
+  #closed = false;
 
   private constructor(options: WorkerRuntimeOptions, modelRuntime: ModelRuntime, agentDir: string) {
     this.options = options;
@@ -280,6 +282,7 @@ export class WorkerRuntime {
    * session exists and is durable before the brief is dispatched.
    */
   async spawn(input: SpawnWorkerInput): Promise<SpawnedWorker> {
+    if (this.#closed) throw new SwarmError("the swarm is shutting down and cannot spawn a worker");
     const model = this.#resolveModel(input.model);
     await this.roster.add({
       name: input.name,
@@ -431,6 +434,7 @@ export class WorkerRuntime {
 
   /** The `BoardStore` wake handler: queue the posts and hand them to the session when it can take them. */
   async wake(member: string, posts: readonly BoardPost[]): Promise<void> {
+    if (this.#closed) return;
     const live = this.#live.get(member);
     if (live === undefined || live.disposed) await this.#revive(member);
     const target = this.#live.get(member);
@@ -448,6 +452,7 @@ export class WorkerRuntime {
    * mention never disappears silently. Concurrent mentions share the one reopen.
    */
   async #revive(name: string): Promise<void> {
+    if (this.#closed) return;
     const inFlight = this.#reviving.get(name);
     if (inFlight !== undefined) {
       await inFlight;
@@ -521,6 +526,47 @@ export class WorkerRuntime {
       this.#live.delete(name);
       await live.session.abort().catch(() => undefined);
       live.session.dispose();
+    }
+  }
+
+  /**
+   * Tear the whole pool down for a Pi session that is ending: abort every live session, wait for
+   * them together against one deadline, then dispose them whether or not they settled, and persist
+   * every surviving member as `stopped` so the next `session_start` restores them. `parkedOn` is
+   * kept, because that is the point the restored member re-parks at. A session that hangs its abort
+   * is force-disposed at the deadline; Pi exit must never wait on it.
+   */
+  async shutdown(timeoutMs: number): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    const live = [...this.#live.values()];
+    this.#live.clear();
+    const aborts: Promise<void>[] = [];
+    for (const worker of live) {
+      worker.disposed = true;
+      worker.unsubscribe();
+      aborts.push(
+        worker.session.abort().then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await Promise.race([Promise.all(aborts), deadline]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    for (const worker of live) worker.session.dispose();
+    for (const member of this.roster.members()) {
+      if (member.role === "coordinator" || member.state === "killed") continue;
+      // The session is ending and the board is about to close, so a failed write has nowhere to be
+      // reported; losing one `stopped` marker only means the next start re-marks the row.
+      await this.roster.update(member.name, { state: "stopped" }).catch(() => undefined);
     }
   }
 

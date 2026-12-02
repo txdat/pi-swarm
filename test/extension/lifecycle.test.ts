@@ -1,0 +1,396 @@
+import assert from "node:assert/strict";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
+import {
+  boardLine,
+  coordinator,
+  createExtensionHarness,
+  DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  type ExtensionInstance,
+  member,
+  swarmDirFor,
+  toolResult,
+  writeRoster,
+} from "./fixture.ts";
+
+interface StatusRow {
+  name: string;
+  state: string;
+  parkedOn: number | null;
+}
+
+interface StatusResult {
+  title: string | null;
+  members: StatusRow[];
+}
+
+interface RosterView {
+  kind: "roster";
+  members: (StatusRow & { role: string })[];
+}
+
+const status = async (instance: ExtensionInstance): Promise<StatusResult> =>
+  toolResult<StatusResult>(await instance.call("swarm", { action: "status" }));
+
+const rosterRow = async (instance: ExtensionInstance, name: string): Promise<StatusRow> => {
+  const row = (await status(instance)).members.find((entry) => entry.name === name);
+  if (row === undefined) throw new Error(`no roster row for "${name}"`);
+  return row;
+};
+
+const spawn = async (
+  instance: ExtensionInstance,
+  model: string,
+  name = "w1",
+  brief = "work",
+): Promise<void> => {
+  await instance.call("swarm", { action: "add", name, brief, model });
+};
+
+const sorted = (values: readonly string[]): string[] => [...values].sort();
+
+test("a fresh session registers the swarm tool active and the board tools inactive", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+
+  const instance = await harness.start();
+
+  assert.deepEqual(sorted([...instance.tools.keys()]), [
+    "post_message",
+    "read_board",
+    "swarm",
+    "swarm_wait",
+  ]);
+  assert.deepEqual(sorted(instance.activeTools()), ["read", "swarm"]);
+});
+
+test("a successful add activates the three board tools", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+
+  const instance = await harness.start();
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+
+  assert.deepEqual(sorted(instance.activeTools()), [
+    "post_message",
+    "read",
+    "read_board",
+    "swarm",
+    "swarm_wait",
+  ]);
+  const row = await rosterRow(instance, "w1");
+  assert.ok(row.state === "working" || row.state === "waiting");
+});
+
+test("a rejected add leaves the board tools inactive", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+
+  const instance = await harness.start();
+
+  await assert.rejects(
+    () => instance.call("swarm", { action: "add", name: "w1", model: "gone/model" }),
+    /gone\/model/,
+  );
+  assert.deepEqual(sorted(instance.activeTools()), ["read", "swarm"]);
+  assert.equal(
+    (await status(instance)).members.some((entry) => entry.name === "w1"),
+    false,
+  );
+});
+
+test("a restored swarm opens with the board tools active", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const swarmDir = harness.swarmDir;
+  await writeRoster(swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    member("w1", { state: "waiting", parkedOn: 1 }),
+  ]);
+  await writeFile(
+    path.join(swarmDir, "board.jsonl"),
+    `${boardLine({ seq: 1, member: "coordinator", channel: "main", text: "hello" })}\n`,
+  );
+
+  const instance = await harness.start();
+
+  assert.deepEqual(sorted(instance.activeTools()), [
+    "post_message",
+    "read",
+    "read_board",
+    "swarm",
+    "swarm_wait",
+  ]);
+  const posts = toolResult<{ kind: string; posts: { seq: number; text: string }[] }>(
+    await instance.call("read_board", {}),
+  );
+  assert.deepEqual(
+    posts.posts.map((post) => [post.seq, post.text]),
+    [[1, "hello"]],
+  );
+  assert.equal((await rosterRow(instance, "w1")).state, "stopped");
+});
+
+test("a session id cannot read or write outside the swarm directory", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const outsideDir = path.join(harness.agentDir, "escape");
+  const outsideFile = await writeRoster(outsideDir, "kept", [
+    coordinator({ model: harness.modelRef }),
+    member("outside"),
+  ]);
+  const before = await readFile(outsideFile, "utf8");
+
+  const instance = await harness.start({ sessionId: "../escape" });
+  await instance.call("swarm", { action: "title", title: "T" });
+
+  const names = (await status(instance)).members.map((entry) => entry.name);
+  assert.deepEqual(names, ["coordinator"]);
+  const insideFile = path.join(swarmDirFor(harness.agentDir, "../escape"), "roster.json");
+  assert.equal(JSON.parse(await readFile(insideFile, "utf8")).title, "T");
+  assert.equal(await readFile(outsideFile, "utf8"), before);
+});
+
+test("a reload restores the board, the roster, and the stopped transitions", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const first = await harness.start();
+  await spawn(first, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  await first.call("swarm", { action: "title", title: "T" });
+  await first.emit("session_shutdown", { reason: "quit" });
+
+  const second = await harness.start({ sessionId: harness.sessionId });
+
+  const restored = await status(second);
+  assert.equal(restored.title, "T");
+  assert.equal(restored.members.find((entry) => entry.name === "w1")?.state, "stopped");
+  const posts = toolResult<{ posts: { seq: number; text: string }[] }>(
+    await second.call("read_board", {}),
+  );
+  assert.deepEqual(
+    posts.posts.map((post) => [post.seq, post.text]),
+    [[1, "@w1 work"]],
+  );
+  assert.equal(harness.sessionsFor("w1").length, 1);
+  const view = toolResult<RosterView>(await second.call("read_board", { status: true }));
+  assert.equal(view.members.find((entry) => entry.name === "coordinator")?.parkedOn, 1);
+});
+
+test("a mention after a reload revives a stopped worker with its history", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const first = await harness.start();
+  await spawn(first, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  const firstSession = harness.sessionFor("w1");
+  await first.emit("session_shutdown", { reason: "quit" });
+  const second = await harness.start({ sessionId: harness.sessionId });
+
+  harness.respond([fauxAssistantMessage("back on it")]);
+  await second.call("post_message", { text: "@w1 resume the plan" });
+  await waitFor(
+    () => harness.sessionsFor("w1").length,
+    (count) => count === 2,
+    "the revived w1 session",
+  );
+  const revived = harness.sessionFor("w1");
+  await revived.waitForIdle();
+  await waitFor(
+    async () => (await status(second)).members.find((row) => row.name === "w1")?.state,
+    (state) => state === "waiting",
+    "the revived worker to park",
+  );
+
+  assert.equal(revived.sessionFile, firstSession.sessionFile);
+  assert.deepEqual(transcriptText(revived, "user"), [
+    "work",
+    "#2 coordinator in main: @w1 resume the plan",
+  ]);
+  assert.deepEqual(transcriptText(revived, "assistant"), ["acknowledged", "back on it"]);
+  const dispatched = harness.prompts.get("w1") ?? [];
+  assert.equal(dispatched.length, 2);
+  assert.deepEqual(dispatched[1].text, "#2 coordinator in main: @w1 resume the plan");
+  assert.equal(
+    (dispatched[1].options as { expandPromptTemplates?: boolean }).expandPromptTemplates,
+    false,
+  );
+});
+
+test("a corrupt roster is backed up, reported, and replaced by clean state", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await writeRoster(harness.swarmDir, null, [coordinator({ model: harness.modelRef })]);
+  const rosterFile = path.join(harness.swarmDir, "roster.json");
+  await writeFile(rosterFile, "{ not json");
+
+  const instance = await harness.start({ mode: "tui" });
+
+  assert.equal(await readFile(`${rosterFile}.bak`, "utf8"), "{ not json");
+  await assert.rejects(() => stat(rosterFile));
+  assert.equal(instance.uiCalls.notify.length, 1);
+  assert.equal(instance.uiCalls.notify[0][1], "warning");
+  assert.match(instance.uiCalls.notify[0][0], /roster\.json/);
+  assert.deepEqual(
+    (await status(instance)).members.map((entry) => entry.name),
+    ["coordinator"],
+  );
+});
+
+test("a truncated board line is backed up, reported, and ignored", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    member("w1"),
+  ]);
+  const boardFile = path.join(harness.swarmDir, "board.jsonl");
+  const contents = `${boardLine({ seq: 1, member: "coordinator", channel: "main", text: "hello" })}\n{"seq":2,`;
+  await writeFile(boardFile, contents);
+
+  const instance = await harness.start({ mode: "tui" });
+
+  assert.equal(await readFile(`${boardFile}.bak`, "utf8"), contents);
+  const posts = toolResult<{ posts: unknown[] }>(await instance.call("read_board", {}));
+  assert.deepEqual(posts.posts, []);
+  assert.equal(instance.uiCalls.notify.length, 1);
+  assert.match(instance.uiCalls.notify[0][0], /board\.jsonl/);
+  assert.ok(instance.activeTools().includes("read_board"));
+});
+
+test("shutdown disposes workers, persists stopped, clears TUI state, and is idempotent", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start({ mode: "tui" });
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  const session = harness.sessionFor("w1");
+  let aborts = 0;
+  let disposes = 0;
+  const originalAbort = session.abort.bind(session);
+  session.abort = async () => {
+    aborts += 1;
+    return originalAbort();
+  };
+  const originalDispose = session.dispose.bind(session);
+  session.dispose = () => {
+    disposes += 1;
+    originalDispose();
+  };
+
+  await instance.emit("session_before_switch", { reason: "new" });
+  await instance.emit("session_shutdown", { reason: "quit" });
+  await instance.emit("session_shutdown", { reason: "quit" });
+
+  assert.equal(aborts, 1);
+  assert.equal(disposes, 1);
+  const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
+    members: { name: string; state: string }[];
+  };
+  assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
+  assert.deepEqual(instance.uiCalls.setWidget, [["swarm", undefined]]);
+  assert.deepEqual(instance.uiCalls.setStatus, [["swarm", undefined]]);
+});
+
+test("a hung abort is force-disposed within the deadline", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start({ shutdownTimeoutMs: 50 });
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  const session = harness.sessionFor("w1");
+  let disposes = 0;
+  session.abort = () => new Promise<void>(() => undefined);
+  const originalDispose = session.dispose.bind(session);
+  session.dispose = () => {
+    disposes += 1;
+    originalDispose();
+  };
+
+  const startedAt = performance.now();
+  await instance.emit("session_shutdown", { reason: "quit" });
+  const elapsed = performance.now() - startedAt;
+
+  assert.ok(elapsed < 2000, `shutdown took ${elapsed} ms`);
+  assert.equal(disposes, 1);
+  assert.equal(DEFAULT_SHUTDOWN_TIMEOUT_MS, 5000);
+  const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
+    members: { name: string; state: string }[];
+  };
+  assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
+});
+
+test("headless mode makes no UI calls while tools stay operational", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  await writeRoster(harness.swarmDir, null, [coordinator({ model: harness.modelRef })]);
+  await writeFile(path.join(harness.swarmDir, "roster.json"), "{ not json");
+
+  const instance = await harness.start({ mode: "json" });
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  const receipt = toolResult<{ seq: number; warnings: string[] }>(
+    await instance.call("post_message", { text: "hello" }),
+  );
+  const posts = toolResult<{ posts: { seq: number }[] }>(await instance.call("read_board", {}));
+  await instance.emit("session_shutdown", { reason: "quit" });
+
+  assert.equal(receipt.seq, 2);
+  assert.deepEqual(receipt.warnings, []);
+  assert.deepEqual(
+    posts.posts.map((post) => post.seq),
+    [1, 2],
+  );
+  assert.deepEqual(instance.uiCalls.notify, []);
+  assert.deepEqual(instance.uiCalls.setWidget, []);
+  assert.deepEqual(instance.uiCalls.setStatus, []);
+  assert.deepEqual(instance.uiCalls.custom, []);
+  const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
+    members: { name: string; state: string }[];
+  };
+  assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
+});
+
+test("a mention of the parked coordinator sends one wake message", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator please check" })]),
+    fauxAssistantMessage("posted"),
+  ]);
+  const instance = await harness.start();
+
+  await instance.call("swarm_wait", { since: 0 });
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the coordinator wake",
+  );
+  const [wake] = instance.pi.sent;
+  assert.equal(wake.message.customType, "swarm_wake");
+  assert.equal(wake.message.display, true);
+  assert.match(String(wake.message.content), /#2 w1 in main: @coordinator please check/);
+  const posts = (wake.message.details as { posts: Record<string, unknown>[] }).posts;
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].seq, 2);
+  assert.equal(posts[0].member, "w1");
+  assert.equal(posts[0].channel, "main");
+  assert.equal(posts[0].text, "@coordinator please check");
+  assert.deepEqual(posts[0].mentions, ["coordinator"]);
+  assert.equal(typeof posts[0].ts, "string");
+  assert.deepEqual(wake.options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, null);
+});
