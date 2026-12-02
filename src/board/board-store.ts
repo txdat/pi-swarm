@@ -1,3 +1,6 @@
+import { open as openFile, readFile } from "node:fs/promises";
+import path from "node:path";
+
 export type MemberState = "working" | "waiting" | "stopped" | "killed";
 
 export type MemberRole = "coordinator" | "worker" | "monitor";
@@ -67,8 +70,8 @@ export interface WaitInput {
 
 export interface BoardStoreOptions {
   swarmDir: string;
-  members(): readonly BoardMember[];
-  onWake?(member: string, posts: BoardPost[]): void;
+  members: () => readonly BoardMember[];
+  onWake?: (member: string, posts: BoardPost[]) => void;
 }
 
 export class BoardWriteError extends Error {
@@ -78,28 +81,256 @@ export class BoardWriteError extends Error {
   }
 }
 
+const MAIN_CHANNEL = "main";
+const DEFAULT_LIMIT = 20;
+const MENTION = /(?<![A-Za-z0-9_-])@([a-z0-9][a-z0-9_-]*)/g;
+
+interface ParkSubscription {
+  since: number;
+  mentionsOnly: boolean;
+}
+
+const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Append-only shared board for one swarm session. Roster data is read through the injected
+ * provider so that CT-2 stays the only writer of member state; this store owns only the posts,
+ * the board-derived counters and the park subscriptions.
+ *
+ * Authorization is not enforced here: CT-2 owns that matrix, so the caller's member name is taken
+ * as given and a name the provider does not report is treated as a plain worker on "main".
+ */
 export class BoardStore {
-  static async open(_options: BoardStoreOptions): Promise<BoardStore> {
-    throw new Error("not implemented");
+  private readonly swarmDir: string;
+  private readonly boardFile: string;
+  private readonly members: () => readonly BoardMember[];
+  private readonly onWake: ((member: string, posts: BoardPost[]) => void) | undefined;
+
+  #posts: BoardPost[] = [];
+  #nextSeq = 1;
+  #queue: Promise<void> = Promise.resolve();
+  // Board-derived counters live for this store's lifetime only: CT-2 mirrors them into
+  // roster.json, and a restart re-delivers unread posts rather than losing one.
+  #readSeq = new Map<string, number>();
+  #lastPostSeq = new Map<string, number>();
+  // One subscription per member, consumed by the wake it authorizes.
+  #waits = new Map<string, ParkSubscription>();
+
+  private constructor(options: BoardStoreOptions) {
+    this.swarmDir = options.swarmDir;
+    this.boardFile = path.join(options.swarmDir, "board.jsonl");
+    this.members = options.members;
+    this.onWake = options.onWake;
   }
 
-  async postMessage(_input: PostInput): Promise<PostReceipt> {
-    throw new Error("not implemented");
+  static async open(options: BoardStoreOptions): Promise<BoardStore> {
+    const store = new BoardStore(options);
+    await store.#load();
+    return store;
   }
 
-  readBoard(_input: ReadBoardInput): ReadBoardResult {
-    throw new Error("not implemented");
+  async postMessage(input: PostInput): Promise<PostReceipt> {
+    const mentions = [...new Set([...input.text.matchAll(MENTION)].map((match) => match[1]))];
+    const channel = input.channel ?? MAIN_CHANNEL;
+    const appended = this.#queue.then(() =>
+      this.#append({ member: input.member, text: input.text, channel, mentions }),
+    );
+    this.#queue = appended.then(
+      () => undefined,
+      () => undefined,
+    );
+    return appended;
   }
 
-  wait(_input: WaitInput): WaitResult {
-    throw new Error("not implemented");
+  readBoard(input: ReadBoardInput): ReadBoardResult {
+    if (input.status === true) return this.#roster();
+
+    const visible = this.#posts.filter(
+      (post) =>
+        this.#visibleTo(input.member, post.channel) &&
+        (input.channel === undefined || post.channel === input.channel),
+    );
+
+    let posts: BoardPost[];
+    if (input.seqs !== undefined) {
+      const wanted = new Set(input.seqs);
+      posts = visible.filter((post) => wanted.has(post.seq));
+    } else {
+      // The mode slices after visibility, so the recent tail and the since window count visible
+      // posts only; slicing the whole board first would return fewer than limit posts.
+      const limit = input.limit ?? DEFAULT_LIMIT;
+      const since = input.since;
+      if (since !== undefined) {
+        posts = visible.filter((post) => post.seq > since).slice(0, Math.max(limit, 0));
+      } else {
+        posts = limit <= 0 ? [] : visible.slice(-limit);
+      }
+    }
+
+    const highest = posts.at(-1)?.seq;
+    if (highest !== undefined) {
+      this.#readSeq.set(input.member, Math.max(this.#readSeq.get(input.member) ?? 0, highest));
+    }
+    return { kind: "posts", posts };
   }
 
-  unregisterWait(_member: string): void {
-    throw new Error("not implemented");
+  wait(input: WaitInput): WaitResult {
+    const mentionsOnly = input.mentionsOnly ?? true;
+    const unread = this.#posts.filter(
+      (post) =>
+        post.seq > input.since &&
+        this.#visibleTo(input.member, post.channel) &&
+        (!mentionsOnly || this.#mentions(input.member, post)),
+    );
+    if (unread.length > 0) return { status: "unread", posts: unread };
+
+    this.#waits.set(input.member, { since: input.since, mentionsOnly });
+    return { status: "parked", since: input.since, mentionsOnly };
+  }
+
+  unregisterWait(member: string): void {
+    this.#waits.delete(member);
   }
 
   async close(): Promise<void> {
-    throw new Error("not implemented");
+    this.#waits.clear();
+    await this.#queue;
+  }
+
+  async #load(): Promise<void> {
+    // Reading only: open() creates no file and no directory, so a failed first append leaves no
+    // board behind. A malformed line ends the monotonic sequence and is the caller's to back up.
+    let contents: string;
+    try {
+      contents = await readFile(this.boardFile, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+
+    const posts: BoardPost[] = [];
+    contents.split("\n").forEach((line, index) => {
+      if (line.trim() === "") return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch (error) {
+        throw new Error(`malformed board line ${index + 1} in ${this.boardFile}`, { cause: error });
+      }
+      if (typeof (parsed as BoardPost).seq !== "number") {
+        throw new Error(`malformed board line ${index + 1} in ${this.boardFile}: no numeric seq`);
+      }
+      posts.push(parsed as BoardPost);
+    });
+
+    this.#posts = posts;
+    this.#nextSeq = (posts.at(-1)?.seq ?? 0) + 1;
+  }
+
+  async #append(draft: {
+    member: string;
+    text: string;
+    channel: string;
+    mentions: string[];
+  }): Promise<PostReceipt> {
+    // The seq is assigned only after the line is flushed to disk, so a failed append consumes no
+    // seq and wakes nobody, and no waiter can observe a post that is not yet durable.
+    const post: BoardPost = {
+      seq: this.#nextSeq,
+      ts: new Date().toISOString(),
+      member: draft.member,
+      channel: draft.channel,
+      text: draft.text,
+      mentions: draft.mentions,
+    };
+    await this.#appendLine(post);
+
+    this.#nextSeq = post.seq + 1;
+    this.#posts.push(post);
+    this.#lastPostSeq.set(post.member, post.seq);
+
+    const warnings = this.#unresolvedMentions(post.mentions);
+    this.#dispatch(post, warnings);
+    return { seq: post.seq, mentions: post.mentions, warnings };
+  }
+
+  async #appendLine(post: BoardPost): Promise<void> {
+    const line = `${JSON.stringify(post)}\n`;
+    let handle: Awaited<ReturnType<typeof openFile>>;
+    try {
+      handle = await openFile(this.boardFile, "a");
+    } catch (error) {
+      throw new BoardWriteError(`board write failed: ${detail(error)}`, error);
+    }
+    try {
+      await handle.write(line);
+      await handle.sync();
+    } catch (error) {
+      throw new BoardWriteError(`board write failed: ${detail(error)}`, error);
+    } finally {
+      // The line is durable once sync() resolved; a close failure cannot undo that, and throwing
+      // here would report a committed post as failed.
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  #unresolvedMentions(mentions: readonly string[]): string[] {
+    const warnings: string[] = [];
+    for (const mention of mentions) {
+      if (mention === "all") continue;
+      const target = this.#member(mention);
+      if (target === undefined) warnings.push(`unknown mention @${mention}`);
+      else if (target.state === "killed") warnings.push(`killed mention @${mention}`);
+    }
+    return warnings;
+  }
+
+  #dispatch(post: BoardPost, warnings: string[]): void {
+    for (const [name, subscription] of [...this.#waits]) {
+      if (post.seq <= subscription.since) continue;
+      if (!this.#visibleTo(name, post.channel)) continue;
+      if (subscription.mentionsOnly && !this.#mentions(name, post)) continue;
+
+      this.#waits.delete(name);
+      try {
+        this.onWake?.(name, [post]);
+      } catch (error) {
+        // The post is already durable, so a failing handler may not turn it into a failed post.
+        warnings.push(`wake failed for @${name}: ${detail(error)}`);
+      }
+    }
+  }
+
+  #roster(): ReadBoardResult {
+    const members = this.members().map((target) => ({
+      name: target.name,
+      state: target.state,
+      role: target.role,
+      model: target.model,
+      parkedOn: this.#waits.get(target.name)?.since ?? null,
+      readSeq: this.#readSeq.get(target.name) ?? 0,
+      lastPostSeq: this.#lastPostSeq.get(target.name) ?? 0,
+      channels: [...target.channels],
+    }));
+    return {
+      kind: "roster",
+      members,
+      killedCount: members.filter((target) => target.state === "killed").length,
+    };
+  }
+
+  #member(name: string): BoardMember | undefined {
+    return this.members().find((target) => target.name === name);
+  }
+
+  #visibleTo(name: string, channel: string): boolean {
+    const target = this.#member(name);
+    if (target?.role === "monitor") return true;
+    if (channel === MAIN_CHANNEL) return true;
+    return target?.channels.includes(channel) ?? false;
+  }
+
+  #mentions(name: string, post: BoardPost): boolean {
+    return post.mentions.includes(name) || post.mentions.includes("all");
   }
 }
