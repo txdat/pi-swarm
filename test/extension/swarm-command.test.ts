@@ -1,0 +1,410 @@
+import assert from "node:assert/strict";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { resetCapabilitiesCache, setCapabilities, type TUI } from "@earendil-works/pi-tui";
+import type { SwarmPanel } from "../../src/ui/panel.ts";
+import {
+  createExtensionHarness,
+  coordinator,
+  type ExtensionHarness,
+  type ExtensionInstance,
+  member,
+  writeRoster,
+} from "./fixture.ts";
+
+const fakeTui = (): TUI => ({ requestRender: () => undefined }) as unknown as TUI;
+
+const sorted = (values: readonly string[]): string[] => [...values].sort();
+
+const spawn = async (
+  instance: ExtensionInstance,
+  model: string,
+  name: string,
+): Promise<void> => {
+  await instance.call("swarm", { action: "add", name, brief: "work", model });
+};
+
+const buildOverlay = async (
+  instance: ExtensionInstance,
+  done: (result: undefined) => void = () => undefined,
+): Promise<SwarmPanel> => {
+  const call = instance.uiCalls.custom.at(-1);
+  if (call === undefined) throw new Error("no overlay was opened");
+  const factory = call[0] as (
+    tui: TUI,
+    theme: unknown,
+    keybindings: unknown,
+    done: (result: undefined) => void,
+  ) => SwarmPanel;
+  const panel = factory(fakeTui(), {}, {}, done);
+  await panel.refresh();
+  return panel;
+};
+
+const linesWith = (lines: readonly string[], needle: string): string[] =>
+  lines.filter((line) => line.includes(needle));
+
+const sectionAfter = (lines: readonly string[], heading: string): string[] => {
+  const start = lines.findIndex((line) => line.trim() === heading);
+  if (start < 0) throw new Error(`no rendered heading ${JSON.stringify(heading)}`);
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => line.trim() !== "" && !line.startsWith("  "));
+  return end < 0 ? rest : rest.slice(0, end);
+};
+
+const sessionFileWith = async (
+  cwd: string,
+  dir: string,
+  texts: readonly string[],
+): Promise<string> => {
+  await mkdir(dir, { recursive: true });
+  const manager = SessionManager.create(cwd, dir);
+  for (const text of texts) {
+    manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+  }
+  const file = manager.getSessionFile();
+  if (file === undefined) throw new Error("the fixture session has no file");
+  return file;
+};
+
+test("/swarm activates swarm mode in a headless session and stays inert when repeated", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "json" });
+
+  await instance.command("swarm");
+  const active = sorted(instance.activeTools());
+  assert.deepEqual(active, [
+    "post_message",
+    "read",
+    "read_board",
+    "swarm",
+    "swarm_wait",
+  ]);
+  assert.deepEqual(instance.uiCalls.notify, []);
+  assert.deepEqual(instance.uiCalls.setWidget, []);
+  assert.deepEqual(instance.uiCalls.setStatus, []);
+  assert.deepEqual(instance.uiCalls.custom, []);
+
+  await instance.command("swarm");
+  assert.deepEqual(sorted(instance.activeTools()), active);
+  assert.deepEqual(instance.uiCalls.notify, []);
+  assert.deepEqual(instance.uiCalls.setWidget, []);
+  assert.deepEqual(instance.uiCalls.setStatus, []);
+  assert.deepEqual(instance.uiCalls.custom, []);
+});
+
+test("/swarm opens the overlay once the swarm is active in the TUI", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "tui" });
+
+  await instance.command("swarm");
+  assert.equal(instance.uiCalls.custom.length, 0);
+  assert.equal(instance.uiCalls.setWidget.length, 1);
+  assert.equal(instance.uiCalls.setWidget[0][0], "swarm");
+  assert.equal(typeof instance.uiCalls.setWidget[0][1], "function");
+  assert.ok(instance.uiCalls.setStatus.length >= 1);
+  const activeAfterFirst = sorted(instance.activeTools());
+
+  await instance.command("swarm");
+  assert.equal(instance.uiCalls.custom.length, 1);
+  assert.equal(typeof instance.uiCalls.custom[0][0], "function");
+  assert.deepEqual(instance.uiCalls.custom[0][1], { overlay: true });
+  assert.deepEqual(sorted(instance.activeTools()), activeAfterFirst);
+});
+
+test("guidance is injected once after activation", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "json" });
+
+  const before = await instance.emit("before_agent_start", {
+    messageType: "user",
+    prompt: "hello",
+  });
+  assert.equal(before, undefined);
+
+  await instance.command("swarm");
+  const first = (await instance.emit("before_agent_start", {
+    messageType: "user",
+    prompt: "hello",
+  })) as { message?: { customType?: string; content?: unknown; display?: boolean } };
+  assert.equal(first.message?.customType, "swarm_guidance");
+  assert.equal(first.message?.display, false);
+  const content = String(first.message?.content);
+  for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
+    assert.ok(content.includes(name), `${name} missing from ${content}`);
+  }
+
+  const second = await instance.emit("before_agent_start", {
+    messageType: "user",
+    prompt: "hello",
+  });
+  assert.equal(second, undefined);
+});
+
+test("the widget and status mount only for an active swarm in the TUI", async (t) => {
+  const mounted = await createExtensionHarness();
+  t.after(mounted.cleanup);
+  mounted.respond([fauxAssistantMessage("acknowledged")]);
+  const tui = await mounted.start({ mode: "tui" });
+  await spawn(tui, mounted.modelRef, "w1");
+  await mounted.sessionFor("w1").waitForIdle();
+  await tui.call("swarm", { action: "title", title: "Demo" });
+  await tui.call("post_message", { text: "status please" });
+
+  assert.equal(tui.uiCalls.setWidget.length, 1);
+  assert.equal(tui.uiCalls.setWidget[0][0], "swarm");
+  assert.equal(typeof tui.uiCalls.setWidget[0][1], "function");
+  const factory = tui.uiCalls.setWidget[0][1] as (tui: TUI) => SwarmPanel;
+  const panel = factory(fakeTui());
+  await panel.refresh();
+  assert.equal(panel.render(80)[0], "swarm · Demo · 0 working · 1 waiting · #2");
+  assert.deepEqual(tui.uiCalls.setStatus.at(-1), [
+    "swarm",
+    "swarm · Demo · 0 working · 1 waiting · #2",
+  ]);
+  panel.dispose();
+
+  const headless = await createExtensionHarness();
+  t.after(headless.cleanup);
+  headless.respond([fauxAssistantMessage("acknowledged")]);
+  const json = await headless.start({ mode: "json" });
+  await spawn(json, headless.modelRef, "w1");
+  await headless.sessionFor("w1").waitForIdle();
+  assert.deepEqual(json.uiCalls.setWidget, []);
+  assert.deepEqual(json.uiCalls.setStatus, []);
+
+  const idle = await createExtensionHarness();
+  t.after(idle.cleanup);
+  const idleTui = await idle.start({ mode: "tui" });
+  assert.deepEqual(idleTui.uiCalls.setWidget, []);
+  assert.deepEqual(idleTui.uiCalls.setStatus, []);
+
+  const restored = await createExtensionHarness();
+  t.after(restored.cleanup);
+  await writeRoster(restored.swarmDir, "Restored", [
+    coordinator({ model: restored.modelRef }),
+    member("w1", { state: "stopped" }),
+  ]);
+  const restoredTui = await restored.start({ mode: "tui" });
+  assert.equal(restoredTui.uiCalls.setWidget.length, 1);
+  assert.equal(typeof restoredTui.uiCalls.setWidget[0][1], "function");
+  assert.equal(restoredTui.uiCalls.setStatus.length, 1);
+
+  await tui.emit("session_shutdown", { reason: "quit" });
+  assert.deepEqual(tui.uiCalls.setWidget.at(-1), ["swarm", undefined]);
+  assert.deepEqual(tui.uiCalls.setStatus.at(-1), ["swarm", undefined]);
+});
+
+const planFixture = {
+  goal: "Ship DC-4b",
+  threads: [
+    { id: "t1", title: "Pane", outcome: "Pane ships" },
+    { id: "t2", title: "Skill", outcome: "Skill ships" },
+  ],
+  tasks: [
+    { id: "a", title: "Render", thread: "t1", assignee: "w1" },
+    { id: "b", title: "Document", thread: "t2", assignee: "w2" },
+  ],
+};
+
+const spawnTwo = async (
+  harness: ExtensionHarness,
+  instance: ExtensionInstance,
+  title: string,
+): Promise<void> => {
+  harness.respond([fauxAssistantMessage("acknowledged"), fauxAssistantMessage("ready")]);
+  await spawn(instance, harness.modelRef, "w1");
+  await harness.sessionFor("w1").waitForIdle();
+  await spawn(instance, harness.modelRef, "w2");
+  await harness.sessionFor("w2").waitForIdle();
+  await instance.call("swarm", { action: "title", title });
+};
+
+test("the overlay renders a valid plan.json grouped by outcome", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "tui" });
+  await spawnTwo(harness, instance, "Demo");
+  await instance.call("post_message", {
+    text: "Screenshot: /tmp/shot.png | header renders",
+  });
+  await writeFile(
+    path.join(harness.swarmDir, "plan.json"),
+    JSON.stringify(planFixture),
+  );
+  setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+  t.after(() => resetCapabilitiesCache());
+
+  await instance.command("swarm");
+  await instance.command("swarm");
+  const panel = await buildOverlay(instance);
+  const lines = [...panel.render(100)];
+  panel.dispose();
+
+  assert.ok(lines.includes("Swarm: Demo"), lines.join("\n"));
+  assert.ok(lines.includes("Goal: Ship DC-4b"), lines.join("\n"));
+  assert.ok(
+    sectionAfter(lines, "Outcome: Pane ships").some((line) => line.includes("w1")),
+    lines.join("\n"),
+  );
+  assert.ok(
+    sectionAfter(lines, "Outcome: Skill ships").some((line) => line.includes("w2")),
+    lines.join("\n"),
+  );
+  assert.ok(
+    sectionAfter(lines, "Unassigned").some((line) => line.includes("coordinator")),
+    lines.join("\n"),
+  );
+  const feed = lines.filter((line) => line.trim().startsWith("#"));
+  assert.ok(feed.length >= 1, lines.join("\n"));
+  assert.ok(feed.some((line) => line.includes("file:///tmp/shot.png")), lines.join("\n"));
+  assert.ok(lines.join("\n").includes("acknowledged"), lines.join("\n"));
+});
+
+test("the overlay falls back to the flat roster without plan.json", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "tui" });
+  await spawnTwo(harness, instance, "Demo");
+
+  await instance.command("swarm");
+  const panel = await buildOverlay(instance);
+  const lines = [...panel.render(100)];
+  panel.dispose();
+
+  assert.ok(lines.includes("Swarm: Demo"), lines.join("\n"));
+  for (const [name, role, state] of [
+    ["coordinator", "coordinator", "working"],
+    ["w1", "worker", "waiting"],
+    ["w2", "worker", "waiting"],
+  ] as const) {
+    const row = linesWith(lines, name).find(
+      (line) => line.includes(role) && line.includes(state),
+    );
+    assert.ok(row !== undefined, `${name} row missing\n${lines.join("\n")}`);
+  }
+  assert.equal(lines.some((line) => line.startsWith("Goal:")), false, lines.join("\n"));
+  assert.equal(
+    lines.some((line) => line.startsWith("Outcome:")),
+    false,
+    lines.join("\n"),
+  );
+});
+
+test("the overlay falls back to the flat roster when plan.json is malformed", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "tui" });
+  await spawnTwo(harness, instance, "Demo");
+  const planFile = path.join(harness.swarmDir, "plan.json");
+  await writeFile(planFile, "{ not json");
+
+  await instance.command("swarm");
+  const panel = await buildOverlay(instance);
+  const lines = [...panel.render(100)];
+  panel.dispose();
+
+  assert.ok(lines.includes("Swarm: Demo"), lines.join("\n"));
+  for (const name of ["coordinator", "w1", "w2"]) {
+    assert.ok(
+      lines.some((line) => line.includes(name) && line.includes("working")),
+      `${name} row missing\n${lines.join("\n")}`,
+    );
+  }
+  assert.equal(lines.some((line) => line.startsWith("Goal:")), false, lines.join("\n"));
+  assert.equal(
+    lines.some((line) => line.startsWith("Outcome:")),
+    false,
+    lines.join("\n"),
+  );
+  assert.equal(await readFile(planFile, "utf8"), "{ not json");
+});
+
+const restoredSwarm = async (harness: ExtensionHarness): Promise<void> => {
+  const w1File = await sessionFileWith(harness.repo, path.join(harness.base, "w1"), [
+    "m1",
+    "m2",
+    "m3",
+    "m4",
+    "m5",
+    "m6",
+    "m7",
+    "m8",
+  ]);
+  const w2File = await sessionFileWith(harness.repo, path.join(harness.base, "w2"), ["other"]);
+  await writeRoster(harness.swarmDir, "Demo", [
+    coordinator({ model: harness.modelRef }),
+    member("w1", { state: "stopped", sessionFile: w1File }),
+    member("w2", { state: "stopped", sessionFile: w2File }),
+  ]);
+};
+
+test("the transcript preview follows the selection and keeps the last five messages", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await restoredSwarm(harness);
+  const instance = await harness.start({ mode: "tui" });
+  await instance.command("swarm");
+  const panel = await buildOverlay(instance);
+
+  const first = [...panel.render(100)].join("\n");
+  for (const text of ["m4", "m5", "m6", "m7", "m8"]) {
+    assert.ok(first.includes(text), `${text} missing\n${first}`);
+  }
+  assert.equal(first.includes("m3"), false, first);
+  assert.ok(first.indexOf("m8") > first.indexOf("m4"), first);
+
+  panel.selectMember("w2");
+  await panel.refresh();
+  const second = [...panel.render(100)].join("\n");
+  assert.ok(second.includes("other"), second);
+  assert.equal(second.includes("m8"), false, second);
+
+  panel.selectMember("coordinator");
+  await panel.refresh();
+  const third = [...panel.render(100)].join("\n");
+  assert.ok(third.includes("no transcript yet"), third);
+  panel.dispose();
+});
+
+test("the bundled skill documents the plan.json contract", async () => {
+  const text = await readFile(path.resolve("skills/swarm-pane/SKILL.md"), "utf8");
+  assert.match(text, /^---\n[\s\S]*?name: swarm-pane\n/);
+  assert.match(text, /^---\n[\s\S]*?description: .+\n/);
+  for (const field of ["goal", "threads", "tasks"]) {
+    assert.ok(text.includes(field), `${field} missing`);
+  }
+  assert.ok(text.includes("Screenshot: <path> | <caption>"));
+});
+
+test("escape closes the overlay and arrows stay within the roster", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await restoredSwarm(harness);
+  const instance = await harness.start({ mode: "tui" });
+  await instance.command("swarm");
+
+  const doneCalls: (undefined | unknown)[] = [];
+  const panel = await buildOverlay(instance, (result) => doneCalls.push(result));
+
+  panel.handleInput("\u001b[A");
+  const afterUp = [...panel.render(100)].join("\n");
+  assert.ok(afterUp.includes("Preview: w1"), afterUp);
+  assert.equal(doneCalls.length, 0);
+
+  panel.handleInput("\u001b[B");
+  panel.handleInput("\u001b[B");
+  const afterDown = [...panel.render(100)].join("\n");
+  assert.ok(afterDown.includes("Preview: w2"), afterDown);
+  assert.equal(doneCalls.length, 0);
+
+  panel.handleInput("\u001b");
+  assert.deepEqual(doneCalls, [undefined]);
+  panel.dispose();
+});
