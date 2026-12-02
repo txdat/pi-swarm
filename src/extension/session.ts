@@ -7,6 +7,7 @@ import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import { type SessionFactory, WorkerRuntime } from "../runtime/worker-runtime.ts";
 import { WorkspaceManager } from "../workspace/workspace-manager.ts";
+import { StallWatchdog, type WatchdogScheduler } from "./watchdog.ts";
 
 /** The 5 s grace deadline `CT-4` gives a worker session to abort before it is force-disposed. */
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
@@ -40,6 +41,10 @@ export interface SwarmSessionOptions {
   modelRuntime?: ModelRuntime;
   createSession?: SessionFactory;
   workerExtensions?: "load" | "none";
+  /** The stall watchdog's tick interval; defaults to `DEFAULT_WATCHDOG_INTERVAL_MS`. */
+  watchdogIntervalMs?: number;
+  /** The timer seam the watchdog schedules through; defaults to the Node scheduler. */
+  watchdogScheduler?: WatchdogScheduler;
   shutdownTimeoutMs: number;
   /** Report a recovered state file; the host decides whether the user can see it. */
   notify: (message: string, type: "info" | "warning" | "error") => void;
@@ -100,8 +105,9 @@ const openBoard = async (
   swarmDir: string,
   members: () => readonly ReturnType<typeof boardMember>[],
   onWake: (member: string, posts: BoardPost[]) => void,
+  onPost: (post: BoardPost) => void,
 ): Promise<BoardStore> => {
-  const open = () => BoardStore.open({ swarmDir, members, onWake });
+  const open = () => BoardStore.open({ swarmDir, members, onWake, onPost });
   try {
     return await open();
   } catch (error) {
@@ -132,6 +138,8 @@ export class SwarmSession {
   readonly workspace: WorkspaceManager;
   readonly runtime: WorkerRuntime;
   readonly orchestrator: SwarmOrchestrator;
+  /** The stall watchdog; the extension starts and stops it with swarm activation. */
+  readonly watchdog: StallWatchdog;
   /** Whether a swarm was already running when this session opened, which activates its tools. */
   readonly active: boolean;
   readonly #shutdownTimeoutMs: number;
@@ -144,6 +152,7 @@ export class SwarmSession {
     workspace: WorkspaceManager;
     runtime: WorkerRuntime;
     orchestrator: SwarmOrchestrator;
+    watchdog: StallWatchdog;
     active: boolean;
     shutdownTimeoutMs: number;
   }) {
@@ -153,6 +162,7 @@ export class SwarmSession {
     this.workspace = input.workspace;
     this.runtime = input.runtime;
     this.orchestrator = input.orchestrator;
+    this.watchdog = input.watchdog;
     this.active = input.active;
     this.#shutdownTimeoutMs = input.shutdownTimeoutMs;
   }
@@ -170,6 +180,9 @@ export class SwarmSession {
     }
 
     let runtime: WorkerRuntime | undefined;
+    // The watchdog needs the runtime, which needs the board: the board's post observer reaches one
+    // that is created later, the same late binding the runtime and orchestrator callbacks use.
+    let watchdog: StallWatchdog | undefined;
     const board = await openBoard(
       options,
       swarmDir,
@@ -185,6 +198,7 @@ export class SwarmSession {
         if (runtime === undefined) return;
         void runtime.wake(member, posts);
       },
+      (post) => watchdog?.observe(post),
     );
     const workspace = new WorkspaceManager({ swarmDir });
     // The bound tools close over the orchestrator the worker runtime is created before, so the
@@ -210,6 +224,15 @@ export class SwarmSession {
       },
     });
     const workerRuntime = runtime;
+    const stall = new StallWatchdog({
+      members: () => roster.members(),
+      wake: (name, text) => workerRuntime.tickMonitor(name, text),
+      ...(options.watchdogIntervalMs === undefined
+        ? {}
+        : { intervalMs: options.watchdogIntervalMs }),
+      ...(options.watchdogScheduler === undefined ? {} : { scheduler: options.watchdogScheduler }),
+    });
+    watchdog = stall;
     orchestrator = await SwarmOrchestrator.open({
       swarmDir,
       roster,
@@ -243,15 +266,19 @@ export class SwarmSession {
       workspace,
       runtime: workerRuntime,
       orchestrator,
+      watchdog: stall,
       active,
       shutdownTimeoutMs: options.shutdownTimeoutMs,
     });
   }
 
-  /** Dispose the worker pool within the grace deadline, then close the board. Idempotent. */
+  /** Stop the watchdog, dispose the worker pool within the grace deadline, then close the board. */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    // The timer goes first: a tick that started after the runtime's shutdown began would prompt a
+    // disposed session, and Pi must not wait on an interval that no longer has work.
+    this.watchdog.dispose();
     await this.runtime.shutdown(this.#shutdownTimeoutMs);
     await this.board.close();
   }

@@ -228,6 +228,28 @@ export class WorkerRuntime {
    * the roster persisted for a member that was stopped. `undefined` when no file exists, as under
    * `--no-session` or before a session's first message.
    */
+  /**
+   * Deliver a synthetic prompt to a monitor that is parked and idle. Returns `false` when the
+   * member cannot take one now: a worker or a monitor in any state but `waiting` is never prompted,
+   * and a monitor whose turn is streaming, dispatching, or holding queued board wakes is left alone
+   * so a tick never races or merges into a real wake. Two ticks that overlap for the same reason
+   * cannot prompt one monitor twice.
+   */
+  async tickMonitor(name: string, text: string): Promise<boolean> {
+    if (this.#closed) return false;
+    const live = this.#live.get(name);
+    if (live === undefined || live.disposed) return false;
+    if (live.dispatching || live.failing || live.session.isStreaming || live.pending.length > 0) {
+      return false;
+    }
+    const member = this.roster.get(name);
+    if (member === undefined || member.role !== "monitor" || member.state !== "waiting") {
+      return false;
+    }
+    await this.#dispatch(name, text);
+    return true;
+  }
+
   sessionFile(name: string): string | undefined {
     const live = this.#live.get(name);
     if (live !== undefined && !live.disposed) return live.session.sessionFile;

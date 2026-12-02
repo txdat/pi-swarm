@@ -72,6 +72,12 @@ export interface BoardStoreOptions {
   swarmDir: string;
   members: () => readonly BoardMember[];
   onWake?: (member: string, posts: BoardPost[]) => void;
+  /**
+   * One call per durable append, after the member wakes for that post are dispatched. A throw is
+   * reported as a warning on the receipt: the post is already durable, so an observer can never
+   * turn it into a failed post.
+   */
+  onPost?: (post: BoardPost) => void;
 }
 
 export class BoardWriteError extends Error {
@@ -105,6 +111,7 @@ export class BoardStore {
   private readonly boardFile: string;
   private readonly members: () => readonly BoardMember[];
   private readonly onWake: ((member: string, posts: BoardPost[]) => void) | undefined;
+  private readonly onPost: ((post: BoardPost) => void) | undefined;
 
   #posts: BoardPost[] = [];
   #nextSeq = 1;
@@ -121,6 +128,7 @@ export class BoardStore {
     this.boardFile = path.join(options.swarmDir, "board.jsonl");
     this.members = options.members;
     this.onWake = options.onWake;
+    this.onPost = options.onPost;
   }
 
   static async open(options: BoardStoreOptions): Promise<BoardStore> {
@@ -251,6 +259,13 @@ export class BoardStore {
 
     const warnings = this.#unresolvedMentions(post.mentions);
     this.#dispatch(post, warnings);
+    // Observers run after the member wakes for the same post, so a member woken by it is already
+    // busy when an observer asks for a turn, and never after a post that is not on disk.
+    try {
+      this.onPost?.(post);
+    } catch (error) {
+      warnings.push(`post observer failed: ${detail(error)}`);
+    }
     return { seq: post.seq, mentions: post.mentions, warnings };
   }
 

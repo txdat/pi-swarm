@@ -18,6 +18,7 @@ import {
   DEFAULT_SHUTDOWN_TIMEOUT_MS,
   type SwarmExtensionOptions,
 } from "../../src/extension/index.ts";
+import type { WatchdogScheduler } from "../../src/extension/watchdog.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
 import type { SessionRequest } from "../../src/runtime/worker-runtime.ts";
 
@@ -72,6 +73,7 @@ export interface ExtensionHarness {
     mode?: string;
     sessionId?: string;
     shutdownTimeoutMs?: number;
+    watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
   }) => Promise<ExtensionInstance>;
   sessionsFor: (name: string) => AgentSession[];
   sessionFor: (name: string) => AgentSession;
@@ -179,7 +181,12 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
   };
 
   const start = async (
-    startOptions: { mode?: string; sessionId?: string; shutdownTimeoutMs?: number } = {},
+    startOptions: {
+      mode?: string;
+      sessionId?: string;
+      shutdownTimeoutMs?: number;
+      watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
+    } = {},
   ): Promise<ExtensionInstance> => {
     const pi: FakePi = {
       active: ["read"],
@@ -225,6 +232,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       ...(startOptions.shutdownTimeoutMs === undefined
         ? {}
         : { shutdownTimeoutMs: startOptions.shutdownTimeoutMs }),
+      ...(startOptions.watchdog === undefined ? {} : { watchdog: startOptions.watchdog }),
     });
 
     const emit = async (
