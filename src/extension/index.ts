@@ -87,8 +87,6 @@ export const createSwarmExtension = (
   // `/swarm` with no worker yet must not look inactive on the next invocation.
   let active = false;
   let guidancePending = false;
-  /** Where the board stood when the coordinator's current turn began, for its settle park. */
-  let turnStartSeq: number | undefined;
 
   /** The only place an extension UI call is allowed: a terminal host. */
   const notifyTui = (
@@ -290,11 +288,8 @@ export const createSwarmExtension = (
   });
 
   // One activation, one brief: the next turn learns the board contract, then the flag clears so
-  // a later turn is not handed the same instructions again. Every turn also records where the
-  // board stood, because the settle parks the coordinator there: a mention posted during the
-  // turn is then still unread and handed over, never parked behind.
+  // a later turn is not handed the same instructions again.
   pi.on("before_agent_start", async () => {
-    turnStartSeq = session?.coordinatorHead();
     if (!guidancePending) return;
     guidancePending = false;
     return {
@@ -311,11 +306,9 @@ export const createSwarmExtension = (
   // `swarm_wait({ since, mentions_only: false })` keeps its own park point and mentions choice.
   pi.on("agent_settled", async (_event, ctx) => {
     const bound = session;
-    const since = turnStartSeq;
-    turnStartSeq = undefined;
     if (bound === undefined || !active) return;
     try {
-      await bound.parkCoordinator(since ?? bound.coordinatorHead());
+      await bound.parkCoordinator();
     } catch (error) {
       notifyTui(ctx, `pi-swarm: the coordinator could not be parked: ${detail(error)}`, "error");
     }
@@ -333,7 +326,6 @@ export const createSwarmExtension = (
     closed = false;
     active = false;
     guidancePending = false;
-    turnStartSeq = undefined;
     try {
       const bound = await SwarmSession.open({
         agentDir: options.agentDir ?? getAgentDir(),
@@ -399,7 +391,6 @@ export const createSwarmExtension = (
     closed = true;
     active = false;
     guidancePending = false;
-    turnStartSeq = undefined;
     const bound = session;
     session = undefined;
     if (bound !== undefined) await bound.close();

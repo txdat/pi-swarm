@@ -13,8 +13,13 @@ import { StallWatchdog, type WatchdogScheduler } from "./watchdog.ts";
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
 
 const COORDINATOR = "coordinator";
+const MAIN_CHANNEL = "main";
 const SWARM_DIR = "swarm";
 const SAFE_ID = /[^A-Za-z0-9_-]/g;
+
+/** Whether a post names `member`, the board's own `@name` or `@all` rule. */
+const mentions = (post: BoardPost, member: string): boolean =>
+  post.mentions.includes(member) || post.mentions.includes("all");
 
 export interface ModelRef {
   provider: string;
@@ -151,7 +156,6 @@ export class SwarmSession {
   readonly active: boolean;
   readonly #shutdownTimeoutMs: number;
   readonly #listeners: Set<() => void>;
-  readonly #wakeCoordinator: (posts: readonly BoardPost[]) => void;
   #closed = false;
 
   private constructor(input: {
@@ -165,7 +169,6 @@ export class SwarmSession {
     active: boolean;
     shutdownTimeoutMs: number;
     listeners: Set<() => void>;
-    wakeCoordinator: (posts: readonly BoardPost[]) => void;
   }) {
     this.swarmDir = input.swarmDir;
     this.roster = input.roster;
@@ -177,7 +180,6 @@ export class SwarmSession {
     this.active = input.active;
     this.#shutdownTimeoutMs = input.shutdownTimeoutMs;
     this.#listeners = input.listeners;
-    this.#wakeCoordinator = input.wakeCoordinator;
   }
 
   /**
@@ -219,12 +221,20 @@ export class SwarmSession {
     // The watchdog needs the runtime, which needs the board: the board's post observer reaches one
     // that is created later, the same late binding the runtime and orchestrator callbacks use.
     let watchdog: StallWatchdog | undefined;
+    // The highest post seq the coordinator has been handed, so no post reaches it twice. The board
+    // hands a post to a parked member only, so a mention that lands while the coordinator runs with
+    // no park would reach nobody; the post observer below hands that one over and records it, and
+    // the settle's park at the head then sits behind a post already delivered.
+    const coordinatorWake = { deliveredSeq: 0 };
     const board = await openBoard(
       options,
       swarmDir,
       () => roster.members().map(boardMember),
       (member, posts) => {
         if (member === COORDINATOR) {
+          for (const post of posts) {
+            coordinatorWake.deliveredSeq = Math.max(coordinatorWake.deliveredSeq, post.seq);
+          }
           // The board consumed this member's wait before calling us, so one post is one wake; the
           // park point is cleared so the next restore does not re-park behind an answered post.
           void roster.update(COORDINATOR, { parkedOn: null }).catch(() => undefined);
@@ -237,6 +247,14 @@ export class SwarmSession {
       (post) => {
         changed();
         watchdog?.observe(post);
+        if (post.seq <= coordinatorWake.deliveredSeq) return;
+        if (!mentions(post, COORDINATOR)) return;
+        // The board's visibility rule, as the dispatch above applies it: `main` plus the
+        // coordinator's own channels; it can never be a monitor, which sees every channel.
+        const channels = roster.get(COORDINATOR)?.channels ?? [];
+        if (post.channel !== MAIN_CHANNEL && !channels.includes(post.channel)) return;
+        coordinatorWake.deliveredSeq = post.seq;
+        options.wakeCoordinator([post]);
       },
     );
     const workspace = new WorkspaceManager({ swarmDir });
@@ -312,29 +330,21 @@ export class SwarmSession {
       active,
       shutdownTimeoutMs: options.shutdownTimeoutMs,
       listeners,
-      wakeCoordinator: options.wakeCoordinator,
     });
-  }
-
-  /** The seq of the last post the coordinator may see, where a settle parks a turn with no start. */
-  coordinatorHead(): number {
-    return visibleHead(this.board, COORDINATOR);
   }
 
   /**
    * Park the coordinator as the end of its turn does in `agy`, so a later `@mention` wakes it
    * without an explicit `swarm_wait`. A subscription already in place stays as it is, which is
-   * what keeps an explicit `swarm_wait({ since, mentions_only: false })` from being replaced.
+   * what keeps an explicit `swarm_wait({ since, mentions_only: false })` from being replaced. The
+   * park sits at the head the coordinator may see, so no post it was already handed comes back:
+   * a post is handed over exactly once, by the board's dispatch or by the post observer.
    */
-  async parkCoordinator(since: number): Promise<void> {
+  async parkCoordinator(): Promise<void> {
     if (this.#coordinatorParked()) return;
-    const parked = this.board.wait({ member: COORDINATOR, since, mentionsOnly: true });
-    if (parked.status === "unread") {
-      // These mentions landed after the turn began, so nothing handed them over; delivering them
-      // now keeps a post that arrived during the turn from being parked behind.
-      this.#wakeCoordinator(parked.posts);
-      return;
-    }
+    const since = visibleHead(this.board, COORDINATOR);
+    // A wait at the visible head has nothing unread behind it, so it always parks.
+    this.board.wait({ member: COORDINATOR, since, mentionsOnly: true });
     await this.roster.update(COORDINATOR, { parkedOn: since }).catch(() => undefined);
   }
 
