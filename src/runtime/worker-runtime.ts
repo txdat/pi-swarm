@@ -228,6 +228,11 @@ export class WorkerRuntime {
    * the roster persisted for a member that was stopped. `undefined` when no file exists, as under
    * `--no-session` or before a session's first message.
    */
+  /** Not implemented yet: this stub only fixes the boundary the stall watchdog calls. */
+  async tickMonitor(_name: string, _text: string): Promise<boolean> {
+    throw new Error("tickMonitor is not implemented");
+  }
+
   sessionFile(name: string): string | undefined {
     const live = this.#live.get(name);
     if (live !== undefined && !live.disposed) return live.session.sessionFile;

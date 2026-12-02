@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { type AssistantMessage, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { addWorker, awaitRow, createSpawnHarness, idle, row } from "./spawn-fixture.ts";
+
+/** A tick prompt a test can recognize; the watchdog's own text is proven by its unit tests. */
+const TICK_PROMPT = "[tick] watchdog probe";
+
+test("only a live idle monitor takes a synthetic prompt", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  // The monitor's brief turn is held open until the test releases it; an abort of that turn
+  // (teardown, or a failed assertion) settles it too, so cleanup never waits on a held stream.
+  let release: () => void = () => undefined;
+  harness.respond([
+    (_context, options) =>
+      new Promise<AssistantMessage>((resolve) => {
+        const settle = (text: string) => () => resolve(fauxAssistantMessage(text));
+        release = settle("watching");
+        options?.signal?.addEventListener("abort", settle("aborted"), { once: true });
+      }),
+  ]);
+
+  await addWorker(harness, { name: "mon", role: "monitor", brief: "watch the swarm" });
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+
+  const duringBrief = await harness.runtime.tickMonitor("mon", TICK_PROMPT);
+  assert.equal(duringBrief, false);
+  assert.deepEqual(
+    (harness.prompts.get("mon") ?? []).map((entry) => entry.text),
+    ["watch the swarm"],
+  );
+
+  release();
+  await idle(harness, "mon");
+  await awaitRow(harness, "mon", (member) => member.state === "waiting");
+  harness.respond([fauxAssistantMessage("tick handled")]);
+  const parked = await harness.runtime.tickMonitor("mon", TICK_PROMPT);
+  assert.equal(parked, true);
+  const prompts = (harness.prompts.get("mon") ?? []).map((entry) => entry.text);
+  assert.deepEqual(prompts.slice(0, 1), ["watch the swarm"]);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1] !== undefined && prompts[1].startsWith("[tick]"));
+  assert.equal((await row(harness, "mon")).state, "working");
+  await idle(harness, "mon");
+  await awaitRow(harness, "mon", (member) => member.state === "waiting");
+
+  const worker = await harness.runtime.tickMonitor("w1", TICK_PROMPT);
+  assert.equal(worker, false);
+  assert.deepEqual(
+    (harness.prompts.get("w1") ?? []).map((entry) => entry.text),
+    ["work"],
+  );
+
+  await harness.runtime.shutdown(5000);
+  const closed = await harness.runtime.tickMonitor("mon", TICK_PROMPT);
+  assert.equal(closed, false);
+  assert.equal((harness.prompts.get("mon") ?? []).length, 2);
+});
