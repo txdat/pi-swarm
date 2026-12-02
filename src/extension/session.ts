@@ -151,6 +151,7 @@ export class SwarmSession {
   readonly active: boolean;
   readonly #shutdownTimeoutMs: number;
   readonly #listeners: Set<() => void>;
+  readonly #wakeCoordinator: (posts: readonly BoardPost[]) => void;
   #closed = false;
 
   private constructor(input: {
@@ -164,6 +165,7 @@ export class SwarmSession {
     active: boolean;
     shutdownTimeoutMs: number;
     listeners: Set<() => void>;
+    wakeCoordinator: (posts: readonly BoardPost[]) => void;
   }) {
     this.swarmDir = input.swarmDir;
     this.roster = input.roster;
@@ -175,6 +177,7 @@ export class SwarmSession {
     this.active = input.active;
     this.#shutdownTimeoutMs = input.shutdownTimeoutMs;
     this.#listeners = input.listeners;
+    this.#wakeCoordinator = input.wakeCoordinator;
   }
 
   /**
@@ -309,7 +312,41 @@ export class SwarmSession {
       active,
       shutdownTimeoutMs: options.shutdownTimeoutMs,
       listeners,
+      wakeCoordinator: options.wakeCoordinator,
     });
+  }
+
+  /** The seq of the last post the coordinator may see, where a settle parks a turn with no start. */
+  coordinatorHead(): number {
+    return visibleHead(this.board, COORDINATOR);
+  }
+
+  /**
+   * Park the coordinator as the end of its turn does in `agy`, so a later `@mention` wakes it
+   * without an explicit `swarm_wait`. A subscription already in place stays as it is, which is
+   * what keeps an explicit `swarm_wait({ since, mentions_only: false })` from being replaced.
+   */
+  async parkCoordinator(since: number): Promise<void> {
+    if (this.#coordinatorParked()) return;
+    const parked = this.board.wait({ member: COORDINATOR, since, mentionsOnly: true });
+    if (parked.status === "unread") {
+      // These mentions landed after the turn began, so nothing handed them over; delivering them
+      // now keeps a post that arrived during the turn from being parked behind.
+      this.#wakeCoordinator(parked.posts);
+      return;
+    }
+    await this.roster.update(COORDINATOR, { parkedOn: since }).catch(() => undefined);
+  }
+
+  /**
+   * Whether the board holds a park subscription for the coordinator. Its roster view reports the
+   * subscription's `since`, so an explicit wait is visible without reading the store's own map.
+   */
+  #coordinatorParked(): boolean {
+    const status = this.board.readBoard({ member: COORDINATOR, status: true });
+    if (status.kind !== "roster") return false;
+    const row = status.members.find((member) => member.name === COORDINATOR);
+    return row !== undefined && row.parkedOn !== null;
   }
 
   /** Stop the watchdog, dispose the worker pool within the grace deadline, then close the board. */
