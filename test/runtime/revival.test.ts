@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  addWorker,
+  awaitRow,
+  createSpawnHarness,
+  idle,
+  readBoardFile,
+  row,
+  transcriptText,
+  waitFor,
+} from "./spawn-fixture.ts";
+
+/** Dispose every live session and mark the workers stopped, as a reload does. */
+const reload = async (
+  harness: Awaited<ReturnType<typeof createSpawnHarness>>,
+  names: readonly string[],
+): Promise<void> => {
+  await harness.runtime.dispose();
+  for (const name of names) await harness.roster.update(name, { state: "stopped" });
+};
+
+test("a stopped worker revives from its session file with its history and the wake post", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
+    fauxAssistantMessage("the first turn is done"),
+  ]);
+  await addWorker(harness, { name: "w1", brief: "remember the plan" });
+  await idle(harness, "w1");
+  const parked = await awaitRow(
+    harness,
+    "w1",
+    (member) => member.state === "waiting" && member.parkedOn === 1,
+  );
+  const firstSession = harness.sessions.get("w1");
+  assert.ok(firstSession !== undefined);
+  const sessionFile = harness.roster.get("w1")?.sessionFile;
+  assert.ok(typeof sessionFile === "string");
+
+  await reload(harness, ["w1"]);
+  assert.equal((await row(harness, "w1")).state, "stopped");
+  // The park subscription a restored swarm re-registers before the mention arrives.
+  const parkedSince = parked.parkedOn ?? 0;
+  assert.equal(harness.board.wait({ member: "w1", since: parkedSince }).status, "parked");
+
+  harness.respond([fauxAssistantMessage("back on the plan")]);
+  const receipt = await harness.runtime.post("coordinator", "@w1 resume the plan");
+  assert.deepEqual(receipt.warnings, []);
+  const revived = await waitFor(
+    () => harness.sessions.get("w1") !== firstSession,
+    (reopened) => reopened,
+    "the revived session",
+  );
+  assert.ok(revived);
+  const reopened = harness.sessions.get("w1");
+  assert.ok(reopened !== undefined && reopened !== firstSession);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  assert.equal(reopened.sessionFile, sessionFile);
+  // The conversation continues where the stopped session left it (SC-3).
+  assert.deepEqual(transcriptText(reopened, "user"), [
+    "remember the plan",
+    "#2 coordinator in main: @w1 resume the plan",
+  ]);
+  assert.deepEqual(transcriptText(reopened, "assistant"), [
+    "the first turn is done",
+    "back on the plan",
+  ]);
+
+  const dispatched = harness.prompts.get("w1") ?? [];
+  assert.equal(dispatched.length, 1);
+  assert.match(dispatched[0].text, /^#\d+ coordinator in main: @w1 resume the plan$/);
+  assert.equal(
+    (dispatched[0].options as { expandPromptTemplates?: boolean }).expandPromptTemplates,
+    false,
+  );
+  assert.equal((await row(harness, "w1")).parkedOn, null);
+});
+
+test("a mention of a stopped worker that cannot be revived notifies the swarm", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
+    fauxAssistantMessage("parked"),
+  ]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  const parked = await awaitRow(
+    harness,
+    "w1",
+    (member) => member.state === "waiting" && member.parkedOn === 1,
+  );
+
+  await reload(harness, ["w1"]);
+  // The catalogue no longer offers the model this member runs on.
+  await harness.roster.update("w1", { model: "gone/model" });
+  assert.equal(harness.board.wait({ member: "w1", since: parked.parkedOn ?? 0 }).status, "parked");
+
+  await harness.runtime.post("coordinator", "@w1 are you there?");
+  const notice = await waitFor(
+    () => readBoardFile(harness.swarmDir).then((posts) => posts.at(-1)),
+    (post) => post !== undefined && post.text.includes("could not be revived"),
+    "the revival notice",
+  );
+  assert.deepEqual(notice.mentions, ["coordinator"]);
+  assert.match(notice.text, /gone\/model/);
+  assert.equal((await row(harness, "w1")).state, "stopped");
+  assert.equal(harness.sessions.size, 1);
+});
