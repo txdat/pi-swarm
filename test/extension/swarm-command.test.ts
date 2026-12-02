@@ -137,6 +137,68 @@ test("guidance is injected once after activation", async (t) => {
   assert.equal(second, undefined);
 });
 
+test("/swarm <goal> activates swarm mode, queues the brief, and dispatches the goal", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "tui" });
+
+  await instance.command("swarm", "  fix the failing tests  ");
+
+  assert.deepEqual(sorted(instance.activeTools()), [
+    "post_message",
+    "read",
+    "read_board",
+    "swarm",
+    "swarm_wait",
+  ]);
+  assert.deepEqual(instance.pi.sentUser, [
+    { content: "fix the failing tests", options: undefined },
+  ]);
+  assert.deepEqual(instance.uiCalls.custom, []);
+
+  const brief = (await instance.emit("before_agent_start", {
+    messageType: "user",
+    prompt: "fix the failing tests",
+  })) as { message?: { customType?: string } };
+  assert.equal(brief.message?.customType, "swarm_guidance");
+
+  await instance.command("swarm", "report status");
+  assert.deepEqual(
+    instance.pi.sentUser.map((sent) => sent.content),
+    ["fix the failing tests", "report status"],
+  );
+  assert.equal(
+    await instance.emit("before_agent_start", { messageType: "user", prompt: "report status" }),
+    undefined,
+  );
+});
+
+test("/swarm <goal> queues the goal as a follow-up while the session streams", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "json", idle: false });
+
+  await instance.command("swarm", "fix the failing tests");
+
+  assert.deepEqual(instance.pi.sentUser, [
+    { content: "fix the failing tests", options: { deliverAs: "followUp" } },
+  ]);
+});
+
+test("/swarm with no goal activates visibly and dispatches nothing", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "tui" });
+
+  await instance.command("swarm", "   ");
+
+  assert.deepEqual(instance.pi.sentUser, []);
+  assert.equal(instance.uiCalls.notify.length, 1);
+  assert.match(String(instance.uiCalls.notify[0][0]), /swarm mode/i);
+  assert.equal(instance.uiCalls.notify[0][1], "info");
+  assert.equal(instance.uiCalls.custom.length, 0);
+});
+
 test("the widget and status mount only for an active swarm in the TUI", async (t) => {
   const mounted = await createExtensionHarness();
   t.after(mounted.cleanup);

@@ -200,11 +200,19 @@ export const createSwarmExtension = (
     pi.registerTool({ ...swarmWait, defaultActive: false });
   };
 
+  /**
+   * Hand the coordinator the goal `/swarm <goal>` carried. A streaming host queues it as a
+   * follow-up so the goal reaches the turn that is already running instead of being rejected.
+   */
+  const dispatchGoal = (goal: string, ctx: ExtensionContext): void => {
+    pi.sendUserMessage(goal, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+  };
+
   // A command lives for the whole host, while the swarm it targets is bound per session; the
   // handler reads the current binding on each invocation.
   pi.registerCommand("swarm", {
     description: "Activate swarm mode or open the swarm overview",
-    handler: async (_args, ctx) => {
+    handler: async (args, ctx) => {
       const bound = session;
       if (bound === undefined) {
         notifyTui(ctx, "pi-swarm: no swarm session is bound", "error");
@@ -213,6 +221,14 @@ export const createSwarmExtension = (
       if (!active) {
         setActive(ctx, true);
         guidancePending = true;
+        // A goal given at activation is the coordinator's first turn, so swarm mode cannot look
+        // silently entered; an already active swarm keeps its widget and overlay behavior.
+        if (args.trim() !== "") dispatchGoal(args.trim(), ctx);
+        else notifyTui(ctx, "swarm mode is active", "info");
+        return;
+      }
+      if (args.trim() !== "") {
+        dispatchGoal(args.trim(), ctx);
         return;
       }
       if (ctx.mode !== "tui") return;

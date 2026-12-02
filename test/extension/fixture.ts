@@ -37,6 +37,7 @@ export interface FakePi {
   commands: Map<string, RegisteredCommand>;
   handlers: Map<string, Handler[]>;
   sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[];
+  sentUser: { content: unknown; options: Record<string, unknown> | undefined }[];
 }
 
 export interface ExtensionInstance {
@@ -73,6 +74,8 @@ export interface ExtensionHarness {
     mode?: string;
     sessionId?: string;
     shutdownTimeoutMs?: number;
+    /** Whether the host reports itself idle; a streaming host passes `false`. */
+    idle?: boolean;
     watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
   }) => Promise<ExtensionInstance>;
   sessionsFor: (name: string) => AgentSession[];
@@ -93,6 +96,7 @@ const createContext = (
   repo: string,
   sessionId: string,
   ctxModel: unknown,
+  idle: boolean,
 ): {
   ctx: ExtensionContext;
   uiCalls: UiCalls;
@@ -124,7 +128,7 @@ const createContext = (
         provider === model.provider && id === model.id ? model : undefined,
     },
     model,
-    isIdle: () => true,
+    isIdle: () => idle,
   } as unknown as ExtensionContext;
   return { ctx, uiCalls };
 };
@@ -185,6 +189,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       mode?: string;
       sessionId?: string;
       shutdownTimeoutMs?: number;
+      idle?: boolean;
       watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
     } = {},
   ): Promise<ExtensionInstance> => {
@@ -194,6 +199,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       commands: new Map(),
       handlers: new Map(),
       sent: [],
+      sentUser: [],
     };
     const api = {
       on: (event: string, handler: Handler) => {
@@ -217,6 +223,9 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       sendMessage: (message: Record<string, unknown>, sendOptions?: Record<string, unknown>) => {
         pi.sent.push({ message, options: sendOptions });
       },
+      sendUserMessage: (content: unknown, sendOptions?: Record<string, unknown>) => {
+        pi.sentUser.push({ content, options: sendOptions });
+      },
       setModel: async () => true,
       getAllTools: () => [...pi.tools.values()],
     } as unknown as ExtensionAPI;
@@ -226,6 +235,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       repo,
       startOptions.sessionId ?? sessionId,
       model,
+      startOptions.idle ?? true,
     );
     createSwarmExtension(api, {
       ...options,
