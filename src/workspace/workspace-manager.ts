@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
@@ -49,6 +49,16 @@ const within = (container: string, candidate: string): boolean => {
     !relative.startsWith(`..${path.sep}`) &&
     !path.isAbsolute(relative)
   );
+};
+
+/** Whether target exists, whatever its type. */
+const exists = async (target: string): Promise<boolean> => {
+  try {
+    await stat(target);
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 /** Runs Git with an explicit working directory: no shell, no process.cwd(), one argv per command. */
@@ -125,6 +135,10 @@ export class WorkspaceManager {
     }
 
     const repoRoot = await repositoryWithHead(parentCwd, mode);
+    // A retried name finds the workspace of an earlier call here. That workspace is not this
+    // call's to delete when the Git command below fails, so only a target this call creates is
+    // ever removed.
+    const existed = await exists(target);
     await mkdir(container, { recursive: true });
     try {
       if (mode === "share") {
@@ -135,7 +149,7 @@ export class WorkspaceManager {
     } catch (error) {
       // Nothing else will clean this up: the caller creates its roster entry only after prepare
       // succeeds, so a partially created target is removed here.
-      await this.discard(container, repoRoot, mode, target);
+      if (!existed) await this.discard(container, repoRoot, mode, target);
       throw new WorkspaceError(
         `workspace "${mode}" for "${workerName}" could not be created at ${target}: ${reason(error)}`,
         error,

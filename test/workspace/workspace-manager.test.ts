@@ -293,3 +293,23 @@ test("a worker name that escapes its container is rejected before anything is cr
   assert.equal(await exists(path.join(fx.swarmDir, "escape")), false);
   assert.equal(await exists(path.join(fx.base, "abs-clone")), false);
 });
+
+test("a repeated worker name keeps the existing workspace when prepare fails", async (t) => {
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+
+  const shared = await fx.manager.prepare("dup", "share", fx.repo);
+  const cloned = await fx.manager.prepare("dup", "branch", fx.repo);
+  await writeFile(path.join(shared.path, "uncommitted.txt"), "worker work");
+  await writeFile(path.join(cloned.path, "uncommitted.txt"), "worker work");
+
+  await assert.rejects(fx.manager.prepare("dup", "share", fx.repo), WorkspaceError);
+  await assert.rejects(fx.manager.prepare("dup", "branch", fx.repo), WorkspaceError);
+
+  assert.equal(await readText(path.join(shared.path, "uncommitted.txt")), "worker work");
+  assert.equal(await readText(path.join(cloned.path, "uncommitted.txt")), "worker work");
+  assert.deepEqual(
+    (await worktreeEntries(fx.repo)).map((entry) => entry.path).sort(),
+    [fx.repo, shared.path].sort(),
+  );
+});
