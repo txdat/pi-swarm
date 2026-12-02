@@ -6,12 +6,14 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { resetCapabilitiesCache, setCapabilities, type TUI } from "@earendil-works/pi-tui";
 import type { SwarmPanel } from "../../src/ui/panel.ts";
+import { waitFor } from "../runtime/spawn-fixture.ts";
 import {
   coordinator,
   createExtensionHarness,
   type ExtensionHarness,
   type ExtensionInstance,
   member,
+  toolResult,
   writeRoster,
 } from "./fixture.ts";
 
@@ -469,4 +471,130 @@ test("escape closes the overlay and arrows stay within the roster", async (t) =>
   panel.handleInput("\u001b");
   assert.deepEqual(doneCalls, [undefined]);
   panel.dispose();
+});
+
+const deferredTui = (): { tui: TUI; next: () => Promise<void>; count: () => number } => {
+  let resolve: (() => void) | undefined;
+  let count = 0;
+  return {
+    tui: {
+      requestRender: () => {
+        count += 1;
+        const pending = resolve;
+        resolve = undefined;
+        pending?.();
+      },
+    } as unknown as TUI,
+    next: () =>
+      new Promise<void>((done) => {
+        resolve = done;
+      }),
+    count: () => count,
+  };
+};
+
+test("the mounted widget refreshes on board and roster changes without waiting for the interval", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start({ mode: "tui" });
+  await spawn(instance, harness.modelRef, "w1");
+  await harness.sessionFor("w1").waitForIdle();
+
+  const factory = instance.uiCalls.setWidget[0][1] as (tui: TUI) => SwarmPanel;
+  const host = deferredTui();
+  const panel = factory(host.tui);
+  t.after(() => panel.dispose());
+  await panel.refresh();
+  assert.equal(host.count(), 0);
+
+  await instance.call("post_message", { text: "status please" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(instance.uiCalls.setStatus.at(-1), [
+    "swarm",
+    "swarm · untitled · 0 working · 1 waiting · #2",
+  ]);
+  assert.ok(host.count() >= 1);
+
+  const before = host.count();
+  await instance.call("swarm", { action: "title", title: "Demo" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(instance.uiCalls.setStatus.at(-1), [
+    "swarm",
+    "swarm · Demo · 0 working · 1 waiting · #2",
+  ]);
+  assert.ok(host.count() > before);
+});
+
+test("alt+s opens the overlay only for an active swarm in the TUI", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start({ mode: "tui" });
+  await spawn(instance, harness.modelRef, "w1");
+  await harness.sessionFor("w1").waitForIdle();
+
+  const shortcut = instance.pi.shortcuts.get("alt+s");
+  assert.ok(shortcut !== undefined, "alt+s is not registered");
+  assert.ok((shortcut.description ?? "") !== "");
+
+  await instance.shortcut("alt+s");
+  assert.equal(instance.uiCalls.custom.length, 1);
+  assert.equal(typeof instance.uiCalls.custom[0][0], "function");
+  assert.deepEqual(instance.uiCalls.custom[0][1], { overlay: true });
+
+  const inactive = await createExtensionHarness();
+  t.after(inactive.cleanup);
+  const inactiveTui = await inactive.start({ mode: "tui" });
+  await inactiveTui.shortcut("alt+s");
+  assert.deepEqual(inactiveTui.uiCalls.custom, []);
+  assert.deepEqual(inactiveTui.uiCalls.setWidget, []);
+  assert.deepEqual(inactiveTui.uiCalls.setStatus, []);
+  assert.deepEqual(inactiveTui.uiCalls.notify, []);
+
+  const headless = await createExtensionHarness();
+  t.after(headless.cleanup);
+  headless.respond([fauxAssistantMessage("acknowledged")]);
+  const json = await headless.start({ mode: "json" });
+  await spawn(json, headless.modelRef, "w1");
+  await headless.sessionFor("w1").waitForIdle();
+  await json.shortcut("alt+s");
+  assert.deepEqual(json.uiCalls.custom, []);
+
+  await instance.emit("session_shutdown", { reason: "quit" });
+  await instance.shortcut("alt+s");
+  assert.equal(instance.uiCalls.custom.length, 1);
+});
+
+test("k in the overlay kills the selected worker after a confirmation", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start({ mode: "tui" });
+  await spawn(instance, harness.modelRef, "w1");
+  await harness.sessionFor("w1").waitForIdle();
+  await instance.command("swarm");
+  const panel = await buildOverlay(instance);
+  t.after(() => panel.dispose());
+
+  panel.handleInput("k");
+  assert.ok([...panel.render(100)].join("\n").includes("Kill w1?"));
+
+  panel.handleInput("y");
+  const lines = await waitFor(
+    () => panel.render(100).join("\n"),
+    (text) => text.includes("killed w1"),
+    "the kill notice",
+    5000,
+  );
+  assert.ok(lines.includes("killed w1"), lines);
+
+  const status = toolResult<{ members: { name: string; state: string }[] }>(
+    await instance.call("swarm", { action: "status" }),
+  );
+  assert.equal(
+    status.members.find((row) => row.name === "w1")?.state,
+    "killed",
+    JSON.stringify(status),
+  );
 });
