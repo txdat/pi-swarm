@@ -118,7 +118,9 @@ test("a spawn persists a working member and its brief before the first request",
 });
 
 test("spawn latency keeps its p95 under the 250 ms budget", async (t) => {
-  const harness = await createSpawnHarness();
+  // The measurement spawns 20 workers at once, so the swarm raises the live-worker cap above them;
+  // a spawn refused by the cap would have no first request to measure.
+  const harness = await createSpawnHarness({ maxLiveWorkers: 20 });
   t.after(harness.cleanup);
 
   const latencies: number[] = [];
