@@ -7,7 +7,7 @@ import {
   type SwarmPanelSource,
   type SwarmSnapshot,
 } from "./overview.ts";
-import { type PlanView, readPlan } from "./plan.ts";
+import type { PlanView } from "./plan.ts";
 
 export interface SwarmPanelOptions {
   /** The compact widget draws one summary line; the overlay draws the full overview. */
@@ -17,12 +17,18 @@ export interface SwarmPanelOptions {
   onStatus?: (text: string) => void;
   hyperlinks?: boolean;
   intervalMs?: number;
+  /** Kill one member and answer with the notice the overlay shows; the overlay's `k` action. */
+  onKill?: (name: string) => Promise<string>;
 }
+
+const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /**
  * The live view behind both the compact widget and the `/swarm` overlay: it reads the plan file
  * and the selected member's transcript on a fixed interval, then asks the host TUI to redraw.
- * Worker posts happen in other sessions, so a timer is the one refresh source that sees them.
+ * The compact widget reads neither file, so its tick costs only the in-memory roster and board
+ * reads; worker posts happen in other sessions, so the source's change signal and the timer are
+ * the two refresh sources that see them.
  */
 export class SwarmPanel implements Component {
   readonly #source: SwarmPanelSource;
@@ -34,6 +40,11 @@ export class SwarmPanel implements Component {
   #transcriptFor: string | null = null;
   #transcriptKey: string | undefined;
   #selected: string | null;
+  #pendingKill: string | null = null;
+  #notice: string | null = null;
+  #unwatch: (() => void) | undefined;
+  #refreshing = false;
+  #again = false;
   #disposed = false;
 
   constructor(source: SwarmPanelSource, options: SwarmPanelOptions) {
@@ -42,26 +53,45 @@ export class SwarmPanel implements Component {
     const members = source.members();
     this.#selected =
       members.find((member) => member.role !== "coordinator")?.name ?? members[0]?.name ?? null;
-    const timer = setInterval(() => this.#tick(), options.intervalMs ?? 1000);
+    this.#unwatch = source.watch?.(() => this.#schedule());
+    const timer = setInterval(() => this.#schedule(), options.intervalMs ?? 1000);
     timer.unref?.();
     this.#timer = timer;
   }
 
-  #tick(): void {
+  /**
+   * One refresh at a time: a signal that arrives while a refresh runs marks one follow-up instead
+   * of stacking a second read over the first, so a burst of roster writes costs one redraw.
+   */
+  #schedule(): void {
     if (this.#disposed) return;
-    void this.refresh().then(() => {
-      if (!this.#disposed) this.#options.tui.requestRender();
+    if (this.#refreshing) {
+      this.#again = true;
+      return;
+    }
+    this.#refreshing = true;
+    void this.refresh().finally(() => {
+      this.#refreshing = false;
+      if (this.#disposed) return;
+      this.#options.tui.requestRender();
+      if (this.#again) {
+        this.#again = false;
+        this.#schedule();
+      }
     });
   }
 
   async refresh(): Promise<void> {
     if (this.#disposed) return;
     const selected = this.#selected;
-    const plan = await readPlan(this.#source.planFile);
+    // The compact widget draws neither the plan nor the transcript, so a tick must not read them.
+    const plan = this.#options.compact ? null : await this.#source.plan();
     if (this.#disposed) return;
     const posts = this.#source.posts(20);
-    await this.#refreshTranscript(selected);
-    if (this.#disposed) return;
+    if (!this.#options.compact) {
+      await this.#refreshTranscript(selected);
+      if (this.#disposed) return;
+    }
     this.#plan = plan;
     this.#posts = posts;
     this.#options.onStatus?.(renderWidget(this.#snapshot())[0] ?? "");
@@ -109,9 +139,16 @@ export class SwarmPanel implements Component {
   render(_width: number): readonly string[] {
     const snapshot = this.#snapshot();
     if (this.#options.compact) return renderWidget(snapshot);
-    return renderOverview(snapshot, {
-      hyperlinks: this.#options.hyperlinks ?? getCapabilities().hyperlinks,
-    });
+    const lines = [
+      ...renderOverview(snapshot, {
+        hyperlinks: this.#options.hyperlinks ?? getCapabilities().hyperlinks,
+      }),
+    ];
+    if (this.#pendingKill !== null) {
+      lines.push(`Kill ${this.#pendingKill}? press y to confirm, any other key to cancel`);
+    }
+    if (this.#notice !== null) lines.push(this.#notice);
+    return lines;
   }
 
   selectMember(name: string): void {
@@ -120,10 +157,32 @@ export class SwarmPanel implements Component {
     this.#transcript = [];
     this.#transcriptFor = null;
     this.#transcriptKey = undefined;
-    this.#tick();
+    this.#schedule();
   }
 
   handleInput(data: string): void {
+    // A pending question owns the keyboard, so Escape cancels the kill instead of closing the
+    // overlay: a user cannot dismiss the panel by reflex while a kill is armed.
+    if (this.#pendingKill !== null) {
+      const name = this.#pendingKill;
+      this.#pendingKill = null;
+      if (data === "y") {
+        void this.#kill(name);
+        return;
+      }
+      this.#notice = null;
+      this.#options.tui.requestRender();
+      return;
+    }
+    if (data === "k") {
+      this.#armKill();
+      return;
+    }
+    if (data === "r") {
+      this.#notice = null;
+      this.#schedule();
+      return;
+    }
     if (matchesKey(data, "escape")) {
       this.#options.done?.(undefined);
       return;
@@ -145,11 +204,41 @@ export class SwarmPanel implements Component {
     if (next !== current && member !== undefined) this.selectMember(member.name);
   }
 
+  /** Arm the confirmation for the selected member; a coordinator is never a kill target. */
+  #armKill(): void {
+    const member = this.#source.members().find((entry) => entry.name === this.#selected);
+    if (member === undefined || member.role === "coordinator") {
+      this.#notice = "no worker to kill";
+      this.#options.tui.requestRender();
+      return;
+    }
+    this.#pendingKill = member.name;
+    this.#notice = null;
+    this.#options.tui.requestRender();
+  }
+
+  async #kill(name: string): Promise<void> {
+    const onKill = this.#options.onKill;
+    if (onKill === undefined) {
+      this.#notice = "kill is unavailable";
+    } else {
+      try {
+        this.#notice = await onKill(name);
+      } catch (error) {
+        this.#notice = `kill failed: ${detail(error)}`;
+      }
+    }
+    if (this.#disposed) return;
+    this.#schedule();
+  }
+
   /** There is no cached rendering to drop: `render` reads the snapshot on every draw. */
   invalidate(): void {}
 
   dispose(): void {
     this.#disposed = true;
+    this.#unwatch?.();
+    this.#unwatch = undefined;
     if (this.#timer !== undefined) clearInterval(this.#timer);
   }
 }

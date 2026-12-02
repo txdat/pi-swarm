@@ -11,8 +11,14 @@ export interface SwarmPanelSource {
   title(): string | null;
   members(): readonly RosterMember[];
   posts(limit: number): readonly BoardPost[];
-  planFile: string;
+  /** The `<swarmDir>/plan.json` view; read only where the overview draws it. */
+  plan(): Promise<PlanView | null>;
   transcriptFile(member: string): string | undefined;
+  /**
+   * One call per board post and committed roster write. `SwarmPanel` refreshes on each call and
+   * unsubscribes by invoking the returned function, so a disposed panel is never redrawn.
+   */
+  watch?(listener: () => void): () => void;
   baseDir: string;
 }
 

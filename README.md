@@ -40,7 +40,11 @@ Inside an interactive Pi session:
 ```text
 /swarm <goal>     # Activate swarm mode and coordinate workers
 /swarm            # Open the live Swarm Overview overlay when active
+alt+s             # Open the same overlay while a swarm is active
 ```
+
+In the overlay, `up`/`down` move the selection, `k` asks to kill the selected worker (`y` confirms,
+any other key cancels), `r` refreshes, and `escape` closes it.
 
 Board tools (`post_message`, `read_board`, `swarm_wait`) stay inactive in normal Pi sessions and activate automatically when a swarm starts.
 

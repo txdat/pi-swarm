@@ -46,6 +46,11 @@ export interface AddMemberInput {
 export interface RosterStoreOptions {
   swarmDir: string;
   coordinatorModel?: string | null;
+  /**
+   * Called after a mutation is durable and applied in memory, never before. A throw is swallowed:
+   * the roster is already written, so an observer cannot turn it into a failed mutation.
+   */
+  onChange?: () => void;
 }
 
 const COORDINATOR = "coordinator";
@@ -228,14 +233,16 @@ export class RosterStore {
   #members: RosterMember[] = [];
   #queue: Promise<void> = Promise.resolve();
   #temporaries = 0;
+  #onChange: (() => void) | undefined;
 
-  private constructor(swarmDir: string) {
+  private constructor(swarmDir: string, onChange: (() => void) | undefined) {
     this.swarmDir = swarmDir;
     this.rosterFile = path.join(swarmDir, "roster.json");
+    this.#onChange = onChange;
   }
 
   static async open(options: RosterStoreOptions): Promise<RosterStore> {
-    const store = new RosterStore(options.swarmDir);
+    const store = new RosterStore(options.swarmDir, options.onChange);
     await store.#load(options.coordinatorModel ?? null);
     return store;
   }
@@ -422,6 +429,11 @@ export class RosterStore {
       await this.#write(draft);
       this.#title = draft.title;
       this.#members = draft.members;
+      try {
+        this.#onChange?.();
+      } catch {
+        // The roster is durable; an observer failure must not report the mutation as failed.
+      }
       return result;
     });
     this.#queue = run.then(

@@ -35,6 +35,10 @@ export interface FakePi {
   active: string[];
   tools: Map<string, ToolDefinition>;
   commands: Map<string, RegisteredCommand>;
+  shortcuts: Map<
+    string,
+    { description?: string; handler: (ctx: ExtensionContext) => Promise<void> | void }
+  >;
   handlers: Map<string, Handler[]>;
   sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[];
   sentUser: { content: unknown; options: Record<string, unknown> | undefined }[];
@@ -48,6 +52,7 @@ export interface ExtensionInstance {
   activeTools(): string[];
   call(name: string, params: unknown): Promise<{ content: { type: string; text: string }[] }>;
   command(name: string, args?: string): Promise<void>;
+  shortcut(name: string): Promise<void>;
   emit(
     event: "session_start" | "session_before_switch" | "session_shutdown" | "before_agent_start",
     payload: Record<string, unknown>,
@@ -197,6 +202,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       active: ["read"],
       tools: new Map(),
       commands: new Map(),
+      shortcuts: new Map(),
       handlers: new Map(),
       sent: [],
       sentUser: [],
@@ -217,6 +223,12 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       },
       registerCommand: (name: string, command: RegisteredCommand) => {
         pi.commands.set(name, command);
+      },
+      registerShortcut: (
+        name: string,
+        options: { description?: string; handler: (ctx: ExtensionContext) => Promise<void> | void },
+      ) => {
+        pi.shortcuts.set(name, options);
       },
       getActiveTools: () => [...pi.active],
       setActiveTools: (names: string[]) => setActive(pi, names),
@@ -284,6 +296,11 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
         const command = pi.commands.get(name);
         if (command === undefined) throw new Error(`command "${name}" is not registered`);
         await command.handler(args, ctx as unknown as ExtensionCommandContext);
+      },
+      shortcut: async (name: string) => {
+        const shortcut = pi.shortcuts.get(name);
+        if (shortcut === undefined) throw new Error(`shortcut "${name}" is not registered`);
+        await shortcut.handler(ctx);
       },
       emit,
     };
