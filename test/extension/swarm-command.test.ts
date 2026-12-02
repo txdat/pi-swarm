@@ -7,8 +7,8 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { resetCapabilitiesCache, setCapabilities, type TUI } from "@earendil-works/pi-tui";
 import type { SwarmPanel } from "../../src/ui/panel.ts";
 import {
-  createExtensionHarness,
   coordinator,
+  createExtensionHarness,
   type ExtensionHarness,
   type ExtensionInstance,
   member,
@@ -19,11 +19,7 @@ const fakeTui = (): TUI => ({ requestRender: () => undefined }) as unknown as TU
 
 const sorted = (values: readonly string[]): string[] => [...values].sort();
 
-const spawn = async (
-  instance: ExtensionInstance,
-  model: string,
-  name: string,
-): Promise<void> => {
+const spawn = async (instance: ExtensionInstance, model: string, name: string): Promise<void> => {
   await instance.call("swarm", { action: "add", name, brief: "work", model });
 };
 
@@ -77,13 +73,7 @@ test("/swarm activates swarm mode in a headless session and stays inert when rep
 
   await instance.command("swarm");
   const active = sorted(instance.activeTools());
-  assert.deepEqual(active, [
-    "post_message",
-    "read",
-    "read_board",
-    "swarm",
-    "swarm_wait",
-  ]);
+  assert.deepEqual(active, ["post_message", "read", "read_board", "swarm", "swarm_wait"]);
   assert.deepEqual(instance.uiCalls.notify, []);
   assert.deepEqual(instance.uiCalls.setWidget, []);
   assert.deepEqual(instance.uiCalls.setStatus, []);
@@ -234,10 +224,7 @@ test("the overlay renders a valid plan.json grouped by outcome", async (t) => {
   await instance.call("post_message", {
     text: "Screenshot: /tmp/shot.png | header renders",
   });
-  await writeFile(
-    path.join(harness.swarmDir, "plan.json"),
-    JSON.stringify(planFixture),
-  );
+  await writeFile(path.join(harness.swarmDir, "plan.json"), JSON.stringify(planFixture));
   setCapabilities({ images: null, trueColor: false, hyperlinks: true });
   t.after(() => resetCapabilitiesCache());
 
@@ -263,7 +250,10 @@ test("the overlay renders a valid plan.json grouped by outcome", async (t) => {
   );
   const feed = lines.filter((line) => line.trim().startsWith("#"));
   assert.ok(feed.length >= 1, lines.join("\n"));
-  assert.ok(feed.some((line) => line.includes("file:///tmp/shot.png")), lines.join("\n"));
+  assert.ok(
+    feed.some((line) => line.includes("file:///tmp/shot.png")),
+    lines.join("\n"),
+  );
   assert.ok(lines.join("\n").includes("acknowledged"), lines.join("\n"));
 });
 
@@ -284,12 +274,14 @@ test("the overlay falls back to the flat roster without plan.json", async (t) =>
     ["w1", "worker", "waiting"],
     ["w2", "worker", "waiting"],
   ] as const) {
-    const row = linesWith(lines, name).find(
-      (line) => line.includes(role) && line.includes(state),
-    );
+    const row = linesWith(lines, name).find((line) => line.includes(role) && line.includes(state));
     assert.ok(row !== undefined, `${name} row missing\n${lines.join("\n")}`);
   }
-  assert.equal(lines.some((line) => line.startsWith("Goal:")), false, lines.join("\n"));
+  assert.equal(
+    lines.some((line) => line.startsWith("Goal:")),
+    false,
+    lines.join("\n"),
+  );
   assert.equal(
     lines.some((line) => line.startsWith("Outcome:")),
     false,
@@ -311,13 +303,21 @@ test("the overlay falls back to the flat roster when plan.json is malformed", as
   panel.dispose();
 
   assert.ok(lines.includes("Swarm: Demo"), lines.join("\n"));
-  for (const name of ["coordinator", "w1", "w2"]) {
+  for (const [name, state] of [
+    ["coordinator", "working"],
+    ["w1", "waiting"],
+    ["w2", "waiting"],
+  ] as const) {
     assert.ok(
-      lines.some((line) => line.includes(name) && line.includes("working")),
+      lines.some((line) => line.includes(name) && line.includes(state)),
       `${name} row missing\n${lines.join("\n")}`,
     );
   }
-  assert.equal(lines.some((line) => line.startsWith("Goal:")), false, lines.join("\n"));
+  assert.equal(
+    lines.some((line) => line.startsWith("Goal:")),
+    false,
+    lines.join("\n"),
+  );
   assert.equal(
     lines.some((line) => line.startsWith("Outcome:")),
     false,
