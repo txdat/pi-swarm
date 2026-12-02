@@ -1,0 +1,315 @@
+import assert from "node:assert/strict";
+import { chmod, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import {
+  WorkspaceError,
+  WorkspaceManager,
+  type WorkspaceRecord,
+} from "../../src/workspace/workspace-manager.ts";
+import {
+  createWorkspaceFixture,
+  exists,
+  git,
+  head,
+  listDir,
+  readText,
+  removeTree,
+  worktreeEntries,
+} from "./fixture.ts";
+
+const recordWith = (over: Partial<WorkspaceRecord>): WorkspaceRecord => ({
+  mode: "branch",
+  path: "",
+  managed: true,
+  cleanupPending: false,
+  repoRoot: null,
+  ...over,
+});
+
+test("inherit returns the parent directory verbatim and cleanup is a no-op", async (t) => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "pi-swarm-inherit-")));
+  t.after(() => removeTree(base));
+  const parentDir = path.join(base, "parent");
+  await mkdir(parentDir);
+  await writeFile(path.join(parentDir, "keep.txt"), "x");
+  const swarmDir = path.join(base, "swarm");
+  const manager = new WorkspaceManager({ swarmDir });
+
+  const record = await manager.prepare("w1", "inherit", parentDir);
+  assert.deepEqual(record, {
+    mode: "inherit",
+    path: parentDir,
+    managed: false,
+    cleanupPending: false,
+    repoRoot: null,
+  });
+  assert.equal(record.path, parentDir);
+  assert.equal(await exists(swarmDir), false);
+
+  assert.deepEqual(await manager.cleanup("w1", record), { status: "noop" });
+  assert.equal(await readText(path.join(parentDir, "keep.txt")), "x");
+  assert.equal(await exists(swarmDir), false);
+});
+
+test("share creates detached worktrees that isolate the parent and siblings", async (t) => {
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+
+  const a = await fx.manager.prepare("a", "share", fx.repo);
+  const b = await fx.manager.prepare("b", "share", fx.repo);
+
+  assert.equal(a.path, path.join(fx.swarmDir, "worktrees", "a"));
+  assert.equal(b.path, path.join(fx.swarmDir, "worktrees", "b"));
+  for (const record of [a, b]) {
+    assert.deepEqual(
+      {
+        mode: record.mode,
+        managed: record.managed,
+        repoRoot: record.repoRoot,
+        cleanupPending: record.cleanupPending,
+      },
+      { mode: "share", managed: true, repoRoot: fx.repo, cleanupPending: false },
+    );
+  }
+
+  await Promise.all([
+    writeFile(path.join(a.path, "file.txt"), "a"),
+    writeFile(path.join(a.path, "new-a.txt"), "a"),
+    writeFile(path.join(b.path, "file.txt"), "b"),
+  ]);
+
+  const entries = await worktreeEntries(fx.repo);
+  assert.deepEqual(entries.map((entry) => entry.path).sort(), [fx.repo, a.path, b.path].sort());
+  for (const workspace of [a.path, b.path]) {
+    const entry = entries.find((candidate) => candidate.path === workspace);
+    assert.ok(entry, `no worktree entry for ${workspace}`);
+    assert.equal(entry.detached, true);
+    assert.equal(entry.branch, undefined);
+    assert.equal(entry.head, fx.head);
+  }
+  assert.equal(await head(a.path), fx.head);
+  assert.equal(await head(b.path), fx.head);
+  assert.equal(await readText(path.join(fx.repo, "file.txt")), "base");
+  assert.equal(await readText(path.join(a.path, "file.txt")), "a");
+  assert.equal(await readText(path.join(b.path, "file.txt")), "b");
+  assert.equal(await exists(path.join(b.path, "new-a.txt")), false);
+});
+
+test("branch clones a repository isolated from the parent and siblings", async (t) => {
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+
+  const s = await fx.manager.prepare("s", "share", fx.repo);
+  const c = await fx.manager.prepare("c", "branch", fx.repo);
+
+  assert.equal(c.path, path.join(fx.swarmDir, "clones", "c"));
+  assert.deepEqual(
+    { mode: c.mode, managed: c.managed, repoRoot: c.repoRoot, cleanupPending: c.cleanupPending },
+    { mode: "branch", managed: true, repoRoot: fx.repo, cleanupPending: false },
+  );
+  assert.equal(await head(c.path), fx.head);
+
+  await Promise.all([
+    writeFile(path.join(c.path, "file.txt"), "c"),
+    writeFile(path.join(c.path, "new-c.txt"), "c"),
+    writeFile(path.join(s.path, "file.txt"), "s"),
+  ]);
+  await git(c.path, ["add", "-A"]);
+  await git(c.path, ["commit", "--quiet", "-m", "worker c"]);
+
+  const cloneHead = await head(c.path);
+  assert.equal(await git(c.path, ["log", "-1", "--format=%s"]), "worker c");
+  assert.equal(await git(c.path, ["rev-parse", `${cloneHead}^`]), fx.head);
+  assert.equal(await head(fx.repo), fx.head);
+  assert.equal(await readText(path.join(fx.repo, "file.txt")), "base");
+  assert.equal(await exists(path.join(fx.repo, "new-c.txt")), false);
+  assert.equal(await readText(path.join(s.path, "file.txt")), "s");
+  assert.equal(await exists(path.join(s.path, "new-c.txt")), false);
+});
+
+test("a non-git directory rejects both managed modes and creates nothing", async (t) => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "pi-swarm-nongit-")));
+  t.after(() => removeTree(base));
+  const dir = path.join(base, "plain");
+  await mkdir(dir);
+  await writeFile(path.join(dir, "note.txt"), "note");
+  const swarmDir = path.join(base, "swarm");
+  const manager = new WorkspaceManager({ swarmDir });
+
+  const notGit = { name: "WorkspaceError", message: /Git repository[\s\S]*inherit/ };
+  await assert.rejects(manager.prepare("s", "share", dir), notGit);
+  await assert.rejects(manager.prepare("b", "branch", dir), notGit);
+  assert.equal(await exists(swarmDir), false);
+  assert.deepEqual(await listDir(dir), ["note.txt"]);
+});
+
+test("an unborn HEAD rejects both managed modes and leaves no worktree", async (t) => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "pi-swarm-unborn-")));
+  t.after(() => removeTree(base));
+  const repo = path.join(base, "empty");
+  await mkdir(repo);
+  await git(repo, ["init", "--quiet", "--initial-branch=main"]);
+  const swarmDir = path.join(base, "swarm");
+  const manager = new WorkspaceManager({ swarmDir });
+
+  const noCommit = { name: "WorkspaceError", message: /commit[\s\S]*inherit/ };
+  await assert.rejects(manager.prepare("s", "share", repo), noCommit);
+  await assert.rejects(manager.prepare("b", "branch", repo), noCommit);
+  assert.equal(await exists(swarmDir), false);
+  assert.deepEqual(
+    (await worktreeEntries(repo)).map((entry) => entry.path),
+    [repo],
+  );
+});
+
+test("share cleanup removes the worktree, its registration, and uncommitted state", async (t) => {
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+
+  const a = await fx.manager.prepare("a", "share", fx.repo);
+  const b = await fx.manager.prepare("b", "share", fx.repo);
+  await writeFile(path.join(a.path, "uncommitted.txt"), "dirty");
+
+  assert.deepEqual(await fx.manager.cleanup("a", a), { status: "cleaned" });
+  assert.deepEqual(
+    (await worktreeEntries(fx.repo)).map((entry) => entry.path).sort(),
+    [fx.repo, b.path].sort(),
+  );
+
+  assert.deepEqual(await fx.manager.cleanup("b", b), { status: "cleaned" });
+  assert.deepEqual(
+    (await worktreeEntries(fx.repo)).map((entry) => entry.path),
+    [fx.repo],
+  );
+  assert.equal(await exists(path.join(fx.swarmDir, "worktrees", "a")), false);
+  assert.equal(await exists(path.join(fx.swarmDir, "worktrees", "b")), false);
+  assert.equal(await head(fx.repo), fx.head);
+  assert.equal(await readText(path.join(fx.repo, "file.txt")), "base");
+});
+
+test("branch cleanup removes the clone and leaves the repository alone", async (t) => {
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+
+  const c = await fx.manager.prepare("c", "branch", fx.repo);
+  await writeFile(path.join(c.path, "scratch.txt"), "scratch");
+
+  assert.deepEqual(await fx.manager.cleanup("c", c), { status: "cleaned" });
+  assert.equal(await exists(c.path), false);
+  assert.equal(await head(fx.repo), fx.head);
+  assert.equal(await readText(path.join(fx.repo, "file.txt")), "base");
+});
+
+test("cleanup refuses every path it does not own", async (t) => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "pi-swarm-refuse-")));
+  t.after(() => removeTree(base));
+  const swarmDir = path.join(base, "swarm");
+  await mkdir(path.join(swarmDir, "worktrees", "keep"), { recursive: true });
+  await mkdir(path.join(swarmDir, "clones", "keep"), { recursive: true });
+  await writeFile(path.join(swarmDir, "worktrees", "keep", "keep.txt"), "keep");
+  await writeFile(path.join(swarmDir, "clones", "keep", "keep.txt"), "keep");
+  const outside = path.join(base, "outside");
+  await mkdir(outside);
+  await writeFile(path.join(outside, "secret.txt"), "secret");
+  const manager = new WorkspaceManager({ swarmDir });
+
+  const records = [
+    recordWith({ mode: "inherit", managed: false, path: outside }),
+    recordWith({ path: outside }),
+    recordWith({ path: path.join(swarmDir, "..", "outside") }),
+    recordWith({ path: path.join(swarmDir, "worktrees", "keep") }),
+    recordWith({ mode: "share", path: path.join(swarmDir, "worktrees"), repoRoot: base }),
+  ];
+  for (const record of records) {
+    assert.deepEqual(await manager.cleanup("w", record), { status: "noop" });
+  }
+
+  assert.equal(await readText(path.join(outside, "secret.txt")), "secret");
+  assert.equal(await readText(path.join(swarmDir, "worktrees", "keep", "keep.txt")), "keep");
+  assert.equal(await readText(path.join(swarmDir, "clones", "keep", "keep.txt")), "keep");
+  assert.deepEqual(await listDir(swarmDir), ["clones", "worktrees"]);
+});
+
+test("a failed clone removal returns cleanup_pending with a warning", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("root removes a read-only directory, so the removal cannot fail");
+    return;
+  }
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+
+  const stuck = await fx.manager.prepare("stuck", "branch", fx.repo);
+  await writeFile(path.join(stuck.path, "keep.txt"), "keep");
+  await chmod(stuck.path, 0o500);
+  try {
+    const result = await fx.manager.cleanup("stuck", stuck);
+    assert.equal(result.status, "cleanup_pending");
+    const warning = result.status === "cleanup_pending" ? result.warning : "";
+    assert.match(warning, /stuck/);
+    assert.ok(warning.includes(stuck.path), `warning does not name ${stuck.path}: ${warning}`);
+  } finally {
+    await chmod(stuck.path, 0o700);
+  }
+
+  assert.equal(await readText(path.join(stuck.path, "keep.txt")), "keep");
+});
+
+test("a failed worktree removal returns cleanup_pending with a warning", async (t) => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "pi-swarm-pending-")));
+  t.after(() => removeTree(base));
+  const swarmDir = path.join(base, "swarm");
+  const gone = path.join(swarmDir, "worktrees", "gone");
+  await mkdir(gone, { recursive: true });
+  await writeFile(path.join(gone, "keep.txt"), "keep");
+  const notRepo = path.join(base, "not-a-repo");
+  await mkdir(notRepo);
+  const manager = new WorkspaceManager({ swarmDir });
+
+  const result = await manager.cleanup(
+    "gone",
+    recordWith({ mode: "share", path: gone, repoRoot: notRepo }),
+  );
+
+  assert.equal(result.status, "cleanup_pending");
+  const warning = result.status === "cleanup_pending" ? result.warning : "";
+  assert.match(warning, /gone/);
+  assert.ok(warning.includes(gone), `warning does not name ${gone}: ${warning}`);
+  assert.equal(await readText(path.join(gone, "keep.txt")), "keep");
+});
+
+test("a worker name that escapes its container is rejected before anything is created", async (t) => {
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+
+  await assert.rejects(fx.manager.prepare("../escape", "share", fx.repo), WorkspaceError);
+  await assert.rejects(
+    fx.manager.prepare(path.join(fx.base, "abs-clone"), "branch", fx.repo),
+    (error: unknown) => error instanceof WorkspaceError && error.message.includes("abs-clone"),
+  );
+
+  assert.equal(await exists(fx.swarmDir), false);
+  assert.equal(await exists(path.join(fx.swarmDir, "escape")), false);
+  assert.equal(await exists(path.join(fx.base, "abs-clone")), false);
+});
+
+test("a repeated worker name keeps the existing workspace when prepare fails", async (t) => {
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+
+  const shared = await fx.manager.prepare("dup", "share", fx.repo);
+  const cloned = await fx.manager.prepare("dup", "branch", fx.repo);
+  await writeFile(path.join(shared.path, "uncommitted.txt"), "worker work");
+  await writeFile(path.join(cloned.path, "uncommitted.txt"), "worker work");
+
+  await assert.rejects(fx.manager.prepare("dup", "share", fx.repo), WorkspaceError);
+  await assert.rejects(fx.manager.prepare("dup", "branch", fx.repo), WorkspaceError);
+
+  assert.equal(await readText(path.join(shared.path, "uncommitted.txt")), "worker work");
+  assert.equal(await readText(path.join(cloned.path, "uncommitted.txt")), "worker work");
+  assert.deepEqual(
+    (await worktreeEntries(fx.repo)).map((entry) => entry.path).sort(),
+    [fx.repo, shared.path].sort(),
+  );
+});
