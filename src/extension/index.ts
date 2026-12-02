@@ -1,3 +1,4 @@
+import path from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -5,9 +6,12 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getCapabilities } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../board/board-store.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
+import { renderWidget, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
+import { SwarmPanel } from "../ui/panel.ts";
 import { DEFAULT_SHUTDOWN_TIMEOUT_MS, SwarmSession } from "./session.ts";
 
 export { DEFAULT_SHUTDOWN_TIMEOUT_MS };
@@ -15,6 +19,15 @@ export { DEFAULT_SHUTDOWN_TIMEOUT_MS };
 const COORDINATOR = "coordinator";
 const WIDGET_KEY = "swarm";
 const STATUS_KEY = "swarm";
+
+/** The one-turn brief `/swarm` hands the coordinator before it plans any work. */
+const COORDINATOR_GUIDANCE = [
+  "Swarm mode is active.",
+  "Start work with the `swarm` tool: `add` a named worker with a brief, or use `fork`, `tasks`,",
+  "`channels`, `role`, `models`, `model`, `kill`, and `title` to manage them.",
+  "Coordinate through the shared board: `post_message` to post, `read_board` to read, and",
+  "`swarm_wait` to park until an @mention wakes you. Mention a worker as `@name` to wake it.",
+].join(" ");
 
 /** The tools that stay inactive until a swarm starts, so a plain Pi session carries no board clutter. */
 export const BOARD_TOOL_NAMES = ["post_message", "read_board", "swarm_wait"] as const;
@@ -59,6 +72,10 @@ export const createSwarmExtension = (
 ): SwarmExtensionHandle => {
   let session: SwarmSession | undefined;
   let closed = false;
+  // Swarm mode is in memory only: `session_start` still derives it from the roster, but a first
+  // `/swarm` with no worker yet must not look inactive on the next invocation.
+  let active = false;
+  let guidancePending = false;
 
   /** The only place an extension UI call is allowed: a terminal host. */
   const notifyTui = (
@@ -80,10 +97,65 @@ export const createSwarmExtension = (
    * Apply swarm mode to the host's active set. The three board tools are the only names this owns;
    * every other tool, built in or registered by another extension, is preserved as it was.
    */
-  const applyActive = (active: boolean): void => {
+  const applyActive = (value: boolean): void => {
     const board = new Set<string>(BOARD_TOOL_NAMES);
     const kept = pi.getActiveTools().filter((name) => !board.has(name));
-    pi.setActiveTools([...new Set([...kept, "swarm", ...(active ? BOARD_TOOL_NAMES : [])])]);
+    pi.setActiveTools([...new Set([...kept, "swarm", ...(value ? BOARD_TOOL_NAMES : [])])]);
+  };
+
+  /** Everything the widget and the overlay read from the bound swarm. */
+  const panelSource = (bound: SwarmSession, cwd: string): SwarmPanelSource => ({
+    title: () => bound.roster.title,
+    members: () => bound.roster.members(),
+    posts: (limit) => {
+      const result = bound.board.readBoard({ member: COORDINATOR, limit });
+      return result.kind === "posts" ? result.posts : [];
+    },
+    planFile: path.join(bound.swarmDir, "plan.json"),
+    transcriptFile: (name) => bound.runtime.sessionFile(name),
+    baseDir: cwd,
+  });
+
+  /** Mount the compact widget and footer status; one panel owns the live refresh per mount. */
+  const mountTui = (ctx: ExtensionContext, bound: SwarmSession): void => {
+    if (ctx.mode !== "tui") return;
+    const source = panelSource(bound, ctx.cwd);
+    ctx.ui.setWidget(WIDGET_KEY, (tui) => {
+      const panel = new SwarmPanel(source, {
+        compact: true,
+        tui,
+        onStatus: (text) => ctx.ui.setStatus(STATUS_KEY, text),
+        hyperlinks: getCapabilities().hyperlinks,
+      });
+      void panel.refresh();
+      return panel;
+    });
+    ctx.ui.setStatus(STATUS_KEY, renderWidget(snapshotOf(source))[0] ?? "");
+  };
+
+  const openOverlay = async (ctx: ExtensionContext, bound: SwarmSession): Promise<void> => {
+    const source = panelSource(bound, ctx.cwd);
+    await ctx.ui.custom(
+      (tui, _theme, _keybindings, done) =>
+        new SwarmPanel(source, {
+          compact: false,
+          tui,
+          done,
+          onStatus: (text) => ctx.ui.setStatus(STATUS_KEY, text),
+          hyperlinks: getCapabilities().hyperlinks,
+        }),
+      { overlay: true },
+    );
+  };
+
+  /** The one activation toggle: tools, the in-memory flag, and the TUI mount move together. */
+  const setActive = (ctx: ExtensionContext, value: boolean): void => {
+    const changed = active !== value;
+    active = value;
+    applyActive(value);
+    if (!changed) return;
+    if (value && session !== undefined) mountTui(ctx, session);
+    else clearTui(ctx);
   };
 
   const register = (bound: SwarmSession): void => {
@@ -107,7 +179,7 @@ export const createSwarmExtension = (
       ...swarm,
       execute: async (toolCallId, params, signal, onUpdate, ctx) => {
         const result = await swarm.execute(toolCallId, params, signal, onUpdate, ctx);
-        if ((params as { action?: string }).action === "add") applyActive(true);
+        if ((params as { action?: string }).action === "add") setActive(ctx, true);
         return result;
       },
     };
@@ -119,8 +191,44 @@ export const createSwarmExtension = (
     pi.registerTool({ ...swarmWait, defaultActive: false });
   };
 
+  // A command lives for the whole host, while the swarm it targets is bound per session; the
+  // handler reads the current binding on each invocation.
+  pi.registerCommand("swarm", {
+    description: "Activate swarm mode or open the swarm overview",
+    handler: async (_args, ctx) => {
+      const bound = session;
+      if (bound === undefined) {
+        notifyTui(ctx, "pi-swarm: no swarm session is bound", "error");
+        return;
+      }
+      if (!active) {
+        setActive(ctx, true);
+        guidancePending = true;
+        return;
+      }
+      if (ctx.mode !== "tui") return;
+      await openOverlay(ctx, bound);
+    },
+  });
+
+  // One activation, one brief: the next turn learns the board contract, then the flag clears so
+  // a later turn is not handed the same instructions again.
+  pi.on("before_agent_start", async () => {
+    if (!guidancePending) return;
+    guidancePending = false;
+    return {
+      message: {
+        customType: "swarm_guidance",
+        content: COORDINATOR_GUIDANCE,
+        display: false,
+      },
+    };
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     closed = false;
+    active = false;
+    guidancePending = false;
     try {
       const bound = await SwarmSession.open({
         agentDir: options.agentDir ?? getAgentDir(),
@@ -161,11 +269,12 @@ export const createSwarmExtension = (
       });
       session = bound;
       register(bound);
-      applyActive(bound.active);
+      setActive(ctx, bound.active);
     } catch (error) {
       // A swarm is optional for the host session: one that cannot bind must not stop Pi from
       // booting, so the failure is reported where it can be shown and the session stays unbound.
       session = undefined;
+      active = false;
       notifyTui(ctx, `pi-swarm: the swarm could not be restored: ${detail(error)}`, "error");
     }
   });
@@ -173,6 +282,8 @@ export const createSwarmExtension = (
   const close = async (ctx: ExtensionContext): Promise<void> => {
     if (closed) return;
     closed = true;
+    active = false;
+    guidancePending = false;
     const bound = session;
     session = undefined;
     if (bound !== undefined) await bound.close();
@@ -186,7 +297,7 @@ export const createSwarmExtension = (
 
   return {
     current: () => session,
-    activate: (_ctx) => applyActive(true),
+    activate: (ctx) => setActive(ctx, true),
   };
 };
 

@@ -296,8 +296,12 @@ test("shutdown disposes workers, persists stopped, clears TUI state, and is idem
     members: { name: string; state: string }[];
   };
   assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
-  assert.deepEqual(instance.uiCalls.setWidget, [["swarm", undefined]]);
-  assert.deepEqual(instance.uiCalls.setStatus, [["swarm", undefined]]);
+  assert.deepEqual(instance.uiCalls.setWidget.at(-1), ["swarm", undefined]);
+  assert.equal(instance.uiCalls.setWidget.length, 2);
+  assert.equal(instance.uiCalls.setWidget[0][0], "swarm");
+  assert.equal(typeof instance.uiCalls.setWidget[0][1], "function");
+  assert.deepEqual(instance.uiCalls.setStatus.at(-1), ["swarm", undefined]);
+  assert.ok(instance.uiCalls.setStatus.length >= 2);
 });
 
 test("a hung abort is force-disposed within the deadline", async (t) => {

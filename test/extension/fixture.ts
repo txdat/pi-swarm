@@ -7,8 +7,10 @@ import {
   type CreateAgentSessionResult,
   createAgentSession,
   type ExtensionAPI,
+  type ExtensionCommandContext,
   type ExtensionContext,
   ModelRuntime,
+  type RegisteredCommand,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -31,6 +33,7 @@ type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 export interface FakePi {
   active: string[];
   tools: Map<string, ToolDefinition>;
+  commands: Map<string, RegisteredCommand>;
   handlers: Map<string, Handler[]>;
   sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[];
 }
@@ -42,10 +45,11 @@ export interface ExtensionInstance {
   tools: Map<string, ToolDefinition>;
   activeTools(): string[];
   call(name: string, params: unknown): Promise<{ content: { type: string; text: string }[] }>;
+  command(name: string, args?: string): Promise<void>;
   emit(
-    event: "session_start" | "session_before_switch" | "session_shutdown",
+    event: "session_start" | "session_before_switch" | "session_shutdown" | "before_agent_start",
     payload: Record<string, unknown>,
-  ): Promise<void>;
+  ): Promise<unknown>;
 }
 
 export interface ExtensionHarness {
@@ -180,6 +184,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
     const pi: FakePi = {
       active: ["read"],
       tools: new Map(),
+      commands: new Map(),
       handlers: new Map(),
       sent: [],
     };
@@ -196,6 +201,9 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       registerTool: (tool: ToolDefinition) => {
         pi.tools.set(tool.name, tool);
         if (tool.defaultActive !== false) setActive(pi, [...pi.active, tool.name]);
+      },
+      registerCommand: (name: string, command: RegisteredCommand) => {
+        pi.commands.set(name, command);
       },
       getActiveTools: () => [...pi.active],
       setActiveTools: (names: string[]) => setActive(pi, names),
@@ -220,14 +228,19 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
     });
 
     const emit = async (
-      event: "session_start" | "session_before_switch" | "session_shutdown",
+      event: "session_start" | "session_before_switch" | "session_shutdown" | "before_agent_start",
       payload: Record<string, unknown>,
-    ): Promise<void> => {
+    ): Promise<unknown> => {
       const list = pi.handlers.get(event) ?? [];
       if (event === "session_start" && list.length === 0) {
         throw new Error("the extension registered no session_start handler");
       }
-      for (const handler of list) await handler({ type: event, ...payload }, ctx);
+      let result: unknown;
+      for (const handler of list) {
+        const next = await handler({ type: event, ...payload }, ctx);
+        if (next !== undefined) result = next;
+      }
+      return result;
     };
 
     const instance: ExtensionInstance = {
@@ -248,6 +261,11 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
         )) as {
           content: { type: string; text: string }[];
         };
+      },
+      command: async (name: string, args = "") => {
+        const command = pi.commands.get(name);
+        if (command === undefined) throw new Error(`command "${name}" is not registered`);
+        await command.handler(args, ctx as unknown as ExtensionCommandContext);
       },
       emit,
     };
