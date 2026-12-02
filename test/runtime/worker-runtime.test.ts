@@ -201,6 +201,38 @@ test("a settled park waits on its since and a plain settle waits too", async (t)
   assert.deepEqual(toolResults, ['{"status":"parked","since":1,"mentionsOnly":true}']);
 });
 
+test("a monitor that parks with mentions_only: false wakes on an unmentioned post", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
+    fauxAssistantMessage("parked for any post"),
+  ]);
+  await add(harness, { name: "mon", brief: "watch", role: "monitor" });
+  await idle(harness, "mon");
+
+  const parked = await awaitRow(
+    harness,
+    "mon",
+    (member) => member.state === "waiting" && member.parkedOn === 1,
+  );
+  assert.equal(parked.parkedOn, 1);
+  const session = harness.sessions.get("mon");
+  assert.ok(session !== undefined);
+  assert.deepEqual(transcriptText(session, "toolResult"), [
+    '{"status":"parked","since":1,"mentionsOnly":false}',
+  ]);
+
+  harness.respond([fauxAssistantMessage("noticed")]);
+  await harness.runtime.post("coordinator", "ops note");
+  await idle(harness, "mon");
+
+  const dispatched = harness.prompts.get("mon") ?? [];
+  assert.equal(dispatched.length, 2);
+  assert.match(dispatched[1].text, /^#\d+ coordinator in main: ops note$/);
+});
+
 test("an idle worker wakes once with the post that mentions it", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
