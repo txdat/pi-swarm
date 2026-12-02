@@ -5,9 +5,10 @@
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./src/extension/index.ts"],
+    "extensions": ["./dist/extension/index.js"],
     "skills": ["./skills"]
   },
+  "files": ["dist", "skills", "README.md"],
   "dependencies": {},
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
@@ -22,6 +23,10 @@
     "typescript": "7.0.2"
   },
   "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "prepack": "npm run build",
     "test": "node --test --test-isolation=none \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "format:check": "biome check .",
