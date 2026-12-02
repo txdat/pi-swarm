@@ -193,6 +193,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       shutdownTimeoutMs?: number;
       idle?: boolean;
       watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
+      maxLiveWorkers?: number;
     } = {},
   ): Promise<ExtensionInstance> => {
     const pi: FakePi = {

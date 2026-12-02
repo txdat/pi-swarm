@@ -5,8 +5,8 @@ import type { ModelRef } from "../../src/runtime/orchestrator.ts";
 import { SwarmOrchestrator } from "../../src/runtime/orchestrator.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
 import type {
-  SpawnWorkerInput,
   SpawnedWorker,
+  SpawnWorkerInput,
   WorkerRuntime,
 } from "../../src/runtime/worker-runtime.ts";
 import { createSwarmFixture } from "./fixture.ts";
@@ -75,19 +75,17 @@ async function openCapSwarm(maxLiveWorkers?: number): Promise<CapSwarm> {
   };
 }
 
-const addWorker = async (
-  swarm: CapSwarm,
-  caller: string,
-  name: string,
-): Promise<void> => {
+const addWorker = async (swarm: CapSwarm, caller: string, name: string): Promise<void> => {
   await swarm.orchestrator.add(caller, { name, brief: "b", model: MODEL });
 };
 
-const refusal = (pattern: RegExp) => (error: unknown): boolean => {
-  assert.ok(error instanceof SwarmError, `expected a SwarmError, got ${String(error)}`);
-  assert.match(error.message, pattern);
-  return true;
-};
+const refusal =
+  (pattern: RegExp) =>
+  (error: unknown): boolean => {
+    assert.ok(error instanceof SwarmError, `expected a SwarmError, got ${String(error)}`);
+    assert.match(error.message, pattern);
+    return true;
+  };
 
 const workerStates = (swarm: CapSwarm): string[] =>
   swarm.roster
@@ -112,7 +110,10 @@ test("the default cap spawns 8 live workers and refuses the 9th", async (t) => {
     swarm.roster.members().map((member) => member.name),
     ["coordinator", ...names],
   );
-  assert.deepEqual(workerStates(swarm), names.map(() => "working"));
+  assert.deepEqual(
+    workerStates(swarm),
+    names.map(() => "working"),
+  );
   assert.deepEqual(
     swarm.spawns.map((spawn) => spawn.name),
     names,
