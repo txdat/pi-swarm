@@ -1,7 +1,12 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type FauxResponseStep, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import {
+  type FauxResponseStep,
+  fauxAssistantMessage,
+  fauxProvider,
+  type Model,
+} from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type CreateAgentSessionResult,
@@ -54,9 +59,27 @@ export interface ExtensionInstance {
   command(name: string, args?: string): Promise<void>;
   shortcut(name: string): Promise<void>;
   emit(
-    event: "session_start" | "session_before_switch" | "session_shutdown" | "before_agent_start",
+    event:
+      | "session_start"
+      | "session_before_switch"
+      | "session_shutdown"
+      | "before_agent_start"
+      | "model_select",
     payload: Record<string, unknown>,
   ): Promise<unknown>;
+  /**
+   * Select one of the fixture's faux models as the host's: `ctx.model` moves and the host fires
+   * `model_select`, the way `pi.setModel` does.
+   */
+  selectModel(id: string): Promise<unknown>;
+  /** Set what `ctx.sessionManager.getSessionFile()` returns from now on. */
+  setSessionFile(file: string | undefined): void;
+}
+
+/** The host state a test moves between events: the model in use and the session file, if any. */
+interface HostState {
+  model: Model<string>;
+  sessionFile: string | undefined;
 }
 
 export interface ExtensionHarness {
@@ -67,6 +90,8 @@ export interface ExtensionHarness {
   swarmDir: string;
   faux: ReturnType<typeof fauxProvider>;
   modelRef: string;
+  /** The `provider/id` ref of one of the fixture's faux models. */
+  modelRefFor: (id: string) => string;
   modelRuntime: ModelRuntime;
   /** Every worker session the real SDK created, by worker name, in creation order. */
   sessions: Map<string, AgentSession[]>;
@@ -102,14 +127,14 @@ const createContext = (
   mode: string,
   repo: string,
   sessionId: string,
-  ctxModel: unknown,
+  host: HostState,
+  models: readonly Model<string>[],
   idle: boolean,
 ): {
   ctx: ExtensionContext;
   uiCalls: UiCalls;
 } => {
   const uiCalls: UiCalls = { notify: [], setWidget: [], setStatus: [], custom: [] };
-  const model = ctxModel as { provider: string; id: string };
   const ctx = {
     get mode() {
       return mode;
@@ -126,15 +151,17 @@ const createContext = (
     },
     sessionManager: {
       getSessionId: () => sessionId,
-      getSessionFile: () => undefined,
+      getSessionFile: () => host.sessionFile,
     },
     modelRegistry: {
-      getAvailable: () => [model],
-      getAll: () => [model],
+      getAvailable: () => [...models],
+      getAll: () => [...models],
       find: (provider: string, id: string) =>
-        provider === model.provider && id === model.id ? model : undefined,
+        models.find((entry) => entry.provider === provider && entry.id === id),
     },
-    model,
+    get model() {
+      return host.model;
+    },
     isIdle: () => idle,
   } as unknown as ExtensionContext;
   return { ctx, uiCalls };
@@ -152,9 +179,11 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
   await mkdir(agentDir, { recursive: true });
   await mkdir(repo, { recursive: true });
 
-  const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-2" }] });
   const model = faux.getModel();
+  const models = [...faux.models];
   const modelRef = `${model.provider}/${model.id}`;
+  const modelRefFor = (id: string): string => `${model.provider}/${id}`;
   const modelRuntime = await ModelRuntime.create({
     authPath: path.join(agentDir, "auth.json"),
     modelsPath: path.join(agentDir, "models.json"),
@@ -245,11 +274,13 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       getAllTools: () => [...pi.tools.values()],
     } as unknown as ExtensionAPI;
 
+    const host: HostState = { model, sessionFile: undefined };
     const { ctx, uiCalls } = createContext(
       startOptions.mode ?? "json",
       repo,
       startOptions.sessionId ?? sessionId,
-      model,
+      host,
+      models,
       startOptions.idle ?? true,
     );
     createSwarmExtension(api, {
@@ -264,7 +295,12 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
     });
 
     const emit = async (
-      event: "session_start" | "session_before_switch" | "session_shutdown" | "before_agent_start",
+      event:
+        | "session_start"
+        | "session_before_switch"
+        | "session_shutdown"
+        | "before_agent_start"
+        | "model_select",
       payload: Record<string, unknown>,
     ): Promise<unknown> => {
       const list = pi.handlers.get(event) ?? [];
@@ -309,6 +345,20 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
         await shortcut.handler(ctx);
       },
       emit,
+      selectModel: async (id: string) => {
+        const next = faux.getModel(id);
+        if (next === undefined) throw new Error(`the fixture has no faux model "${id}"`);
+        const previous = host.model;
+        host.model = next;
+        return emit("model_select", {
+          model: next,
+          previousModel: previous,
+          source: "set",
+        });
+      },
+      setSessionFile: (file: string | undefined) => {
+        host.sessionFile = file;
+      },
     };
     instances.push(instance);
     await emit(
@@ -328,6 +378,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
     },
     faux,
     modelRef,
+    modelRefFor,
     modelRuntime,
     sessions,
     prompts,

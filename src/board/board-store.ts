@@ -153,11 +153,7 @@ export class BoardStore {
   readBoard(input: ReadBoardInput): ReadBoardResult {
     if (input.status === true) return this.#roster();
 
-    const visible = this.#posts.filter(
-      (post) =>
-        this.#visibleTo(input.member, post.channel) &&
-        (input.channel === undefined || post.channel === input.channel),
-    );
+    const visible = this.#visiblePosts(input.member, input.channel);
 
     let posts: BoardPost[];
     if (input.seqs !== undefined) {
@@ -180,6 +176,17 @@ export class BoardStore {
       this.#readSeq.set(input.member, Math.max(this.#readSeq.get(input.member) ?? 0, highest));
     }
     return { kind: "posts", posts };
+  }
+
+  /**
+   * The newest `limit` posts `member` may see, without moving it: a member's `readSeq` moves only
+   * when that member reads through `readBoard`. A drawing TUI or a restore that peeked through
+   * `readBoard` would look like the member had read the board, so every read-only observer comes
+   * here instead.
+   */
+  recentPosts(member: string, limit: number): BoardPost[] {
+    if (limit <= 0) return [];
+    return this.#visiblePosts(member).slice(-limit);
   }
 
   wait(input: WaitInput): WaitResult {
@@ -336,6 +343,15 @@ export class BoardStore {
 
   #member(name: string): BoardMember | undefined {
     return this.members().find((target) => target.name === name);
+  }
+
+  /** The posts `member` may see, newest last, before any window or limit is applied. */
+  #visiblePosts(member: string, channel?: string): BoardPost[] {
+    return this.#posts.filter(
+      (post) =>
+        this.#visibleTo(member, post.channel) &&
+        (channel === undefined || post.channel === channel),
+    );
   }
 
   #visibleTo(name: string, channel: string): boolean {
