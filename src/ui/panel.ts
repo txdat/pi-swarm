@@ -6,7 +6,6 @@ import {
   renderWidget,
   type SwarmPanelSource,
   type SwarmSnapshot,
-  snapshotOf,
 } from "./overview.ts";
 import { type PlanView, readPlan } from "./plan.ts";
 
@@ -30,6 +29,7 @@ export class SwarmPanel implements Component {
   readonly #options: SwarmPanelOptions;
   readonly #timer: ReturnType<typeof setInterval> | undefined;
   #plan: PlanView | null = null;
+  #posts: SwarmSnapshot["posts"] = [];
   #transcript: string[] = [];
   #transcriptFor: string | null = null;
   #transcriptKey: string | undefined;
@@ -59,9 +59,11 @@ export class SwarmPanel implements Component {
     const selected = this.#selected;
     const plan = await readPlan(this.#source.planFile);
     if (this.#disposed) return;
+    const posts = this.#source.posts(20);
     await this.#refreshTranscript(selected);
     if (this.#disposed) return;
     this.#plan = plan;
+    this.#posts = posts;
     this.#options.onStatus?.(renderWidget(this.#snapshot())[0] ?? "");
   }
 
@@ -90,13 +92,18 @@ export class SwarmPanel implements Component {
     this.#transcriptKey = key;
   }
 
+  /** Renders reuse the tail the last refresh read, so a draw never rescans the board. */
   #snapshot(): SwarmSnapshot {
     const current = this.#transcriptFor === this.#selected;
-    return snapshotOf(this.#source, {
+    return {
+      title: this.#source.title(),
       plan: this.#plan,
+      members: this.#source.members(),
+      posts: this.#posts,
       transcript: current ? this.#transcript : [],
       selected: this.#selected,
-    });
+      baseDir: this.#source.baseDir,
+    };
   }
 
   render(_width: number): readonly string[] {
