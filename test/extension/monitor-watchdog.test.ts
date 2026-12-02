@@ -3,8 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { WatchdogScheduler } from "../../src/extension/watchdog.ts";
-import { createExtensionHarness, type ExtensionInstance, toolResult } from "./fixture.ts";
 import { waitFor } from "../runtime/spawn-fixture.ts";
+import { createExtensionHarness, type ExtensionInstance, toolResult } from "./fixture.ts";
 
 const fakeScheduler = (): {
   scheduler: WatchdogScheduler;
@@ -29,7 +29,10 @@ const fakeScheduler = (): {
   };
 };
 
-const rosterState = async (instance: ExtensionInstance, name: string): Promise<string | undefined> =>
+const rosterState = async (
+  instance: ExtensionInstance,
+  name: string,
+): Promise<string | undefined> =>
   toolResult<{ members: { name: string; state: string }[] }>(
     await instance.call("swarm", { action: "status" }),
   ).members.find((row) => row.name === name)?.state;

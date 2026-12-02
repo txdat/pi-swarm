@@ -130,7 +130,7 @@ test("a swarm without a monitor ticks with an empty wake list", async () => {
   const result = await harness.watchdog.runTick();
 
   assert.deepEqual(result, { outcome: "ticked", woken: [] });
-  assert.deepEqual(harness.woken, []);
+  assert.equal(harness.woken.length, 0);
 });
 
 test("start schedules one unref'd interval and stop clears it", () => {
@@ -162,9 +162,9 @@ test("a coordinator [done] post makes the watchdog dormant without ticking", asy
   assert.equal(harness.watchdog.state(), "dormant");
   assert.equal(harness.watchdog.dormantReason(), "done");
   assert.deepEqual(harness.cleared, [harness.timers[0].handle]);
-  assert.deepEqual(harness.woken, []);
+  assert.equal(harness.woken.length, 0);
   assert.deepEqual(await harness.watchdog.runTick(), { outcome: "skipped", woken: [] });
-  assert.deepEqual(harness.woken, []);
+  assert.equal(harness.woken.length, 0);
 });
 
 test("a roster with no live worker makes the watchdog dormant on the next tick", async () => {
@@ -180,7 +180,7 @@ test("a roster with no live worker makes the watchdog dormant on the next tick",
   assert.deepEqual(result, { outcome: "dormant", reason: "no-members", woken: [] });
   assert.equal(harness.watchdog.state(), "dormant");
   assert.equal(harness.watchdog.dormantReason(), "no-members");
-  assert.deepEqual(harness.woken, []);
+  assert.equal(harness.woken.length, 0);
   assert.deepEqual(harness.cleared, [harness.timers[0].handle]);
 });
 
@@ -227,7 +227,18 @@ test("a working worker resets the idle run", async () => {
 
   assert.deepEqual(
     results.map((result) => result.outcome),
-    ["ticked", "ticked", "ticked", "ticked", "ticked", "ticked", "ticked", "ticked", "ticked", "dormant"],
+    [
+      "ticked",
+      "ticked",
+      "ticked",
+      "ticked",
+      "ticked",
+      "ticked",
+      "ticked",
+      "ticked",
+      "ticked",
+      "dormant",
+    ],
   );
   assert.deepEqual(results[9], { outcome: "dormant", reason: "idle", woken: [] });
   assert.equal(harness.woken.length, 9);
@@ -275,7 +286,7 @@ test("@monitor resume resumes a dormant watchdog while a repeated [done] does no
   await flush();
   assert.equal(harness.watchdog.state(), "dormant");
   assert.equal(harness.timers.length, 1);
-  assert.deepEqual(harness.woken, []);
+  assert.equal(harness.woken.length, 0);
 
   harness.watchdog.observe(post(6, "w1", "@monitor resume", ["monitor"]));
   await flush();

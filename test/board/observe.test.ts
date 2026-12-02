@@ -9,8 +9,13 @@ import { coordinator, createBoardFixture, member, readLines, readLinesSync } fro
 test("a post notifies its observer once, after the post is durable", async (t) => {
   const fixture = await createBoardFixture({ members: [coordinator(), member("w1")] });
   t.after(fixture.cleanup);
-  const observed: { seq: number; member: string; channel: string; text: string; onDisk: number[] }[] =
-    [];
+  const observed: {
+    seq: number;
+    member: string;
+    channel: string;
+    text: string;
+    onDisk: number[];
+  }[] = [];
   const store = await fixture.open({
     onPost: (post) =>
       observed.push({
@@ -60,10 +65,7 @@ test("an observer that throws leaves the post durable and reports a warning", as
   const reopened = await BoardStore.open({ swarmDir, members: () => members });
   t.after(() => reopened.close());
   const result = reopened.readBoard({ member: "coordinator" });
-  assert.deepEqual(
-    result.kind === "posts" ? result.posts.map((post) => post.text) : [],
-    ["kept"],
-  );
+  assert.deepEqual(result.kind === "posts" ? result.posts.map((post) => post.text) : [], ["kept"]);
   assert.deepEqual(
     (await readLines(path.join(swarmDir, "board.jsonl"))).map((line) => line.seq),
     [1],

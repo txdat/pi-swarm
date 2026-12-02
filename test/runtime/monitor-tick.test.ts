@@ -42,7 +42,7 @@ test("only a live idle monitor takes a synthetic prompt", async (t) => {
   const prompts = (harness.prompts.get("mon") ?? []).map((entry) => entry.text);
   assert.deepEqual(prompts.slice(0, 1), ["watch the swarm"]);
   assert.equal(prompts.length, 2);
-  assert.ok(prompts[1] !== undefined && prompts[1].startsWith("[tick]"));
+  assert.ok(prompts[1]?.startsWith("[tick]"));
   assert.equal((await row(harness, "mon")).state, "working");
   await idle(harness, "mon");
   await awaitRow(harness, "mon", (member) => member.state === "waiting");
