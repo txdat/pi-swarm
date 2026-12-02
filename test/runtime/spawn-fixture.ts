@@ -180,7 +180,9 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     setCoordinatorModel: async (ref) => {
       coordinatorSwitches.push(ref);
       // The host's own switch is what decides credentials; here the fixture records the request.
-      return options.setCoordinatorModel === undefined ? true : await options.setCoordinatorModel(ref);
+      return options.setCoordinatorModel === undefined
+        ? true
+        : await options.setCoordinatorModel(ref);
     },
   });
 
@@ -311,9 +313,7 @@ export function toolResults(session: AgentSession): { toolCallId: string; text: 
     if (message.role !== "toolResult") continue;
     results.push({
       toolCallId: message.toolCallId,
-      text: message.content
-        .map((block) => (block.type === "text" ? block.text : ""))
-        .join("\n"),
+      text: message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n"),
     });
   }
   return results;

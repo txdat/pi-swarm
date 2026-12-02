@@ -13,9 +13,8 @@ import {
   createSpawnHarness,
   idle,
   readBoardFile,
-  row,
-  transcriptText,
   toolResults,
+  transcriptText,
   worktrees,
 } from "./spawn-fixture.ts";
 
@@ -47,10 +46,16 @@ test("a fork copies the source worker's conversation", async (t) => {
   // The forked worker starts from the source's transcript, not from an empty session.
   const user = transcriptText(copy, "user");
   assert.deepEqual(user, ["start the work", "finish the work"]);
-  assert.deepEqual(transcriptText(copy, "assistant"), ["w1 finished the first half", "w2 picks up"]);
+  assert.deepEqual(transcriptText(copy, "assistant"), [
+    "w1 finished the first half",
+    "w2 picks up",
+  ]);
 
-  assert.deepEqual(forked.members.map((member) => member.name), ["w2"]);
-  const w2 = await row(harness, "w2");
+  assert.deepEqual(
+    forked.members.map((member) => member.name),
+    ["w2"],
+  );
+  const w2 = await awaitRow(harness, "w2", (member) => member.state === "waiting");
   assert.deepEqual(
     { role: w2.role, spawner: w2.spawner, depth: w2.depth, state: w2.state },
     { role: "worker", spawner: "coordinator", depth: 1, state: "waiting" },
@@ -151,6 +156,12 @@ test("a fork of the coordinator uses the host session's file", async (t) => {
 
   const copy = harness.sessions.get("w1");
   assert.ok(copy !== undefined);
-  assert.deepEqual(transcriptText(copy, "user"), ["the coordinator's request", "take it from here"]);
-  assert.deepEqual(transcriptText(copy, "assistant"), ["the coordinator's plan", "worker continues"]);
+  assert.deepEqual(transcriptText(copy, "user"), [
+    "the coordinator's request",
+    "take it from here",
+  ]);
+  assert.deepEqual(transcriptText(copy, "assistant"), [
+    "the coordinator's plan",
+    "worker continues",
+  ]);
 });

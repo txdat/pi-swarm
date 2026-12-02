@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import type { MemberRole } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
@@ -12,11 +13,20 @@ export interface ModelRef {
   id: string;
 }
 
+const exists = async (file: string): Promise<boolean> => {
+  try {
+    await stat(file);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export interface SwarmOrchestratorOptions {
   swarmDir: string;
   /** The one roster store the board and the worker runtime read and write; opened here when absent. */
   roster?: RosterStore;
-  /** Executes `add` and `kill`; actions that spawn or tear down a session need it. */
+  /** Executes `add`, `kill`, and a worker's `model`; actions that reach a session need it. */
   workerRuntime?: WorkerRuntime;
   /** The models `model` validates against, from `ctx.modelRegistry.getAvailable()`. */
   availableModels(): readonly ModelRef[];
@@ -24,6 +34,16 @@ export interface SwarmOrchestratorOptions {
   allModels?(): readonly ModelRef[];
   maxDepth?: number;
   coordinatorModel?: string | null;
+  /**
+   * The host session's own file, which `add` forks from when the source is the coordinator. The
+   * roster never holds it, so a host that does not attach its session cannot fork it.
+   */
+  coordinatorSessionFile?(): string | undefined;
+  /**
+   * Switch the coordinator's own model through the host ExtensionAPI (`pi.setModel`); `false` when
+   * the model has no configured credentials. Absent when no host session is attached.
+   */
+  setCoordinatorModel?(ref: string): Promise<boolean>;
 }
 
 export interface SwarmStatusRow {
@@ -64,31 +84,32 @@ export interface SwarmAddInput {
   role?: MemberRole;
   n?: number;
   tasks?: readonly string[];
+  /** The member whose conversation the new worker continues. */
+  fork?: string;
 }
 
 export interface SwarmAddResult {
   members: SpawnedWorker[];
 }
 
-export interface SwarmAddInput {
-  name: string;
-  brief?: string;
+/** The `model` action's request: omitted `name` always resolves to the caller. */
+export interface SwarmModelInput {
+  name?: string;
   model?: string;
-  workspace?: WorkspaceMode;
-  channels?: readonly string[];
-  role?: MemberRole;
-  n?: number;
-  tasks?: readonly string[];
 }
 
-export interface SwarmAddResult {
-  members: SpawnedWorker[];
+export interface SwarmModelResult {
+  name: string;
+  model: string;
+  state: RosterState;
+  /** Which of the three switch paths ran; the caller reads it back in the tool result. */
+  switched: "coordinator" | "self" | "waiting";
 }
 
 /**
- * The `swarm` actions that do not spawn or kill: `status`, `models`, and `title`. The roster is
- * the only authority on a caller's role, depth, and spawner, so each action resolves the caller's
- * name before it decides anything.
+ * The `swarm` actions that do not spawn or kill: `status`, `models`, `model`, and `title`. The
+ * roster is the only authority on a caller's role, depth, and spawner, so each action resolves the
+ * caller's name before it decides anything.
  */
 export class SwarmOrchestrator {
   private readonly roster: RosterStore;
@@ -123,6 +144,9 @@ export class SwarmOrchestrator {
       throw new SwarmError(`give either n or tasks for "${input.name}", not both`);
     }
     const model = this.#model(input.model ?? actor.model, caller);
+    // Resolving the fork source here, not inside the spawn, keeps every name of the batch behind
+    // one check and rejects an unforkable source before any workspace or roster row exists.
+    const forkFrom = input.fork === undefined ? undefined : await this.#forkSource(input.fork);
     const names =
       input.tasks === undefined
         ? expandNames(input.name, input.n ?? 1)
@@ -144,6 +168,7 @@ export class SwarmOrchestrator {
           workspace,
           channels,
           role,
+          ...(forkFrom === undefined ? {} : { forkFrom }),
         }),
       );
     }
@@ -157,10 +182,76 @@ export class SwarmOrchestrator {
     return this.#runtime().kill(name);
   }
 
+  /**
+   * Switch a model at runtime. An omitted `name` is always the caller, which is what makes a
+   * worker's own mid-turn switch safe: it can only ever reach itself. A member switching another
+   * must target a `waiting` worker, whose session the switch resumes.
+   */
+  async model(caller: string, input: SwarmModelInput): Promise<SwarmModelResult> {
+    const actor = this.#actor(caller);
+    const target = input.name === undefined ? actor : this.#actor(input.name);
+    this.#decide({ action: "model", caller: actor, target });
+    if (input.model === undefined) {
+      throw new SwarmError('swarm(model) needs a model: pass "provider/id"');
+    }
+    const model = this.#knownModel(input.model);
+    if (target.role === "coordinator") {
+      const switched = await this.#coordinatorModel(model);
+      return {
+        name: target.name,
+        model,
+        state: switched.state,
+        switched: "coordinator",
+      };
+    }
+    const self = target.name === actor.name;
+    if (!self && target.state !== "waiting") {
+      throw new SwarmError(
+        `"${target.name}" is ${target.state}: only a waiting member's model can be switched by another member`,
+      );
+    }
+    const switched = await this.#runtime().switchModel(actor.name, target.name, model);
+    return {
+      name: target.name,
+      model: switched.model,
+      state: switched.state,
+      switched: self ? "self" : "waiting",
+    };
+  }
+
+  /** The host session's own model switch: the roster follows the host's answer, never precedes it. */
+  async #coordinatorModel(ref: string): Promise<RosterMember> {
+    const switchModel = this.options.setCoordinatorModel;
+    if (switchModel === undefined) {
+      throw new SwarmError(
+        "the coordinator's model cannot be switched: no host session is attached to switch it",
+      );
+    }
+    if (!(await switchModel(ref))) {
+      throw new SwarmError(`"${ref}" has no configured credentials`);
+    }
+    return this.roster.update("coordinator", { model: ref });
+  }
+
+  /** The session file an `add` with `fork` continues, refused before any side effect when absent. */
+  async #forkSource(source: string): Promise<string> {
+    const member = this.#actor(source);
+    const file =
+      member.role === "coordinator"
+        ? this.options.coordinatorSessionFile?.()
+        : this.#runtime().sessionFile(source);
+    if (file === undefined || !(await exists(file))) {
+      throw new SwarmError(
+        `cannot fork from "${source}": it has no persisted session file, so there is no history to fork`,
+      );
+    }
+    return file;
+  }
+
   #runtime(): WorkerRuntime {
     const runtime = this.options.workerRuntime;
     if (runtime === undefined) {
-      throw new SwarmError("the worker runtime is not configured: spawning needs one");
+      throw new SwarmError("the worker runtime is not configured: spawning and switching need one");
     }
     return runtime;
   }
@@ -170,6 +261,10 @@ export class SwarmOrchestrator {
     if (ref === null) {
       throw new SwarmError(`"${caller}" has no model to spawn with: pass model`);
     }
+    return this.#knownModel(ref);
+  }
+
+  #knownModel(ref: string): string {
     const known = this.options.availableModels().map((model) => `${model.provider}/${model.id}`);
     if (!known.includes(ref)) {
       throw new SwarmError(`unknown model "${ref}": choose one of ${known.join(", ")}`);
@@ -224,7 +319,7 @@ export class SwarmOrchestrator {
   }
 
   #decide(request: {
-    action: "status" | "models" | "title" | "add" | "kill";
+    action: "status" | "models" | "title" | "add" | "kill" | "model";
     caller: RosterMember;
     spawnRole?: MemberRole;
     target?: RosterMember;

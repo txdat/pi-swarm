@@ -14,6 +14,7 @@ const swarmParameters = Type.Object({
     Type.Literal("add"),
     Type.Literal("status"),
     Type.Literal("models"),
+    Type.Literal("model"),
     Type.Literal("kill"),
     Type.Literal("title"),
   ]),
@@ -23,6 +24,7 @@ const swarmParameters = Type.Object({
   workspace: Type.Optional(
     Type.Union([Type.Literal("inherit"), Type.Literal("share"), Type.Literal("branch")]),
   ),
+  fork: Type.Optional(Type.String()),
   channels: Type.Optional(Type.Array(Type.String())),
   role: Type.Optional(Type.Union([Type.Literal("worker"), Type.Literal("monitor")])),
   n: Type.Optional(Type.Number()),
@@ -71,7 +73,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm",
     label: "Swarm",
     description:
-      "Inspect or change the swarm: add workers or helpers, list members, list models, kill a helper you added, or set the swarm title.",
+      "Inspect or change the swarm: add workers or helpers, list members, list models, switch the model of yourself or a waiting member, kill a helper you added, or set the swarm title.",
     parameters: swarmParameters,
     execute: async (_toolCallId, params: Static<typeof swarmParameters>) => {
       switch (params.action) {
@@ -87,9 +89,17 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
               ...(params.role === undefined ? {} : { role: params.role }),
               ...(params.n === undefined ? {} : { n: params.n }),
               ...(params.tasks === undefined ? {} : { tasks: params.tasks }),
+              ...(params.fork === undefined ? {} : { fork: params.fork }),
             }),
           );
         }
+        case "model":
+          return result(
+            await orchestrator.model(caller, {
+              ...(params.name === undefined ? {} : { name: params.name }),
+              ...(params.model === undefined ? {} : { model: params.model }),
+            }),
+          );
         case "kill":
           if (params.name === undefined) throw new Error("swarm(kill) needs a name");
           return result(await orchestrator.kill(caller, params.name));

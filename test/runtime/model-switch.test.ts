@@ -140,6 +140,7 @@ test("a switch outside the caller's own helpers or a waiting target is refused",
 
   release();
   await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
 
   assert.equal((await row(harness, "w1")).model, MODEL);
   assert.equal((await row(harness, "w2")).model, MODEL);

@@ -105,9 +105,10 @@ test("a mention of a stopped worker that cannot be revived notifies the swarm", 
   await harness.runtime.post("coordinator", "@w1 are you there?");
   const notice = await waitFor(
     () => readBoardFile(harness.swarmDir).then((posts) => posts.at(-1)),
-    (post) => post !== undefined && post.text.includes("could not be revived"),
+    (post) => post?.text.includes("could not be revived") === true,
     "the revival notice",
   );
+  assert.ok(notice !== undefined);
   assert.deepEqual(notice.mentions, ["coordinator"]);
   assert.match(notice.text, /gone\/model/);
   assert.equal((await row(harness, "w1")).state, "stopped");
