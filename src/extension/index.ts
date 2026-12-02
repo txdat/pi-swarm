@@ -301,6 +301,19 @@ export const createSwarmExtension = (
     };
   });
 
+  // Ending a turn parks the coordinator, as it parks in `agy`: the next `@mention` wakes it with
+  // no `swarm_wait` of its own. A subscription already in place stays, so an explicit
+  // `swarm_wait({ since, mentions_only: false })` keeps its own park point and mentions choice.
+  pi.on("agent_settled", async (_event, ctx) => {
+    const bound = session;
+    if (bound === undefined || !active) return;
+    try {
+      await bound.parkCoordinator();
+    } catch (error) {
+      notifyTui(ctx, `pi-swarm: the coordinator could not be parked: ${detail(error)}`, "error");
+    }
+  });
+
   // The host owns its model, so the coordinator's roster row follows it. This is how a `swarm(add)`
   // without `model` and a `status` see the model the host is actually using.
   pi.on("model_select", async (event, ctx) => {
