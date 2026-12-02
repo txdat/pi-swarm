@@ -27,6 +27,13 @@ export interface SpawnHarnessOptions {
   /** Replaces the real `createAgentSession` call; the default records the session and calls it. */
   createSession?: (request: SpawnSessionRequest) => Promise<CreateAgentSessionResult>;
   workerExtensions?: "load" | "none";
+  /**
+   * The host session's own file, as the Pi extension reports it; `undefined` stands for
+   * `--no-session`. Absent stands in for a host that never attached its session to the orchestrator.
+   */
+  coordinatorSessionFile?: () => string | undefined;
+  /** Answers a coordinator model switch the way `pi.setModel` does; `false` refuses it. */
+  setCoordinatorModel?: (ref: string) => boolean | Promise<boolean>;
 }
 
 export interface SpawnHarness {
@@ -49,6 +56,10 @@ export interface SpawnHarness {
   options: Map<string, CreateAgentSessionOptions>;
   /** The prompts the runtime dispatched, by worker name, with the options it passed. */
   prompts: Map<string, { text: string; options: unknown }[]>;
+  /** The model refs the orchestrator validates spawns and switches against. */
+  models: string[];
+  /** Every ref the coordinator's own model was switched to, in order. */
+  coordinatorSwitches: string[];
   respond: (steps: FauxResponseStep[]) => void;
   cleanup: () => Promise<void>;
 }
@@ -81,8 +92,10 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   await git(repo, ["add", "README.md"]);
   await git(repo, ["commit", "-m", "fixture"]);
 
-  const faux = fauxProvider();
+  // Two models, so a switch has somewhere to go; the first stays the default every spawn uses.
+  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-2" }] });
   const model = faux.getModel();
+  const models = faux.models.map((entry) => `${entry.provider}/${entry.id}`);
   const modelRuntime = await ModelRuntime.create({
     authPath: path.join(agentDir, "auth.json"),
     modelsPath: path.join(agentDir, "models.json"),
@@ -99,6 +112,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   const tools = new Map<string, ToolDefinition[]>();
   const sessionOptions = new Map<string, CreateAgentSessionOptions>();
   const prompts = new Map<string, { text: string; options: unknown }[]>();
+  const coordinatorSwitches: string[] = [];
   let runtime: WorkerRuntime | undefined;
   let orchestrator: SwarmOrchestrator | undefined;
 
@@ -158,8 +172,18 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     swarmDir,
     roster,
     workerRuntime: runtime,
-    availableModels: () => [{ provider: model.provider, id: model.id }],
+    availableModels: () => faux.models.map((entry) => ({ provider: entry.provider, id: entry.id })),
     coordinatorModel: `${model.provider}/${model.id}`,
+    ...(options.coordinatorSessionFile === undefined
+      ? {}
+      : { coordinatorSessionFile: options.coordinatorSessionFile }),
+    setCoordinatorModel: async (ref) => {
+      coordinatorSwitches.push(ref);
+      // The host's own switch is what decides credentials; here the fixture records the request.
+      return options.setCoordinatorModel === undefined
+        ? true
+        : await options.setCoordinatorModel(ref);
+    },
   });
 
   return {
@@ -178,6 +202,8 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     tools,
     options: sessionOptions,
     prompts,
+    models,
+    coordinatorSwitches,
     respond: (steps) => faux.appendResponses(steps),
     cleanup: async () => {
       await runtime?.dispose();
@@ -261,3 +287,69 @@ export const worktrees = (repo: string): Promise<string[]> =>
   });
 
 export type { FauxResponseStep };
+
+/** The visible text of a session's messages for one role, in transcript order. */
+export function transcriptText(session: AgentSession, role: string): string[] {
+  const texts: string[] = [];
+  for (const message of session.state.messages) {
+    if (message.role !== role) continue;
+    if (!("content" in message)) continue;
+    const content = message.content;
+    if (typeof content === "string") {
+      texts.push(content);
+      continue;
+    }
+    for (const block of content) {
+      if (block.type === "text") texts.push(block.text);
+    }
+  }
+  return texts;
+}
+
+/** Every `toolResult` message of a session, as the id it answers and its text. */
+export function toolResults(session: AgentSession): { toolCallId: string; text: string }[] {
+  const results: { toolCallId: string; text: string }[] = [];
+  for (const message of session.state.messages) {
+    if (message.role !== "toolResult") continue;
+    results.push({
+      toolCallId: message.toolCallId,
+      text: message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n"),
+    });
+  }
+  return results;
+}
+
+/** The roster row of one member, from the coordinator's own view of the swarm. */
+export async function row(harness: SpawnHarness, name: string) {
+  const rows = await harness.orchestrator.status("coordinator");
+  const found = rows.members.find((member) => member.name === name);
+  if (found === undefined) throw new Error(`no roster row for "${name}"`);
+  return found;
+}
+
+/** Wait until one member's roster row satisfies `done`. */
+export function awaitRow(
+  harness: SpawnHarness,
+  name: string,
+  done: (member: Awaited<ReturnType<typeof row>>) => boolean,
+) {
+  return waitFor(() => row(harness, name), done, `roster row "${name}"`);
+}
+
+/** Spawn one worker through the orchestrator with the fixture's default model and workspace. */
+export const addWorker = (
+  harness: SpawnHarness,
+  input: { name: string } & Record<string, unknown>,
+) =>
+  harness.orchestrator.add("coordinator", {
+    model: `${harness.models[0]}`,
+    workspace: "inherit",
+    ...input,
+  });
+
+/** Wait for the fixture's recorded session of one worker to finish its turn. */
+export const idle = async (harness: SpawnHarness, name: string): Promise<void> => {
+  const session = harness.sessions.get(name);
+  if (session === undefined) throw new Error(`no session recorded for "${name}"`);
+  await session.waitForIdle();
+};

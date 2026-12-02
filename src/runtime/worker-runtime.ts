@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type AgentSessionEvent,
@@ -28,7 +29,7 @@ import type {
   WorkspaceRecord,
 } from "../workspace/workspace-manager.ts";
 import { SwarmError } from "./errors.ts";
-import type { RosterPatch, RosterStore } from "./roster.ts";
+import type { RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import { runInWorkerSpawnContext } from "./spawn-context.ts";
 
 export interface SessionRequest {
@@ -72,6 +73,8 @@ export interface SpawnWorkerInput {
   workspace: WorkspaceMode;
   channels: readonly string[];
   role: MemberRole;
+  /** The session file a forked worker continues; absent for a worker that starts its own session. */
+  forkFrom?: string;
 }
 
 export interface SpawnedWorker {
@@ -136,6 +139,43 @@ a wake arrives as a board post. Use post_message and read_board to coordinate wi
 }
 
 /**
+ * Settle a forked leaf. A fork inherits the source branch exactly as it stood, which can leave the
+ * source's trailing assistant turn holding tool calls whose results never committed — the in-flight
+ * `swarm(add, fork=...)` call is one. Every provider rejects a request whose branch ends on an
+ * unanswered call, so each unresolved call gets a synthetic error result before the fork's first
+ * request. Returns the ids that were settled.
+ */
+export const settleForkedLeaf = (manager: SessionManager): string[] => {
+  const branch = manager.getBranch();
+  const answered = new Set<string>();
+  for (const entry of branch) {
+    if (entry.type === "message" && entry.message.role === "toolResult") {
+      answered.add(entry.message.toolCallId);
+    }
+  }
+  const trailing = [...branch].reverse().find((entry) => entry.type === "message");
+  if (trailing?.type !== "message" || trailing.message.role !== "assistant") return [];
+
+  const settled: string[] = [];
+  for (const block of trailing.message.content) {
+    if (block.type !== "toolCall" || answered.has(block.id)) continue;
+    const result: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: block.id,
+      toolName: block.name,
+      content: [
+        { type: "text", text: `The ${block.name} call was cut off by the fork and has no result.` },
+      ],
+      isError: true,
+      timestamp: Date.now(),
+    };
+    manager.appendMessage(result);
+    settled.push(block.id);
+  }
+  return settled;
+};
+
+/**
  * The live sessions behind roster members: it spawns a worker through the real Pi SDK, dispatches
  * its brief and wakeups, parks it when a turn settles, recovers a failed turn, and tears it down.
  * Authorization and name rules belong to `SwarmOrchestrator`, which is the only caller.
@@ -150,6 +190,8 @@ export class WorkerRuntime {
   private readonly sessionDir: string;
   private readonly createSession: SessionFactory;
   #live = new Map<string, LiveWorker>();
+  /** One reopen per stopped member, so two mentions that arrive together share one session. */
+  #reviving = new Map<string, Promise<void>>();
 
   private constructor(options: WorkerRuntimeOptions, modelRuntime: ModelRuntime, agentDir: string) {
     this.options = options;
@@ -177,6 +219,17 @@ export class WorkerRuntime {
   isLive(name: string): boolean {
     const live = this.#live.get(name);
     return live !== undefined && !live.disposed;
+  }
+
+  /**
+   * The session file a member's conversation lives in: the live session's own file, else the file
+   * the roster persisted for a member that was stopped. `undefined` when no file exists, as under
+   * `--no-session` or before a session's first message.
+   */
+  sessionFile(name: string): string | undefined {
+    const live = this.#live.get(name);
+    if (live !== undefined && !live.disposed) return live.session.sessionFile;
+    return this.roster.get(name)?.sessionFile ?? undefined;
   }
 
   async post(
@@ -250,7 +303,12 @@ export class WorkerRuntime {
 
     let session: AgentSession;
     try {
-      session = await this.#createWorkerSession(input.name, workspaceRecord.path, model);
+      session = await this.#createWorkerSession(
+        input.name,
+        workspaceRecord.path,
+        model,
+        this.#sessionManager(workspaceRecord.path, input.forkFrom),
+      );
     } catch (error) {
       await this.workspace.cleanup(input.name, workspaceRecord);
       await this.roster.remove(input.name).catch(() => undefined);
@@ -338,15 +396,122 @@ export class WorkerRuntime {
     return { name, workspace: { status: workspace.status } };
   }
 
+  /**
+   * Switch one member's session to `ref`. A waiting member is woken with the notice, so it resumes
+   * its unfinished work with its history intact; a member in any other state, such as the worker
+   * calling this mid-turn, keeps its state and gets no prompt.
+   */
+  async switchModel(
+    caller: string,
+    name: string,
+    ref: string,
+  ): Promise<{ model: string; state: RosterState }> {
+    const model = this.#resolveModel(ref);
+    const live = this.#live.get(name);
+    if (live === undefined || live.disposed) {
+      throw new SwarmError(`member "${name}" has no live session to switch`);
+    }
+    const member = this.roster.get(name);
+    if (member === undefined) throw new SwarmError(`unknown member "${name}"`);
+    // The session's own switch is the one that can refuse the model (missing credentials), so it
+    // runs before the roster records a model the member is not actually running.
+    await live.session.setModel(model);
+    // A resumed worker is no longer parked: the notice below is what it was waiting for.
+    const updated = await this.roster.update(name, {
+      model: ref,
+      ...(member.state === "waiting" ? { parkedOn: null } : {}),
+    });
+    if (member.state !== "waiting") return { model: ref, state: updated.state };
+    await this.#dispatch(
+      name,
+      `"${caller}" switched your model to "${ref}". Continue your unfinished work.`,
+    );
+    return { model: ref, state: "working" };
+  }
+
   /** The `BoardStore` wake handler: queue the posts and hand them to the session when it can take them. */
-  wake(member: string, posts: readonly BoardPost[]): void {
+  async wake(member: string, posts: readonly BoardPost[]): Promise<void> {
     const live = this.#live.get(member);
-    if (live === undefined || live.disposed) return;
-    live.pending.push(...posts);
+    if (live === undefined || live.disposed) await this.#revive(member);
+    const target = this.#live.get(member);
+    if (target === undefined || target.disposed) return;
+    target.pending.push(...posts);
     void this.roster
       .update(member, { parkedOn: null } satisfies RosterPatch)
       .catch(() => undefined);
     void this.#flushWakes(member);
+  }
+
+  /**
+   * Reopen a `stopped` member's persisted session so the posts waiting for it have a session again.
+   * A member that cannot be reopened stays stopped and the member responsible for it is told, so a
+   * mention never disappears silently. Concurrent mentions share the one reopen.
+   */
+  async #revive(name: string): Promise<void> {
+    const inFlight = this.#reviving.get(name);
+    if (inFlight !== undefined) {
+      await inFlight;
+      return;
+    }
+    const member = this.roster.get(name);
+    if (member === undefined || member.state !== "stopped") return;
+
+    const run = this.#reopen(name, member);
+    this.#reviving.set(name, run);
+    try {
+      await run;
+    } finally {
+      this.#reviving.delete(name);
+    }
+  }
+
+  async #reopen(name: string, member: RosterMember): Promise<void> {
+    try {
+      if (member.sessionFile === null) {
+        throw new SwarmError(`member "${name}" has no session file to reopen`);
+      }
+      if (member.model === null) throw new SwarmError(`member "${name}" has no model to reopen`);
+      const model = this.#resolveModel(member.model);
+      const cwd = member.workspaceRecord?.path ?? this.options.coordinatorCwd;
+      const session = await this.#createWorkerSession(
+        name,
+        cwd,
+        model,
+        SessionManager.open(member.sessionFile, this.sessionDir, cwd),
+      );
+      const live: LiveWorker = {
+        session,
+        unsubscribe: () => undefined,
+        pending: [],
+        failure: null,
+        dispatching: false,
+        failing: false,
+        disposed: false,
+      };
+      this.#live.set(name, live);
+      try {
+        live.unsubscribe = session.subscribe((event) => {
+          void this.#onEvent(name, event);
+        });
+        // The roster is the authority on who is live, so a reopen that cannot record `working`
+        // leaves no session behind for the next revival to collide with.
+        await this.roster.update(name, {
+          state: "working",
+          sessionFile: session.sessionFile ?? member.sessionFile,
+        });
+      } catch (error) {
+        live.disposed = true;
+        live.unsubscribe();
+        this.#live.delete(name);
+        session.dispose();
+        throw error;
+      }
+    } catch (error) {
+      await this.#report(
+        name,
+        `worker "${name}" could not be revived and is still stopped: ${detail(error)}`,
+      );
+    }
   }
 
   async dispose(): Promise<void> {
@@ -369,13 +534,24 @@ export class WorkerRuntime {
     return model;
   }
 
+  /**
+   * The session file a new worker writes to: its own, or the fork of `forkFrom` with its trailing
+   * leaf settled before the first request.
+   */
+  #sessionManager(cwd: string, forkFrom: string | undefined): SessionManager {
+    if (forkFrom === undefined) return SessionManager.create(cwd, this.sessionDir);
+    const forked = SessionManager.forkFrom(forkFrom, cwd, this.sessionDir);
+    settleForkedLeaf(forked);
+    return forked;
+  }
+
   async #createWorkerSession(
     name: string,
     cwd: string,
     model: NonNullable<ReturnType<ModelRuntime["getModel"]>>,
+    sessionManager: SessionManager,
   ): Promise<AgentSession> {
     const settingsManager = SettingsManager.create(cwd, this.agentDir);
-    const sessionManager = SessionManager.create(cwd, this.sessionDir);
     const resourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir: this.agentDir,
@@ -485,19 +661,26 @@ export class WorkerRuntime {
       await live.session.waitForIdle().catch(() => undefined);
       if (live.disposed) return;
       await this.roster.update(name, { state: "waiting", parkedOn: null });
-      const member = this.roster.get(name);
-      const spawner = member?.spawner ?? null;
-      // A killed spawner can no longer act, so its own spawner (the coordinator at depth 1) is the
-      // surviving member that can switch the model or otherwise recover.
-      const target =
-        spawner === null || this.roster.get(spawner)?.state === "killed" ? COORDINATOR : spawner;
-      await this.board.postMessage({
-        member: name,
-        text: `@${target} worker "${name}" failed and is waiting: ${message}`,
-        channel: member?.channels[0] ?? MAIN_CHANNEL,
-      });
+      await this.#report(name, `worker "${name}" failed and is waiting: ${message}`);
     } finally {
       live.failing = false;
     }
+  }
+
+  /**
+   * Post a problem with `name` for the member that can act on it. A killed spawner can no longer
+   * act, so its own spawner (the coordinator at depth 1) is the surviving member that can switch
+   * the model or otherwise recover.
+   */
+  async #report(name: string, text: string): Promise<void> {
+    const member = this.roster.get(name);
+    const spawner = member?.spawner ?? null;
+    const target =
+      spawner === null || this.roster.get(spawner)?.state === "killed" ? COORDINATOR : spawner;
+    await this.board.postMessage({
+      member: name,
+      text: `@${target} ${text}`,
+      channel: member?.channels[0] ?? MAIN_CHANNEL,
+    });
   }
 }
