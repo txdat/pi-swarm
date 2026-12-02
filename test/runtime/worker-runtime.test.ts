@@ -521,3 +521,20 @@ test("tasks and counts spawn one member per name", async (t) => {
   assert.ok(texts.includes("@team-1 same"));
   assert.ok(texts.includes("@team-2 same"));
 });
+
+test("a shared brief prefixes each task's target", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("mixed one"), fauxAssistantMessage("mixed two")]);
+  await add(harness, { name: "mix", brief: "Audit and report", tasks: ["alpha", "beta"] });
+
+  harness.respond([fauxAssistantMessage("bare one"), fauxAssistantMessage("bare two")]);
+  await add(harness, { name: "bare", brief: "", tasks: ["gamma", "delta"] });
+
+  const texts = (await readBoardFile(harness.swarmDir)).map((post) => post.text);
+  assert.ok(texts.includes("@mix-1 Audit and report\n\nTarget: alpha"));
+  assert.ok(texts.includes("@mix-2 Audit and report\n\nTarget: beta"));
+  assert.ok(texts.includes("@bare-1 gamma"));
+  assert.ok(texts.includes("@bare-2 delta"));
+});

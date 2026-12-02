@@ -28,6 +28,13 @@ const exists = async (file: string): Promise<boolean> => {
   }
 };
 
+/**
+ * One `tasks` worker's brief: the coordinator's shared brief, then the slice it targets. A blank
+ * shared brief leaves the task text as it is, so a plain `tasks` batch dispatches what it always did.
+ */
+const taskBrief = (brief: string | undefined, task: string): string =>
+  brief === undefined || brief.trim() === "" ? task : `${brief}\n\nTarget: ${task}`;
+
 export interface SwarmOrchestratorOptions {
   swarmDir: string;
   /** The one roster store the board and the worker runtime read and write; opened here when absent. */
@@ -160,7 +167,9 @@ export class SwarmOrchestrator {
         ? expandNames(input.name, input.n ?? 1)
         : taskNames(input.name, input.tasks);
     const briefs =
-      input.tasks === undefined ? names.map(() => input.brief ?? "") : [...input.tasks];
+      input.tasks === undefined
+        ? names.map(() => input.brief ?? "")
+        : input.tasks.map((task) => taskBrief(input.brief, task));
     const channels =
       input.channels === undefined || input.channels.length === 0 ? ["main"] : [...input.channels];
     const workspace = input.workspace ?? "inherit";
