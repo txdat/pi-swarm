@@ -19,13 +19,19 @@ A standalone [Pi](https://pi.dev) package adapting Antigravity's (`agy`) native 
 
 ## Install
 
-```sh
-# Local checkout
-pi install ./pi-swarm
+The package ships plain ESM JavaScript in `dist/`, built from `src/`; `package.json` points `pi.extensions` at `./dist/extension/index.js`.
 
-# Or try for a single session
-pi -e ./pi-swarm
+```sh
+# Local checkout — `npm install` runs the build (prepare), or run it explicitly
+npm install
+npm run build
+pi install .
+
+# Or try for a single session (same build requirement)
+pi -e .
 ```
+
+npm sources publish `dist/` through `prepack`, and git sources build it through `prepare`, so no extra step is needed there. After editing `src/`, run `npm run build` again before `pi install .`, `pi -e .`, or `/reload`.
 
 ## Usage
 
@@ -42,6 +48,7 @@ Board tools (`post_message`, `read_board`, `swarm_wait`) stay inactive in normal
 
 - Architecture specification: [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html)
 - Contributor & agent guide: [`AGENTS.md`](AGENTS.md)
+- Build: `npm run build` (`tsc -p tsconfig.build.json`) emits `dist/` from `src/`; tests run against `src/` directly via Node's type-stripping.
 
 ### Implementation Order
 

@@ -13,7 +13,9 @@ The approved system design lives in [`docs/architecture/0_pi-swarm-extension.htm
 
 ## Stack & Toolchain Constraints
 
-- **Runtime:** Node.js 24+ (ESM) and Pi 1.7.0+. Pi loads `.ts` directly via `jiti`, and Node 24 runs `.ts` directly via type-stripping — no build/bundle step.
+- **Runtime:** Node.js 24+ (ESM) and Pi 1.7.0+.
+- **Build:** `src/` stays the source of truth and runs unbundled under Node 24 type-stripping (tests) — no bundler. `npm run build` runs `tsc -p tsconfig.build.json` to emit plain ESM JavaScript plus source maps into `dist/`, the artifact Pi and npm consumers load. `tsconfig.build.json` sets `rewriteRelativeImportExtensions`, so the `.ts` relative imports are emitted as `.js`.
+- **Pi entry point:** `package.json` `pi.extensions` points at `./dist/extension/index.js`, so `dist/` must exist before `pi install .` / `pi -e .` for a local checkout; `prepare` and `prepack` build it for `npm install` and for git/npm installs. Never point `pi.extensions` back at `src/`.
 - **Erasable TypeScript:** Use `import type` (`verbatimModuleSyntax`), `.ts` extensions in relative imports, and no `enum`, `namespace`, or constructor parameter properties.
 - **Dependencies:**
   - `dependencies`: empty (Node built-ins only: `node:async_hooks`, `node:fs/promises`, `node:path`, `node:child_process`).
@@ -43,7 +45,8 @@ src/
 skills/
   swarm-pane/SKILL.md
   swarm-monitor/SKILL.md
-test/           # Unit & integration suites (node:test)
+test/           # Unit & integration suites (node:test), run against src/
+dist/           # Generated ESM build (tsc); the Pi entry point lives here
 ```
 
 ## Commands (available once `DC-1` lands `package.json`)
@@ -52,5 +55,8 @@ test/           # Unit & integration suites (node:test)
 npm test               # node --test --test-isolation=none "test/**/*.test.ts"
 npm run typecheck      # tsc --noEmit
 npm run format:check   # biome check .
-pi install .           # install local package into Pi
+npm run build          # clean + tsc -p tsconfig.build.json -> dist/
+pi install .           # install local package into Pi (needs a fresh dist/)
 ```
+
+Tests import `src/` directly, so a build is not needed to run them; rebuild before `pi install .` or `pi -e .` after changing `src/`.
