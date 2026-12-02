@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, type TestContext, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 
 /**
  * Release smoke test: the built package, loaded by a real `pi` process on a fresh profile, must
@@ -197,7 +197,7 @@ const packedFiles = async (): Promise<string[]> => {
 const extensionDiagnostics = (stderr: string): string[] =>
   stderr
     .split("\n")
-    .map((line) => line.replace(/\u001B\[[0-9;]*m/g, "").trim())
+    .map((line) => stripVTControlCharacters(line).trim())
     .filter((line) => /^(?:Error|Warning): /.test(line) && /extension/i.test(line));
 
 const commandsOf = (records: RpcRecord[]): CommandEntry[] => {
