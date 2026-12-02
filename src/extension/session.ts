@@ -79,11 +79,16 @@ const backup = async (file: string): Promise<void> => {
  * The roster for one swarm, backed up and replaced when its file cannot be read. Recovery is the
  * caller's job because `RosterStore` must never destroy the only copy of a swarm (CT-4).
  */
-const openRoster = async (options: SwarmSessionOptions, swarmDir: string): Promise<RosterStore> => {
+const openRoster = async (
+  options: SwarmSessionOptions,
+  swarmDir: string,
+  onChange: () => void,
+): Promise<RosterStore> => {
   try {
     return await RosterStore.open({
       swarmDir,
       coordinatorModel: options.coordinatorModel,
+      onChange,
     });
   } catch (error) {
     const file = path.join(swarmDir, "roster.json");
@@ -96,7 +101,7 @@ const openRoster = async (options: SwarmSessionOptions, swarmDir: string): Promi
       `pi-swarm: moved the unreadable ${path.basename(file)} to ${path.basename(file)}.bak; starting with an empty roster (${detail(error)})`,
       "warning",
     );
-    return RosterStore.open({ swarmDir, coordinatorModel: options.coordinatorModel });
+    return RosterStore.open({ swarmDir, coordinatorModel: options.coordinatorModel, onChange });
   }
 };
 
@@ -143,6 +148,7 @@ export class SwarmSession {
   /** Whether a swarm was already running when this session opened, which activates its tools. */
   readonly active: boolean;
   readonly #shutdownTimeoutMs: number;
+  readonly #listeners: Set<() => void>;
   #closed = false;
 
   private constructor(input: {
@@ -155,6 +161,7 @@ export class SwarmSession {
     watchdog: StallWatchdog;
     active: boolean;
     shutdownTimeoutMs: number;
+    listeners: Set<() => void>;
   }) {
     this.swarmDir = input.swarmDir;
     this.roster = input.roster;
@@ -165,11 +172,35 @@ export class SwarmSession {
     this.watchdog = input.watchdog;
     this.active = input.active;
     this.#shutdownTimeoutMs = input.shutdownTimeoutMs;
+    this.#listeners = input.listeners;
+  }
+
+  /**
+   * One call per board post and committed roster write, until the returned function is invoked.
+   * The UI subscribes here instead of polling, so a change reaches a mounted panel as it happens.
+   */
+  watch(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
   }
 
   static async open(options: SwarmSessionOptions): Promise<SwarmSession> {
     const swarmDir = swarmDirFor(options.agentDir, options.sessionId);
-    const roster = await openRoster(options, swarmDir);
+    // A display listener may redraw during any write, so a throw is contained here rather than
+    // surfacing as a failed post or a failed roster mutation.
+    const listeners = new Set<() => void>();
+    const changed = (): void => {
+      for (const listener of [...listeners]) {
+        try {
+          listener();
+        } catch {
+          // A display listener must never fail the write that announced the change.
+        }
+      }
+    };
+    const roster = await openRoster(options, swarmDir, changed);
 
     // A worker that was live when Pi ended has no session now. Mark it stopped before the board and
     // the runtime read the roster, so a mention is what revives it, never a stale `working` row.
@@ -198,7 +229,10 @@ export class SwarmSession {
         if (runtime === undefined) return;
         void runtime.wake(member, posts);
       },
-      (post) => watchdog?.observe(post),
+      (post) => {
+        changed();
+        watchdog?.observe(post);
+      },
     );
     const workspace = new WorkspaceManager({ swarmDir });
     // The bound tools close over the orchestrator the worker runtime is created before, so the
@@ -269,6 +303,7 @@ export class SwarmSession {
       watchdog: stall,
       active,
       shutdownTimeoutMs: options.shutdownTimeoutMs,
+      listeners,
     });
   }
 

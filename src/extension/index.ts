@@ -13,6 +13,7 @@ import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
 import { renderWidget, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
 import { SwarmPanel } from "../ui/panel.ts";
+import { readPlan } from "../ui/plan.ts";
 import { DEFAULT_SHUTDOWN_TIMEOUT_MS, SwarmSession } from "./session.ts";
 import type { WatchdogScheduler } from "./watchdog.ts";
 
@@ -115,10 +116,17 @@ export const createSwarmExtension = (
       const result = bound.board.readBoard({ member: COORDINATOR, limit });
       return result.kind === "posts" ? result.posts : [];
     },
-    planFile: path.join(bound.swarmDir, "plan.json"),
+    plan: () => readPlan(path.join(bound.swarmDir, "plan.json")),
     transcriptFile: (name) => bound.runtime.sessionFile(name),
+    watch: (listener) => bound.watch(listener),
     baseDir: cwd,
   });
+
+  /** The overlay's kill action: the orchestrator answers for the coordinator, as its tools do. */
+  const killMember = async (bound: SwarmSession, name: string): Promise<string> => {
+    await bound.orchestrator.kill(COORDINATOR, name);
+    return `killed ${name}`;
+  };
 
   /** Mount the compact widget and footer status; one panel owns the live refresh per mount. */
   const mountTui = (ctx: ExtensionContext, bound: SwarmSession): void => {
@@ -130,6 +138,7 @@ export const createSwarmExtension = (
         tui,
         onStatus: (text) => ctx.ui.setStatus(STATUS_KEY, text),
         hyperlinks: getCapabilities().hyperlinks,
+        onKill: (name) => killMember(bound, name),
       });
       void panel.refresh();
       return panel;
@@ -147,6 +156,7 @@ export const createSwarmExtension = (
           done,
           onStatus: (text) => ctx.ui.setStatus(STATUS_KEY, text),
           hyperlinks: getCapabilities().hyperlinks,
+          onKill: (name) => killMember(bound, name),
         }),
       { overlay: true },
     );
@@ -233,6 +243,17 @@ export const createSwarmExtension = (
         return;
       }
       if (ctx.mode !== "tui") return;
+      await openOverlay(ctx, bound);
+    },
+  });
+
+  // A shortcut is a second way into the same overlay, never a second activation path: it needs a
+  // bound, active swarm and a terminal, and stays silent otherwise.
+  pi.registerShortcut("alt+s", {
+    description: "Open the swarm overview",
+    handler: async (ctx) => {
+      const bound = session;
+      if (!active || bound === undefined || ctx.mode !== "tui") return;
       await openOverlay(ctx, bound);
     },
   });
