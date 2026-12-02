@@ -1,0 +1,342 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  type FauxResponseStep,
+  fauxAssistantMessage,
+  fauxProvider,
+} from "@earendil-works/pi-ai";
+import {
+  type AgentSession,
+  type CreateAgentSessionResult,
+  createAgentSession,
+  type ExtensionAPI,
+  type ExtensionContext,
+  ModelRuntime,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import {
+  createSwarmExtension,
+  DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  type SwarmExtensionOptions,
+} from "../../src/extension/index.ts";
+import type { RosterMember } from "../../src/runtime/roster.ts";
+import type { SessionRequest } from "../../src/runtime/worker-runtime.ts";
+
+export interface UiCalls {
+  notify: [string, string | undefined][];
+  setWidget: [string, unknown][];
+  setStatus: [string, string | undefined][];
+  custom: unknown[][];
+}
+
+type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+
+export interface FakePi {
+  active: string[];
+  tools: Map<string, ToolDefinition>;
+  handlers: Map<string, Handler[]>;
+  sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[];
+}
+
+export interface ExtensionInstance {
+  pi: FakePi;
+  ctx: ExtensionContext;
+  uiCalls: UiCalls;
+  tools: Map<string, ToolDefinition>;
+  activeTools(): string[];
+  call(name: string, params: unknown): Promise<{ content: { type: string; text: string }[] }>;
+  emit(
+    event: "session_start" | "session_before_switch" | "session_shutdown",
+    payload: Record<string, unknown>,
+  ): Promise<void>;
+}
+
+export interface ExtensionHarness {
+  base: string;
+  agentDir: string;
+  repo: string;
+  sessionId: string;
+  swarmDir: string;
+  faux: ReturnType<typeof fauxProvider>;
+  modelRef: string;
+  modelRuntime: ModelRuntime;
+  /** Every worker session the real SDK created, by worker name, in creation order. */
+  sessions: Map<string, AgentSession[]>;
+  /** The prompts each worker session was dispatched, by worker name, in dispatch order. */
+  prompts: Map<string, { text: string; options: unknown }[]>;
+  /** The instances started through this harness, in start order. */
+  instances: ExtensionInstance[];
+  respond: (steps: FauxResponseStep[]) => void;
+  start: (options?: { mode?: string; sessionId?: string; shutdownTimeoutMs?: number }) => Promise<ExtensionInstance>;
+  sessionsFor: (name: string) => AgentSession[];
+  sessionFor: (name: string) => AgentSession;
+  cleanup: () => Promise<void>;
+}
+
+const known = (pi: FakePi): Set<string> => new Set(["read", ...pi.tools.keys()]);
+
+const setActive = (pi: FakePi, names: string[]): void => {
+  const allowed = known(pi);
+  pi.active = [...new Set(names.filter((name) => allowed.has(name)))];
+};
+
+/** The harness's `ctx.ui` records every call so a test can assert TUI-only behavior. */
+const createContext = (mode: string, repo: string, sessionId: string, ctxModel: unknown): {
+  ctx: ExtensionContext;
+  uiCalls: UiCalls;
+} => {
+  const uiCalls: UiCalls = { notify: [], setWidget: [], setStatus: [], custom: [] };
+  const model = ctxModel as { provider: string; id: string };
+  const ctx = {
+    get mode() {
+      return mode;
+    },
+    cwd: repo,
+    ui: {
+      notify: (message: string, type?: string) => uiCalls.notify.push([message, type]),
+      setWidget: (key: string, content: unknown) => uiCalls.setWidget.push([key, content]),
+      setStatus: (key: string, text?: string) => uiCalls.setStatus.push([key, text]),
+      custom: (...args: unknown[]) => {
+        uiCalls.custom.push(args);
+        return Promise.resolve(undefined);
+      },
+    },
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getSessionFile: () => undefined,
+    },
+    modelRegistry: {
+      getAvailable: () => [model],
+      getAll: () => [model],
+      find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
+    },
+    model,
+    isIdle: () => true,
+  } as unknown as ExtensionContext;
+  return { ctx, uiCalls };
+};
+
+/**
+ * One extension host on a temp agent directory: the fake `ExtensionAPI` and context Pi would
+ * supply, the real `ModelRuntime` over the faux provider, and the real `createAgentSession`, whose
+ * sessions this records so a test can drive and inspect a worker's turn.
+ */
+export async function createExtensionHarness(): Promise<ExtensionHarness> {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-extension-"));
+  const agentDir = path.join(base, "agent");
+  const repo = path.join(base, "repo");
+  await mkdir(agentDir, { recursive: true });
+  await mkdir(repo, { recursive: true });
+
+  const faux = fauxProvider({ models: [{ id: "faux-1" }] });
+  const model = faux.getModel();
+  const modelRef = `${model.provider}/${model.id}`;
+  const modelRuntime = await ModelRuntime.create({
+    authPath: path.join(agentDir, "auth.json"),
+    modelsPath: path.join(agentDir, "models.json"),
+  });
+  modelRuntime.registerNativeProvider(faux.provider);
+  await modelRuntime.setRuntimeApiKey(faux.provider.id, "test");
+
+  const sessions = new Map<string, AgentSession[]>();
+  const prompts = new Map<string, { text: string; options: unknown }[]>();
+  const instances: ExtensionInstance[] = [];
+  const sessionId = "s1";
+
+  const createSession = async (request: SessionRequest): Promise<CreateAgentSessionResult> => {
+    const result = await createAgentSession(request.options);
+    const session = result.session;
+    const name = request.name;
+    const list = sessions.get(name) ?? [];
+    list.push(session);
+    sessions.set(name, list);
+    const dispatched = prompts.get(name) ?? [];
+    prompts.set(name, dispatched);
+    const original = session.prompt.bind(session);
+    session.prompt = (text: string, options?: Parameters<AgentSession["prompt"]>[1]) => {
+      dispatched.push({ text, options });
+      return original(text, options);
+    };
+    return result;
+  };
+
+  const options: SwarmExtensionOptions = {
+    agentDir,
+    modelRuntime,
+    createSession,
+    workerExtensions: "none",
+  };
+
+  const start = async (
+    startOptions: { mode?: string; sessionId?: string; shutdownTimeoutMs?: number } = {},
+  ): Promise<ExtensionInstance> => {
+    const pi: FakePi = {
+      active: ["read"],
+      tools: new Map(),
+      handlers: new Map(),
+      sent: [],
+    };
+    const api = {
+      on: (event: string, handler: Handler) => {
+        const list = pi.handlers.get(event) ?? [];
+        list.push(handler);
+        pi.handlers.set(event, list);
+        return () => {
+          const index = list.indexOf(handler);
+          if (index >= 0) list.splice(index, 1);
+        };
+      },
+      registerTool: (tool: ToolDefinition) => {
+        pi.tools.set(tool.name, tool);
+        if (tool.defaultActive !== false) setActive(pi, [...pi.active, tool.name]);
+      },
+      getActiveTools: () => [...pi.active],
+      setActiveTools: (names: string[]) => setActive(pi, names),
+      sendMessage: (message: Record<string, unknown>, sendOptions?: Record<string, unknown>) => {
+        pi.sent.push({ message, options: sendOptions });
+      },
+      setModel: async () => true,
+      getAllTools: () => [...pi.tools.values()],
+    } as unknown as ExtensionAPI;
+
+    const { ctx, uiCalls } = createContext(
+      startOptions.mode ?? "json",
+      repo,
+      startOptions.sessionId ?? sessionId,
+      model,
+    );
+    createSwarmExtension(api, {
+      ...options,
+      ...(startOptions.shutdownTimeoutMs === undefined
+        ? {}
+        : { shutdownTimeoutMs: startOptions.shutdownTimeoutMs }),
+    });
+
+    const emit = async (
+      event: "session_start" | "session_before_switch" | "session_shutdown",
+      payload: Record<string, unknown>,
+    ): Promise<void> => {
+      const list = pi.handlers.get(event) ?? [];
+      if (event === "session_start" && list.length === 0) {
+        throw new Error("the extension registered no session_start handler");
+      }
+      for (const handler of list) await handler({ type: event, ...payload }, ctx);
+    };
+
+    const instance: ExtensionInstance = {
+      pi,
+      ctx,
+      uiCalls,
+      tools: pi.tools,
+      activeTools: () => [...pi.active],
+      call: async (name: string, params: unknown) => {
+        const tool = pi.tools.get(name);
+        if (tool === undefined) throw new Error(`tool "${name}" is not registered`);
+        return (await tool.execute("call-1", params as never, undefined, undefined, ctx)) as {
+          content: { type: string; text: string }[];
+        };
+      },
+      emit,
+    };
+    instances.push(instance);
+    await emit(
+      "session_start",
+      startOptions.sessionId === undefined ? { reason: "startup" } : { reason: "resume" },
+    );
+    return instance;
+  };
+
+  return {
+    base,
+    agentDir,
+    repo,
+    sessionId,
+    get swarmDir() {
+      return swarmDirFor(agentDir, sessionId);
+    },
+    faux,
+    modelRef,
+    modelRuntime,
+    sessions,
+    prompts,
+    instances,
+    respond: (steps) => faux.appendResponses(steps),
+    start,
+    sessionsFor: (name) => sessions.get(name) ?? [],
+    sessionFor: (name) => {
+      const list = sessions.get(name) ?? [];
+      const session = list.at(-1);
+      if (session === undefined) throw new Error(`no session recorded for "${name}"`);
+      return session;
+    },
+    cleanup: async () => {
+      for (const instance of instances) {
+        try {
+          await instance.emit("session_shutdown", { reason: "quit" });
+        } catch {
+          // A test that already shut an instance down owns the rest of its cleanup.
+        }
+      }
+      await rm(base, { recursive: true, force: true });
+    },
+  };
+}
+
+/** The directory the extension binds for one session, with its id containment applied. */
+export const swarmDirFor = (agentDir: string, sessionId: string): string =>
+  path.join(agentDir, "swarm", sessionId.replace(/[^A-Za-z0-9_-]/g, "_"));
+
+export const member = (name: string, overrides: Partial<RosterMember> = {}): RosterMember => ({
+  name,
+  role: "worker",
+  state: "working",
+  model: "faux/faux-1",
+  channels: ["main"],
+  spawner: "coordinator",
+  depth: 1,
+  sessionFile: null,
+  workspaceRecord: null,
+  readSeq: 0,
+  lastPostSeq: 0,
+  parkedOn: null,
+  ...overrides,
+});
+
+export const coordinator = (overrides: Partial<RosterMember> = {}): RosterMember =>
+  member("coordinator", { role: "coordinator", spawner: null, depth: 0, ...overrides });
+
+/** Write one roster document where the extension will look for it. */
+export const writeRoster = async (
+  swarmDir: string,
+  title: string | null,
+  members: readonly RosterMember[],
+): Promise<string> => {
+  await mkdir(swarmDir, { recursive: true });
+  const file = path.join(swarmDir, "roster.json");
+  await writeFile(file, `${JSON.stringify({ title, members }, null, 2)}\n`);
+  return file;
+};
+
+/** One complete board line, as `BoardStore` appends it. */
+export const boardLine = (post: {
+  seq: number;
+  member: string;
+  channel: string;
+  text: string;
+  mentions?: string[];
+}): string =>
+  JSON.stringify({
+    seq: post.seq,
+    ts: "2025-01-01T00:00:00.000Z",
+    member: post.member,
+    channel: post.channel,
+    text: post.text,
+    mentions: post.mentions ?? [],
+  });
+
+/** The parsed result of a tool call whose result is JSON text. */
+export const toolResult = <T>(result: { content: { type: string; text: string }[] }): T =>
+  JSON.parse(result.content[0].text) as T;
+
+export { DEFAULT_SHUTDOWN_TIMEOUT_MS, fauxAssistantMessage };
