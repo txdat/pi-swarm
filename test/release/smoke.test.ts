@@ -12,17 +12,22 @@ import { promisify } from "node:util";
  * mount `dist/extension/index.js` and report no extension diagnostics.
  *
  * The checks run in RPC mode because `get_commands` proves the entry actually mounted without
- * calling a model, which `--mode json` would need to reach the same point. `-e .` covers the local
- * checkout path; `pi install` covers the packaged path, which is the only one where Pi computes the
- * `peerDependencies` warning from the package manifest.
+ * calling a model, which `--mode json` would need to reach the same point. Three artifacts are
+ * covered: `-e .` loads the checkout, the `npm pack` listing proves the published tarball ships the
+ * entry, and `pi install` loads the package manifest, which is where Pi computes the
+ * `peerDependencies` warning. Installing a directory never packs it, so the listing check is what
+ * covers what npm actually publishes.
  */
 
 const run = promisify(execFile);
 
 const repoRoot = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const distEntry = path.join(repoRoot, "dist", "extension", "index.js");
+const packedEntry = path.join("dist", "extension", "index.js");
 const piBin = process.env.PI_SMOKE_PI ?? "pi";
 const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+/** Without `pi` the file fails, so a release never passes on an unverified entry; set this to skip. */
+const SKIP_ENV = "PI_SWARM_SKIP_RELEASE_SMOKE";
 
 const RPC_TIMEOUT_MS = 60_000;
 
@@ -59,7 +64,13 @@ const childEnv = (agentDir: string): NodeJS.ProcessEnv => {
       env[key] = value;
     }
   }
-  return { ...env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" };
+  return {
+    ...env,
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_OFFLINE: "1",
+    NO_COLOR: "1",
+    FORCE_COLOR: "0",
+  };
 };
 
 const freshAgentDir = async (label: string): Promise<string> => {
@@ -168,11 +179,25 @@ const askCommands = async (
   return { records, stderr: diagnostics };
 };
 
+/** The published tarball's file list, which is what `files` in package.json decides. */
+const packedFiles = async (): Promise<string[]> => {
+  try {
+    const { stdout } = await run(npmBin, ["pack", "--pack-destination", workDir, "--json"], {
+      cwd: repoRoot,
+    });
+    const [tarball] = JSON.parse(stdout) as { files: { path: string }[] }[];
+    assert.ok(tarball, `npm pack listed no tarball:\n${stdout}`);
+    return tarball.files.map((file) => file.path);
+  } catch (error) {
+    throw new Error(`npm pack failed:\n${detail(error)}`);
+  }
+};
+
 /** Pi prints startup diagnostics on stderr; an extension problem is an `Error:` or `Warning:` line naming one. */
 const extensionDiagnostics = (stderr: string): string[] =>
   stderr
     .split("\n")
-    .map((line) => line.trim())
+    .map((line) => line.replace(/\u001B\[[0-9;]*m/g, "").trim())
     .filter((line) => /^(?:Error|Warning): /.test(line) && /extension/i.test(line));
 
 const commandsOf = (records: RpcRecord[]): CommandEntry[] => {
@@ -214,8 +239,12 @@ before(async () => {
   try {
     await run(piBin, ["--version"]);
   } catch (error) {
-    unavailable = `the pi CLI could not run (${detail(error)}); put pi 1.7 on PATH or set PI_SMOKE_PI to run the release smoke test`;
-    return;
+    const message = `the pi CLI could not run (${detail(error)}); put pi 1.7 on PATH or set PI_SMOKE_PI`;
+    if (process.env[SKIP_ENV] === "1") {
+      unavailable = `${message}, and ${SKIP_ENV}=1 skips the release smoke test`;
+      return;
+    }
+    throw new Error(`${message}, or set ${SKIP_ENV}=1 to skip the release smoke test`);
   }
   await buildArtifact();
 });
@@ -240,10 +269,16 @@ test("pi -e . mounts the built entry on a fresh profile without extension diagno
   assert.equal(swarmCommand(records).sourceInfo?.path, distEntry);
 });
 
-test("an installed release loads the packaged entry and reports no extension warnings", async (t) => {
+test("the published tarball ships the entry that pi install then loads", async (t) => {
   if (!requiresPi(t)) {
     return;
   }
+  const packed = await packedFiles();
+  assert.ok(
+    packed.includes(packedEntry),
+    `the published tarball does not ship ${packedEntry}; it lists: ${JSON.stringify(packed)}`,
+  );
+
   const agentDir = await freshAgentDir("installed");
   await installPackage(agentDir, repoRoot);
   const { records, stderr } = await askCommands(agentDir);
