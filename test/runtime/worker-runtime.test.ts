@@ -1,0 +1,446 @@
+import assert from "node:assert/strict";
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { BoardPost } from "../../src/board/board-store.ts";
+import {
+  createSpawnHarness,
+  firstRequest,
+  readBoardFile,
+  worktrees,
+  type SpawnHarness,
+} from "./spawn-fixture.ts";
+
+const MODEL = "faux/faux-1";
+
+const add = (harness: SpawnHarness, input: Record<string, unknown>) =>
+  harness.orchestrator.add("coordinator", {
+    model: MODEL,
+    workspace: "inherit",
+    ...input,
+  });
+
+const idle = async (harness: SpawnHarness, name: string): Promise<void> => {
+  const session = harness.sessions.get(name);
+  assert.ok(session !== undefined, `no session recorded for "${name}"`);
+  await session.waitForIdle();
+};
+
+const status = async (harness: SpawnHarness) =>
+  harness.orchestrator.status("coordinator");
+
+const row = (rows: Awaited<ReturnType<typeof status>>, name: string) => {
+  const found = rows.members.find((member) => member.name === name);
+  assert.ok(found !== undefined, `no roster row for "${name}"`);
+  return found;
+};
+
+const transcriptText = (session: AgentSession, role: string): string[] => {
+  const texts: string[] = [];
+  for (const message of session.state.messages) {
+    if (message.role !== role) continue;
+    const content = message.content;
+    if (typeof content === "string") {
+      texts.push(content);
+      continue;
+    }
+    for (const block of content) {
+      if (block.type === "text") texts.push(block.text);
+    }
+  }
+  return texts;
+};
+
+const lastPost = async (harness: SpawnHarness): Promise<BoardPost> => {
+  const posts = await readBoardFile(harness.swarmDir);
+  const post = posts.at(-1);
+  assert.ok(post !== undefined, "the board is empty");
+  return post;
+};
+
+test("a spawn persists a working member and its brief before the first request", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  let postsAtRequest: BoardPost[] = [];
+  const first = firstRequest();
+  harness.respond([
+    async () => {
+      postsAtRequest = await readBoardFile(harness.swarmDir);
+      return fauxAssistantMessage("working");
+    },
+  ]);
+
+  const cwdBefore = process.cwd();
+  const spawned = await add(harness, { name: "w1", brief: "do the thing" });
+  await first.requested;
+  await idle(harness, "w1");
+
+  const rows = await status(harness);
+  const w1 = row(rows, "w1");
+  assert.deepEqual(
+    { role: w1.role, state: w1.state, model: w1.model, channels: w1.channels, spawner: w1.spawner, depth: w1.depth },
+    { role: "worker", state: "working", model: MODEL, channels: ["main"], spawner: "coordinator", depth: 1 },
+  );
+  assert.equal(spawned.members.length, 1);
+  const persisted = harness.roster.get("w1");
+  assert.ok(persisted !== null && typeof persisted?.sessionFile === "string");
+  assert.deepEqual(persisted?.workspaceRecord, {
+    mode: "inherit",
+    path: harness.repo,
+    managed: false,
+    cleanupPending: false,
+    repoRoot: null,
+  });
+  assert.equal(process.cwd(), cwdBefore);
+  assert.equal(harness.options.get("w1")?.cwd, harness.repo);
+
+  const post = postsAtRequest.at(-1);
+  assert.ok(post !== undefined);
+  assert.deepEqual(
+    { member: post.member, channel: post.channel, text: post.text, mentions: post.mentions },
+    { member: "coordinator", channel: "main", text: "@w1 do the thing", mentions: ["w1"] },
+  );
+  assert.equal(postsAtRequest.length, 1);
+});
+
+test("spawn latency keeps its p95 under the 250 ms budget", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  const latencies: number[] = [];
+  for (let index = 1; index <= 20; index += 1) {
+    const name = `w${index}`;
+    const first = firstRequest();
+    harness.respond([first.step]);
+    const start = performance.now();
+    await add(harness, { name, brief: "work" });
+    const requestAt = await first.requested;
+    latencies.push(requestAt - start);
+  }
+
+  const sorted = [...latencies].sort((left, right) => left - right);
+  const p95 = sorted[Math.ceil(0.95 * sorted.length) - 1];
+  assert.equal(sorted.length, 20);
+  assert.ok(p95 <= 250, `p95 spawn latency was ${p95.toFixed(1)} ms`);
+});
+
+test("briefs and wakeups are dispatched with prompt templates disabled", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("first")]);
+  await add(harness, { name: "w1", brief: "/literal-brief" });
+  await idle(harness, "w1");
+
+  harness.respond([fauxAssistantMessage("second")]);
+  await harness.runtime.post("coordinator", "@w1 /literal-wake");
+  await idle(harness, "w1");
+
+  const dispatched = harness.prompts.get("w1") ?? [];
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[0].text, "/literal-brief");
+  assert.match(dispatched[1].text, /^#\d+ coordinator in main: @w1 \/literal-wake$/);
+  for (const call of dispatched) {
+    assert.deepEqual(
+      (call.options as { expandPromptTemplates?: boolean }).expandPromptTemplates,
+      false,
+    );
+  }
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  const user = transcriptText(session, "user");
+  assert.ok(user.includes("/literal-brief"));
+  assert.ok(user.some((text) => text.includes("/literal-wake")));
+});
+
+test("a settled park waits on its since and a plain settle waits too", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 0 })]),
+    fauxAssistantMessage("parked now"),
+  ]);
+  await add(harness, { name: "w1", brief: "wait" });
+  await idle(harness, "w1");
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await add(harness, { name: "w2", brief: "plain" });
+  await idle(harness, "w2");
+
+  const rows = await status(harness);
+  assert.equal(row(rows, "w1").state, "waiting");
+  assert.equal(row(rows, "w1").parkedOn, 0);
+  assert.equal(row(rows, "w2").state, "waiting");
+  assert.equal(row(rows, "w2").parkedOn, null);
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  const toolResults = transcriptText(session, "toolResult");
+  assert.deepEqual(toolResults, ['{"status":"parked","since":0,"mentionsOnly":true}']);
+});
+
+test("an idle worker wakes once with the post that mentions it", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 0 })]),
+    fauxAssistantMessage("parked now"),
+  ]);
+  await add(harness, { name: "w1", brief: "wait" });
+  await idle(harness, "w1");
+
+  let stateAtRequest: string | undefined;
+  harness.respond([
+    async () => {
+      stateAtRequest = (await status(harness)).members.find((member) => member.name === "w1")?.state;
+      return fauxAssistantMessage("continued");
+    },
+  ]);
+  await harness.runtime.post("coordinator", "@w1 please continue");
+  await idle(harness, "w1");
+
+  const rows = await status(harness);
+  assert.equal(stateAtRequest, "working");
+  assert.equal(row(rows, "w1").state, "waiting");
+  assert.equal(row(rows, "w1").parkedOn, null);
+
+  const dispatched = harness.prompts.get("w1") ?? [];
+  assert.equal(dispatched.length, 2);
+  assert.match(dispatched[1].text, /^#\d+ coordinator in main: @w1 please continue$/);
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  const user = transcriptText(session, "user");
+  assert.equal(user.filter((text) => text.includes("please continue")).length, 1);
+});
+
+test("a post that arrives before the settle is dispatched once after it", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 0 })]),
+    async () => {
+      await harness.runtime.post("coordinator", "@w1 race");
+      return fauxAssistantMessage("settling");
+    },
+    fauxAssistantMessage("woken"),
+  ]);
+  await add(harness, { name: "w1", brief: "wait" });
+  await idle(harness, "w1");
+
+  const rows = await status(harness);
+  assert.equal(row(rows, "w1").state, "waiting");
+  assert.equal(row(rows, "w1").parkedOn, null);
+
+  const dispatched = harness.prompts.get("w1") ?? [];
+  assert.equal(dispatched.length, 2);
+  assert.match(dispatched[1].text, /^#\d+ coordinator in main: @w1 race$/);
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  const user = transcriptText(session, "user");
+  assert.equal(user.filter((text) => text.includes("@w1 race")).length, 1);
+});
+
+test("a failed session leaves no roster row, workspace, or brief", async (t) => {
+  const harness = await createSpawnHarness({
+    createSession: async () => {
+      throw new Error("session init failed");
+    },
+  });
+  t.after(harness.cleanup);
+
+  await assert.rejects(
+    add(harness, { name: "w1", brief: "x", workspace: "share" }),
+    (error: Error) => {
+      assert.match(error.message, /w1/);
+      return error.message.includes("session init failed");
+    },
+  );
+
+  const rows = await status(harness);
+  assert.deepEqual(rows.members.map((member) => member.name), ["coordinator"]);
+  assert.deepEqual(await worktrees(harness.repo), []);
+  assert.deepEqual(await readBoardFile(harness.swarmDir), []);
+  await assert.rejects(stat(path.join(harness.swarmDir, "worktrees", "w1")));
+});
+
+test("a failed turn returns the worker to waiting and notifies its spawner", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    () => {
+      throw new Error("quota exhausted");
+    },
+  ]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+
+  const rows = await status(harness);
+  assert.equal(row(rows, "w1").state, "waiting");
+  assert.equal(row(rows, "w1").parkedOn, null);
+  const post = await lastPost(harness);
+  assert.deepEqual(post.mentions, ["coordinator"]);
+  assert.match(post.text, /quota exhausted/);
+});
+
+test("a failed turn after its spawner was killed notifies the coordinator", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("lead")]);
+  await add(harness, { name: "w1", brief: "lead" });
+  await idle(harness, "w1");
+  harness.respond([fauxAssistantMessage("helper")]);
+  await harness.orchestrator.add("w1", { name: "h1", brief: "help", model: MODEL });
+  await idle(harness, "h1");
+
+  await harness.orchestrator.kill("coordinator", "w1");
+  harness.respond([
+    () => {
+      throw new Error("provider down");
+    },
+  ]);
+  await harness.runtime.post("coordinator", "@h1 go");
+  await idle(harness, "h1");
+
+  const rows = await status(harness);
+  assert.equal(row(rows, "h1").state, "waiting");
+  const post = await lastPost(harness);
+  assert.deepEqual(post.mentions, ["coordinator"]);
+  assert.match(post.text, /provider down/);
+});
+
+test("kill tears down one member and leaves the helper manageable", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 0 })]),
+    fauxAssistantMessage("parked now"),
+  ]);
+  await add(harness, { name: "w1", brief: "wait", workspace: "share" });
+  await idle(harness, "w1");
+  assert.equal((await status(harness)).members.find((member) => member.name === "w1")?.parkedOn, 0);
+
+  harness.respond([fauxAssistantMessage("helper")]);
+  await harness.orchestrator.add("w1", { name: "h1", brief: "help", model: MODEL });
+  await idle(harness, "h1");
+
+  const killed = await harness.orchestrator.kill("coordinator", "w1");
+  assert.equal(killed.workspace.status, "cleaned");
+
+  const rows = await status(harness);
+  assert.equal(row(rows, "w1").state, "killed");
+  assert.equal(row(rows, "w1").parkedOn, null);
+  assert.notEqual(row(rows, "h1").state, "killed");
+  assert.deepEqual(await worktrees(harness.repo), []);
+
+  const board = harness.board.readBoard({ member: "coordinator", status: true });
+  assert.equal(board.kind, "roster");
+  if (board.kind === "roster") {
+    assert.equal(board.members.find((member) => member.name === "w1")?.parkedOn, null);
+  }
+
+  const promptsBefore = harness.prompts.get("w1")?.length ?? 0;
+  const receipt = await harness.runtime.post("coordinator", "@w1 still there?");
+  assert.deepEqual(receipt.warnings, ["killed mention @w1"]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.prompts.get("w1")?.length, promptsBefore);
+
+  const killedHelper = await harness.orchestrator.kill("coordinator", "h1");
+  assert.equal(killedHelper.name, "h1");
+  assert.equal(row(await status(harness), "h1").state, "killed");
+});
+
+test("a denied kill changes no roster, board, or park state", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("one")]);
+  await add(harness, { name: "w1", brief: "lead" });
+  await idle(harness, "w1");
+  harness.respond([fauxAssistantMessage("two")]);
+  await add(harness, { name: "w2", brief: "peer" });
+  await idle(harness, "w2");
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })]),
+    fauxAssistantMessage("parked"),
+  ]);
+  await harness.orchestrator.add("w1", { name: "h1", brief: "help", model: MODEL });
+  await idle(harness, "h1");
+
+  const before = await status(harness);
+  const postsBefore = (await readBoardFile(harness.swarmDir)).length;
+
+  await assert.rejects(harness.orchestrator.kill("w1", "w2"), /may not kill/);
+  await assert.rejects(harness.orchestrator.kill("w1", "coordinator"), /may not kill/);
+
+  const after = await status(harness);
+  assert.deepEqual(
+    after.members.map((member) => [member.name, member.state]),
+    before.members.map((member) => [member.name, member.state]),
+  );
+  assert.equal((await readBoardFile(harness.swarmDir)).length, postsBefore);
+  assert.equal(row(after, "h1").parkedOn, 3);
+
+  const killed = await harness.orchestrator.kill("w1", "h1");
+  assert.equal(killed.name, "h1");
+  const final = await status(harness);
+  assert.equal(row(final, "h1").state, "killed");
+  assert.equal(row(final, "w2").state, "waiting");
+});
+
+test("an unknown model creates no member, workspace, or post", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  await assert.rejects(
+    add(harness, { name: "w1", brief: "x", model: "nope/missing", workspace: "share" }),
+    /nope\/missing/,
+  );
+
+  const rows = await status(harness);
+  assert.deepEqual(rows.members.map((member) => member.name), ["coordinator"]);
+  assert.deepEqual(await readBoardFile(harness.swarmDir), []);
+  assert.deepEqual(await worktrees(harness.repo), []);
+});
+
+test("tasks and counts spawn one member per name", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("pair one"), fauxAssistantMessage("pair two")]);
+  await add(harness, { name: "pair", tasks: ["alpha", "beta"] });
+  assert.equal(harness.sessions.has("pair"), false);
+
+  harness.respond([fauxAssistantMessage("team one"), fauxAssistantMessage("team two")]);
+  await harness.orchestrator.add("coordinator", { name: "team", n: 2, brief: "same", model: MODEL });
+
+  await assert.rejects(
+    add(harness, { name: "both", n: 2, tasks: ["x"] }),
+    /n or tasks/,
+  );
+
+  const rows = await status(harness);
+  const names = rows.members.map((member) => member.name);
+  assert.ok(names.includes("pair-1"));
+  assert.ok(names.includes("pair-2"));
+  assert.ok(names.includes("team-1"));
+  assert.ok(names.includes("team-2"));
+  assert.equal(names.some((name) => name.startsWith("both")), false);
+
+  const texts = (await readBoardFile(harness.swarmDir)).map((post) => post.text);
+  assert.ok(texts.includes("@pair-1 alpha"));
+  assert.ok(texts.includes("@pair-2 beta"));
+  assert.ok(texts.includes("@team-1 same"));
+  assert.ok(texts.includes("@team-2 same"));
+});

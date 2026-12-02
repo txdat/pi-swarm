@@ -1,8 +1,10 @@
 import type { MemberRole } from "../board/board-store.ts";
+import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { SwarmError } from "./errors.ts";
 import type { RosterMember, RosterState } from "./roster.ts";
 import { RosterStore } from "./roster.ts";
+import type { KilledWorker, SpawnedWorker, WorkerRuntime } from "./worker-runtime.ts";
 
 export interface ModelRef {
   provider: string;
@@ -11,6 +13,10 @@ export interface ModelRef {
 
 export interface SwarmOrchestratorOptions {
   swarmDir: string;
+  /** The one roster store the board and the worker runtime read and write; opened here when absent. */
+  roster?: RosterStore;
+  /** Executes `add` and `kill`; actions that spawn or tear down a session need it. */
+  workerRuntime?: WorkerRuntime;
   /** The models `model` validates against, from `ctx.modelRegistry.getAvailable()`. */
   availableModels(): readonly ModelRef[];
   /** Every model known to the registry, listed by the `all` variant of `models`. */
@@ -48,6 +54,21 @@ export interface SwarmTitle {
   title: string;
 }
 
+export interface SwarmAddInput {
+  name: string;
+  brief?: string;
+  model?: string;
+  workspace?: WorkspaceMode;
+  channels?: readonly string[];
+  role?: MemberRole;
+  n?: number;
+  tasks?: readonly string[];
+}
+
+export interface SwarmAddResult {
+  members: SpawnedWorker[];
+}
+
 /**
  * The `swarm` actions that do not spawn or kill: `status`, `models`, and `title`. The roster is
  * the only authority on a caller's role, depth, and spawner, so each action resolves the caller's
@@ -63,11 +84,21 @@ export class SwarmOrchestrator {
   }
 
   static async open(options: SwarmOrchestratorOptions): Promise<SwarmOrchestrator> {
-    const roster = await RosterStore.open({
-      swarmDir: options.swarmDir,
-      coordinatorModel: options.coordinatorModel,
-    });
+    const roster =
+      options.roster ??
+      (await RosterStore.open({
+        swarmDir: options.swarmDir,
+        coordinatorModel: options.coordinatorModel,
+      }));
     return new SwarmOrchestrator(roster, options);
+  }
+
+  async add(_caller: string, _input: SwarmAddInput): Promise<SwarmAddResult> {
+    throw new SwarmError("spawning a worker is not implemented");
+  }
+
+  async kill(_caller: string, _name: string): Promise<KilledWorker> {
+    throw new SwarmError("killing a worker is not implemented");
   }
 
   async status(caller: string): Promise<SwarmStatus> {
