@@ -48,7 +48,7 @@ const readParameters = Type.Object({
 
 const waitParameters = Type.Object({
   since: Type.Number(),
-  mentionsOnly: Type.Optional(Type.Boolean()),
+  mentions_only: Type.Optional(Type.Boolean()),
 });
 
 const result = (value: unknown) => ({
@@ -146,10 +146,10 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm_wait",
     label: "Swarm Wait",
     description:
-      "Park until a post after `since` mentions this member (mentionsOnly, default true). Returns immediately with the unread posts or a parked status; never holds the turn open.",
+      "Park until a post after `since` mentions this member (mentions_only, default true). Returns immediately with the unread posts or a parked status; never holds the turn open.",
     parameters: waitParameters,
     execute: async (_toolCallId, params) =>
-      result(await runtime.wait(caller, params.since, params.mentionsOnly)),
+      result(await runtime.wait(caller, params.since, params.mentions_only)),
   };
 
   return [swarm, postMessage, readBoard, swarmWait];
