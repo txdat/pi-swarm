@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { type Component, getCapabilities, matchesKey, type TUI } from "@earendil-works/pi-tui";
 import {
   readTranscript,
@@ -31,7 +32,9 @@ export class SwarmPanel implements Component {
   #plan: PlanView | null = null;
   #transcript: string[] = [];
   #transcriptFor: string | null = null;
+  #transcriptKey: string | undefined;
   #selected: string | null;
+  #disposed = false;
 
   constructor(source: SwarmPanelSource, options: SwarmPanelOptions) {
     this.#source = source;
@@ -45,18 +48,46 @@ export class SwarmPanel implements Component {
   }
 
   #tick(): void {
-    void this.refresh().then(() => this.#options.tui.requestRender());
+    if (this.#disposed) return;
+    void this.refresh().then(() => {
+      if (!this.#disposed) this.#options.tui.requestRender();
+    });
   }
 
   async refresh(): Promise<void> {
+    if (this.#disposed) return;
     const selected = this.#selected;
     const plan = await readPlan(this.#source.planFile);
-    const file = selected === null ? undefined : this.#source.transcriptFile(selected);
-    const transcript = file === undefined ? [] : await readTranscript(file);
+    if (this.#disposed) return;
+    await this.#refreshTranscript(selected);
+    if (this.#disposed) return;
     this.#plan = plan;
-    this.#transcript = transcript;
-    this.#transcriptFor = selected;
     this.#options.onStatus?.(renderWidget(this.#snapshot())[0] ?? "");
+  }
+
+  /**
+   * A tick costs one `stat`; the session file is parsed only when its size or mtime moved, so a
+   * long worker's transcript is not re-read every second while its conversation is unchanged.
+   */
+  async #refreshTranscript(selected: string | null): Promise<void> {
+    const file = selected === null ? undefined : this.#source.transcriptFile(selected);
+    if (file === undefined) {
+      this.#transcript = [];
+      this.#transcriptFor = selected;
+      this.#transcriptKey = undefined;
+      return;
+    }
+    let key: string;
+    try {
+      const info = await stat(file);
+      key = `${info.mtimeMs}:${info.size}`;
+    } catch {
+      key = "missing";
+    }
+    if (this.#transcriptFor === selected && this.#transcriptKey === key) return;
+    this.#transcript = key === "missing" ? [] : await readTranscript(file);
+    this.#transcriptFor = selected;
+    this.#transcriptKey = key;
   }
 
   #snapshot(): SwarmSnapshot {
@@ -81,6 +112,7 @@ export class SwarmPanel implements Component {
     this.#selected = name;
     this.#transcript = [];
     this.#transcriptFor = null;
+    this.#transcriptKey = undefined;
     this.#tick();
   }
 
@@ -110,6 +142,7 @@ export class SwarmPanel implements Component {
   invalidate(): void {}
 
   dispose(): void {
+    this.#disposed = true;
     if (this.#timer !== undefined) clearInterval(this.#timer);
   }
 }
