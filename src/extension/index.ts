@@ -63,6 +63,10 @@ export interface SwarmExtensionHandle {
 
 const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** The roster's ref for a host model: `provider/id`, or `null` when the host is using none. */
+const modelRef = (model: ExtensionContext["model"]): string | null =>
+  model === undefined ? null : `${model.provider}/${model.id}`;
+
 /** One board post as a wake line, so a woken member knows which post reached it. */
 const wakeText = (post: BoardPost): string =>
   `#${post.seq} ${post.member} in ${post.channel}: ${post.text}`;
@@ -101,6 +105,32 @@ export const createSwarmExtension = (
   };
 
   /**
+   * Keep the coordinator's roster row on the host's model. `add` without `model` and `status` both
+   * read that row, so the row itself has to move, and only a failed write leaves it behind.
+   */
+  const syncCoordinatorModel = async (
+    ctx: ExtensionContext,
+    bound: SwarmSession,
+    ref: string | null,
+  ): Promise<void> => {
+    const row = bound.roster.members().find((member) => member.name === COORDINATOR);
+    if (row?.model === ref) return;
+    try {
+      await bound.roster.update(COORDINATOR, { model: ref });
+    } catch (error) {
+      // The host's model switch already happened, and the store applies a change only after its
+      // write is durable, so the row keeps its previous model. Reporting it instead of rethrowing
+      // keeps a roster write failure from breaking the host event that carried the new model; the
+      // next model_select or session_start syncs again.
+      notifyTui(
+        ctx,
+        `pi-swarm: the coordinator's model could not be recorded: ${detail(error)}`,
+        "error",
+      );
+    }
+  };
+
+  /**
    * Apply swarm mode to the host's active set. The three board tools are the only names this owns;
    * every other tool, built in or registered by another extension, is preserved as it was.
    */
@@ -114,10 +144,7 @@ export const createSwarmExtension = (
   const panelSource = (bound: SwarmSession, cwd: string): SwarmPanelSource => ({
     title: () => bound.roster.title,
     members: () => bound.roster.members(),
-    posts: (limit) => {
-      const result = bound.board.readBoard({ member: COORDINATOR, limit });
-      return result.kind === "posts" ? result.posts : [];
-    },
+    posts: (limit) => bound.board.recentPosts(COORDINATOR, limit),
     plan: () => readPlan(path.join(bound.swarmDir, "plan.json")),
     transcriptFile: (name) => bound.runtime.sessionFile(name),
     watch: (listener) => bound.watch(listener),
@@ -274,6 +301,14 @@ export const createSwarmExtension = (
     };
   });
 
+  // The host owns its model, so the coordinator's roster row follows it. This is how a `swarm(add)`
+  // without `model` and a `status` see the model the host is actually using.
+  pi.on("model_select", async (event, ctx) => {
+    const bound = session;
+    if (bound === undefined) return;
+    await syncCoordinatorModel(ctx, bound, modelRef(event.model));
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     closed = false;
     active = false;
@@ -283,7 +318,7 @@ export const createSwarmExtension = (
         agentDir: options.agentDir ?? getAgentDir(),
         cwd: ctx.cwd,
         sessionId: ctx.sessionManager.getSessionId(),
-        sessionFile: ctx.sessionManager.getSessionFile(),
+        coordinatorSessionFile: () => ctx.sessionManager.getSessionFile(),
         availableModels: () =>
           ctx.modelRegistry.getAvailable().map((model) => ({
             provider: model.provider,
@@ -291,7 +326,7 @@ export const createSwarmExtension = (
           })),
         allModels: () =>
           ctx.modelRegistry.getAll().map((model) => ({ provider: model.provider, id: model.id })),
-        coordinatorModel: ctx.model === undefined ? null : `${ctx.model.provider}/${ctx.model.id}`,
+        coordinatorModel: modelRef(ctx.model),
         setCoordinatorModel: async (ref) => {
           const slash = ref.indexOf("/");
           if (slash <= 0 || slash === ref.length - 1) return false;
@@ -325,6 +360,9 @@ export const createSwarmExtension = (
       });
       session = bound;
       register(bound);
+      // `RosterStore.open` keeps a persisted coordinator row, so a resumed swarm would otherwise
+      // keep the model a previous run recorded even though the host is using another one now.
+      await syncCoordinatorModel(ctx, bound, modelRef(ctx.model));
       setActive(ctx, bound.active);
     } catch (error) {
       // A swarm is optional for the host session: one that cannot bind must not stop Pi from

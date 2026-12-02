@@ -28,8 +28,8 @@ export interface SwarmSessionOptions {
   cwd: string;
   /** `ctx.sessionManager.getSessionId()`; it names the swarm directory. */
   sessionId: string;
-  /** `ctx.sessionManager.getSessionFile()`, the session an `add` with `fork` continues. */
-  sessionFile?: string | undefined;
+  /** `ctx.sessionManager.getSessionFile()`, read whenever a coordinator fork asks for the file. */
+  coordinatorSessionFile?: () => string | undefined;
   /** The models a spawn or switch may choose. */
   availableModels: () => readonly ModelRef[];
   /** Every model known to the host, for the `all` variant of `models`. */
@@ -276,7 +276,9 @@ export class SwarmSession {
       availableModels: options.availableModels,
       allModels: options.allModels,
       coordinatorModel: options.coordinatorModel,
-      coordinatorSessionFile: () => options.sessionFile,
+      ...(options.coordinatorSessionFile === undefined
+        ? {}
+        : { coordinatorSessionFile: options.coordinatorSessionFile }),
       setCoordinatorModel: options.setCoordinatorModel,
       ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
     });
@@ -324,6 +326,8 @@ export class SwarmSession {
 
 /** The seq of the last post a member may see; it is where a restore parks a member that was live. */
 const visibleHead = (board: BoardStore, member: string): number => {
-  const recent = board.readBoard({ member, limit: 1 });
-  return recent.kind === "posts" ? (recent.posts.at(-1)?.seq ?? 0) : 0;
+  // Reading here must not look like a read by the member: a restore parks it at the head without
+  // moving the position its own reads recorded.
+  const recent = board.recentPosts(member, 1);
+  return recent.at(-1)?.seq ?? 0;
 };
