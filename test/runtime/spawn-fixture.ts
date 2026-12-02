@@ -34,6 +34,8 @@ export interface SpawnHarnessOptions {
   coordinatorSessionFile?: () => string | undefined;
   /** Answers a coordinator model switch the way `pi.setModel` does; `false` refuses it. */
   setCoordinatorModel?: (ref: string) => boolean | Promise<boolean>;
+  /** The live-worker cap the orchestrator gets; omitted keeps its default. */
+  maxLiveWorkers?: number;
 }
 
 export interface SpawnHarness {
@@ -184,6 +186,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
         ? true
         : await options.setCoordinatorModel(ref);
     },
+    ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
   });
 
   return {
