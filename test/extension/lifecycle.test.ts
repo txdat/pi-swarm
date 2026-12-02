@@ -3,6 +3,7 @@ import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 import {
   boardLine,
   coordinator,
@@ -14,7 +15,6 @@ import {
   toolResult,
   writeRoster,
 } from "./fixture.ts";
-import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 
 interface StatusRow {
   name: string;
@@ -58,7 +58,7 @@ test("a fresh session registers the swarm tool active and the board tools inacti
 
   const instance = await harness.start();
 
-  assert.deepEqual(sorted(instance.tools.keys()), [
+  assert.deepEqual(sorted([...instance.tools.keys()]), [
     "post_message",
     "read_board",
     "swarm",
@@ -140,11 +140,10 @@ test("a session id cannot read or write outside the swarm directory", async (t) 
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   const outsideDir = path.join(harness.agentDir, "escape");
-  const outsideFile = await writeRoster(
-    outsideDir,
-    "kept",
-    [coordinator({ model: harness.modelRef }), member("outside")],
-  );
+  const outsideFile = await writeRoster(outsideDir, "kept", [
+    coordinator({ model: harness.modelRef }),
+    member("outside"),
+  ]);
   const before = await readFile(outsideFile, "utf8");
 
   const instance = await harness.start({ sessionId: "../escape" });
@@ -293,9 +292,9 @@ test("shutdown disposes workers, persists stopped, clears TUI state, and is idem
 
   assert.equal(aborts, 1);
   assert.equal(disposes, 1);
-  const roster = JSON.parse(
-    await readFile(path.join(harness.swarmDir, "roster.json"), "utf8"),
-  ) as { members: { name: string; state: string }[] };
+  const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
+    members: { name: string; state: string }[];
+  };
   assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
   assert.deepEqual(instance.uiCalls.setWidget, [["swarm", undefined]]);
   assert.deepEqual(instance.uiCalls.setStatus, [["swarm", undefined]]);
@@ -324,9 +323,9 @@ test("a hung abort is force-disposed within the deadline", async (t) => {
   assert.ok(elapsed < 2000, `shutdown took ${elapsed} ms`);
   assert.equal(disposes, 1);
   assert.equal(DEFAULT_SHUTDOWN_TIMEOUT_MS, 5000);
-  const roster = JSON.parse(
-    await readFile(path.join(harness.swarmDir, "roster.json"), "utf8"),
-  ) as { members: { name: string; state: string }[] };
+  const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
+    members: { name: string; state: string }[];
+  };
   assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
 });
 
@@ -356,9 +355,9 @@ test("headless mode makes no UI calls while tools stay operational", async (t) =
   assert.deepEqual(instance.uiCalls.setWidget, []);
   assert.deepEqual(instance.uiCalls.setStatus, []);
   assert.deepEqual(instance.uiCalls.custom, []);
-  const roster = JSON.parse(
-    await readFile(path.join(harness.swarmDir, "roster.json"), "utf8"),
-  ) as { members: { name: string; state: string }[] };
+  const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
+    members: { name: string; state: string }[];
+  };
   assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
 });
 

@@ -1,11 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import {
-  type FauxResponseStep,
-  fauxAssistantMessage,
-  fauxProvider,
-} from "@earendil-works/pi-ai";
+import { type FauxResponseStep, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type CreateAgentSessionResult,
@@ -68,7 +64,11 @@ export interface ExtensionHarness {
   /** The instances started through this harness, in start order. */
   instances: ExtensionInstance[];
   respond: (steps: FauxResponseStep[]) => void;
-  start: (options?: { mode?: string; sessionId?: string; shutdownTimeoutMs?: number }) => Promise<ExtensionInstance>;
+  start: (options?: {
+    mode?: string;
+    sessionId?: string;
+    shutdownTimeoutMs?: number;
+  }) => Promise<ExtensionInstance>;
   sessionsFor: (name: string) => AgentSession[];
   sessionFor: (name: string) => AgentSession;
   cleanup: () => Promise<void>;
@@ -82,7 +82,12 @@ const setActive = (pi: FakePi, names: string[]): void => {
 };
 
 /** The harness's `ctx.ui` records every call so a test can assert TUI-only behavior. */
-const createContext = (mode: string, repo: string, sessionId: string, ctxModel: unknown): {
+const createContext = (
+  mode: string,
+  repo: string,
+  sessionId: string,
+  ctxModel: unknown,
+): {
   ctx: ExtensionContext;
   uiCalls: UiCalls;
 } => {
@@ -109,7 +114,8 @@ const createContext = (mode: string, repo: string, sessionId: string, ctxModel: 
     modelRegistry: {
       getAvailable: () => [model],
       getAll: () => [model],
-      find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
+      find: (provider: string, id: string) =>
+        provider === model.provider && id === model.id ? model : undefined,
     },
     model,
     isIdle: () => true,
@@ -233,7 +239,13 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       call: async (name: string, params: unknown) => {
         const tool = pi.tools.get(name);
         if (tool === undefined) throw new Error(`tool "${name}" is not registered`);
-        return (await tool.execute("call-1", params as never, undefined, undefined, ctx)) as {
+        return (await tool.execute(
+          "call-1",
+          params as never,
+          undefined,
+          undefined,
+          ctx as never,
+        )) as {
           content: { type: string; text: string }[];
         };
       },
