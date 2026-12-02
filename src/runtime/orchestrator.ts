@@ -1,6 +1,8 @@
 import type { MemberRole } from "../board/board-store.ts";
+import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { SwarmError } from "./errors.ts";
-import type { RosterState } from "./roster.ts";
+import type { RosterMember, RosterState } from "./roster.ts";
+import { RosterStore } from "./roster.ts";
 
 export interface ModelRef {
   provider: string;
@@ -46,21 +48,79 @@ export interface SwarmTitle {
   title: string;
 }
 
-/** The `swarm` actions that do not spawn or kill: `status`, `models`, and `title`. */
+/**
+ * The `swarm` actions that do not spawn or kill: `status`, `models`, and `title`. The roster is
+ * the only authority on a caller's role, depth, and spawner, so each action resolves the caller's
+ * name before it decides anything.
+ */
 export class SwarmOrchestrator {
-  static async open(_options: SwarmOrchestratorOptions): Promise<SwarmOrchestrator> {
-    throw new SwarmError("not implemented");
+  private readonly roster: RosterStore;
+  private readonly options: SwarmOrchestratorOptions;
+
+  private constructor(roster: RosterStore, options: SwarmOrchestratorOptions) {
+    this.roster = roster;
+    this.options = options;
   }
 
-  async status(_caller: string): Promise<SwarmStatus> {
-    throw new SwarmError("not implemented");
+  static async open(options: SwarmOrchestratorOptions): Promise<SwarmOrchestrator> {
+    const roster = await RosterStore.open({
+      swarmDir: options.swarmDir,
+      coordinatorModel: options.coordinatorModel,
+    });
+    return new SwarmOrchestrator(roster, options);
   }
 
-  async models(_caller: string, _options?: { all?: boolean }): Promise<SwarmModels> {
-    throw new SwarmError("not implemented");
+  async status(caller: string): Promise<SwarmStatus> {
+    this.#decide({ action: "status", caller: this.#actor(caller) });
+    return {
+      title: this.roster.title,
+      // The field names mirror the board's roster row so the TUI and the tool handler read one
+      // vocabulary; session files and workspace paths stay out of a status result.
+      members: this.roster.members().map((member) => ({
+        name: member.name,
+        role: member.role,
+        state: member.state,
+        model: member.model,
+        channels: [...member.channels],
+        spawner: member.spawner,
+        depth: member.depth,
+        parkedOn: member.parkedOn,
+        readSeq: member.readSeq,
+        lastPostSeq: member.lastPostSeq,
+      })),
+      killedCount: this.roster.killedCount(),
+    };
   }
 
-  async title(_caller: string, _title: string): Promise<SwarmTitle> {
-    throw new SwarmError("not implemented");
+  async models(caller: string, options?: { all?: boolean }): Promise<SwarmModels> {
+    const actor = this.#actor(caller);
+    this.#decide({ action: "models", caller: actor });
+    const all = options?.all === true;
+    // The default set is exactly what a `model` request is validated against, so a caller never
+    // picks a model the switch would reject. Session scoping is not applied here.
+    const refs = all
+      ? (this.options.allModels?.() ?? this.options.availableModels())
+      : this.options.availableModels();
+    const models = [...new Set(refs.map((ref) => `${ref.provider}/${ref.id}`))].sort();
+    return { all, current: actor.model, models };
+  }
+
+  async title(caller: string, title: string): Promise<SwarmTitle> {
+    this.#decide({ action: "title", caller: this.#actor(caller) });
+    return { title: await this.roster.setTitle(title) };
+  }
+
+  #actor(name: string): RosterMember {
+    const member = this.roster.get(name);
+    if (member === undefined) throw new SwarmError(`unknown member "${name}"`);
+    return member;
+  }
+
+  #decide(request: { action: "status" | "models" | "title"; caller: RosterMember }): void {
+    const decision = authorize({
+      ...request,
+      maxDepth: this.options.maxDepth ?? DEFAULT_MAX_DEPTH,
+    });
+    if (!decision.allowed) throw new SwarmError(decision.reason);
   }
 }

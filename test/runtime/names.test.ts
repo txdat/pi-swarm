@@ -53,8 +53,8 @@ test("an invalid batch rejects and leaves no roster behind", async () => {
   try {
     assert.throws(() => expandNames("w", 0), /positive integer/);
     assert.throws(() => expandNames("w", 1.5), /positive integer/);
-    assert.throws(() => expandNames("abcdefghijklmnopqrstuvw", 10), /abcdefghijklmnopqrstuvw-10/);
-    const nine = expandNames("abcdefghijklmnopqrstuvw", 9);
+    assert.throws(() => expandNames("abcdefghijklmnopqrstuv", 10), /abcdefghijklmnopqrstuv-10/);
+    const nine = expandNames("abcdefghijklmnopqrstuv", 9);
     assert.equal(nine.length, 9);
     for (const name of nine) assert.doesNotThrow(() => validateName(name));
     assert.throws(() => taskNames("w", []), SwarmError);
