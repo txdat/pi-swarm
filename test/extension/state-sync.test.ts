@@ -61,6 +61,16 @@ const rosterModel = async (swarmDir: string, name: string): Promise<string | nul
   return row.model;
 };
 
+/** The persistent position a member's own reads recorded, which the board store keeps only in memory. */
+const rosterReadSeq = async (swarmDir: string, name: string): Promise<number> => {
+  const document = JSON.parse(await readFile(path.join(swarmDir, "roster.json"), "utf8")) as {
+    members: { name: string; readSeq: number }[];
+  };
+  const row = document.members.find((entry) => entry.name === name);
+  if (row === undefined) throw new Error(`no roster.json row for "${name}"`);
+  return row.readSeq;
+};
+
 const boardFile = (lines: readonly string[]): string => `${lines.join("\n")}\n`;
 
 test("drawing the widget leaves the coordinator's readSeq to its own reads", async (t) => {
@@ -107,8 +117,8 @@ test("restoring a swarm parks each member at its visible head without moving its
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   await writeRoster(harness.swarmDir, null, [
-    coordinator({ model: harness.modelRef, channels: ["main"], readSeq: 0, parkedOn: null }),
-    member("w1", { state: "stopped", channels: ["main"], readSeq: 0, parkedOn: null }),
+    coordinator({ model: harness.modelRef, channels: ["main"], readSeq: 1, parkedOn: null }),
+    member("w1", { state: "stopped", channels: ["main"], readSeq: 1, parkedOn: null }),
   ]);
   await writeFile(
     path.join(harness.swarmDir, "board.jsonl"),
@@ -124,10 +134,29 @@ test("restoring a swarm parks each member at its visible head without moving its
   const workerRow = await boardRow(instance, "w1");
 
   // Neither member is a monitor, so seq 3 on "side" is invisible to both and seq 2 is the head.
-  assert.equal(coordinatorRow.readSeq, 0);
-  assert.equal(workerRow.readSeq, 0);
+  // A nonzero readSeq below that head tells a restore that left it alone from one that reset it.
   assert.equal(coordinatorRow.parkedOn, 2);
   assert.equal(workerRow.parkedOn, 2);
+  assert.equal(await rosterReadSeq(harness.swarmDir, "coordinator"), 1);
+  assert.equal(await rosterReadSeq(harness.swarmDir, "w1"), 1);
+});
+
+test("a coordinator swarm(model) switch moves the row through the host's model_select", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start();
+  const selected = harness.modelRefFor("faux-2");
+
+  const switched = toolResult<{ model: string; switched: string }>(
+    await instance.call("swarm", { action: "model", model: selected }),
+  );
+
+  assert.equal(switched.switched, "coordinator");
+  assert.equal(switched.model, selected);
+  // `setModel` fires the event, whose handler owns the row; the orchestrator must not disagree.
+  assert.equal(instance.ctx.model?.id, "faux-2");
+  assert.equal(await rosterModel(harness.swarmDir, "coordinator"), selected);
+  assert.equal(await statusModel(instance, "coordinator"), selected);
 });
 
 test("a host model switch updates the coordinator row and the model an add without model spawns", async (t) => {
