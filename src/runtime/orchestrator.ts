@@ -2,6 +2,7 @@ import type { MemberRole } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { SwarmError } from "./errors.ts";
+import { expandNames, taskNames } from "./names.ts";
 import type { RosterMember, RosterState } from "./roster.ts";
 import { RosterStore } from "./roster.ts";
 import type { KilledWorker, SpawnedWorker, WorkerRuntime } from "./worker-runtime.ts";
@@ -69,6 +70,21 @@ export interface SwarmAddResult {
   members: SpawnedWorker[];
 }
 
+export interface SwarmAddInput {
+  name: string;
+  brief?: string;
+  model?: string;
+  workspace?: WorkspaceMode;
+  channels?: readonly string[];
+  role?: MemberRole;
+  n?: number;
+  tasks?: readonly string[];
+}
+
+export interface SwarmAddResult {
+  members: SpawnedWorker[];
+}
+
 /**
  * The `swarm` actions that do not spawn or kill: `status`, `models`, and `title`. The roster is
  * the only authority on a caller's role, depth, and spawner, so each action resolves the caller's
@@ -93,12 +109,72 @@ export class SwarmOrchestrator {
     return new SwarmOrchestrator(roster, options);
   }
 
-  async add(_caller: string, _input: SwarmAddInput): Promise<SwarmAddResult> {
-    throw new SwarmError("spawning a worker is not implemented");
+  /**
+   * Spawn one or more workers. Validation, authorization, and name expansion all happen before the
+   * first workspace or session exists; each name then spawns independently, so a failure rolls back
+   * only the name that failed and leaves the earlier names of the batch live.
+   */
+  async add(caller: string, input: SwarmAddInput): Promise<SwarmAddResult> {
+    const actor = this.#actor(caller);
+    const role = input.role ?? "worker";
+    this.#decide({ action: "add", caller: actor, spawnRole: role });
+    const runtime = this.#runtime();
+    if (input.n !== undefined && input.tasks !== undefined) {
+      throw new SwarmError(`give either n or tasks for "${input.name}", not both`);
+    }
+    const model = this.#model(input.model ?? actor.model, caller);
+    const names =
+      input.tasks === undefined
+        ? expandNames(input.name, input.n ?? 1)
+        : taskNames(input.name, input.tasks);
+    const briefs =
+      input.tasks === undefined ? names.map(() => input.brief ?? "") : [...input.tasks];
+    const channels =
+      input.channels === undefined || input.channels.length === 0 ? ["main"] : [...input.channels];
+    const workspace = input.workspace ?? "inherit";
+
+    const members: SpawnedWorker[] = [];
+    for (const [index, name] of names.entries()) {
+      members.push(
+        await runtime.spawn({
+          caller: actor.name,
+          name,
+          brief: briefs[index],
+          model,
+          workspace,
+          channels,
+          role,
+        }),
+      );
+    }
+    return { members };
   }
 
-  async kill(_caller: string, _name: string): Promise<KilledWorker> {
-    throw new SwarmError("killing a worker is not implemented");
+  async kill(caller: string, name: string): Promise<KilledWorker> {
+    const actor = this.#actor(caller);
+    const target = this.#actor(name);
+    this.#decide({ action: "kill", caller: actor, target });
+    return this.#runtime().kill(name);
+  }
+
+  #runtime(): WorkerRuntime {
+    const runtime = this.options.workerRuntime;
+    if (runtime === undefined) {
+      throw new SwarmError("the worker runtime is not configured: spawning needs one");
+    }
+    return runtime;
+  }
+
+  /** The model a spawn uses, refusing a ref the catalogue does not offer before any side effect. */
+  #model(ref: string | null, caller: string): string {
+    if (ref === null) {
+      throw new SwarmError(`"${caller}" has no model to spawn with: pass model`);
+    }
+    const known = this.options.availableModels().map((model) => `${model.provider}/${model.id}`);
+    if (!known.includes(ref)) {
+      throw new SwarmError(`unknown model "${ref}": choose one of ${known.join(", ")}`);
+    }
+    return ref;
   }
 
   async status(caller: string): Promise<SwarmStatus> {
@@ -147,7 +223,12 @@ export class SwarmOrchestrator {
     return member;
   }
 
-  #decide(request: { action: "status" | "models" | "title"; caller: RosterMember }): void {
+  #decide(request: {
+    action: "status" | "models" | "title" | "add" | "kill";
+    caller: RosterMember;
+    spawnRole?: MemberRole;
+    target?: RosterMember;
+  }): void {
     const decision = authorize({
       ...request,
       maxDepth: this.options.maxDepth ?? DEFAULT_MAX_DEPTH,
