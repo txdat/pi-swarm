@@ -2,16 +2,16 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { type FauxResponseStep, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import {
-  createAgentSession,
-  ModelRuntime,
   type AgentSession,
   type CreateAgentSessionOptions,
   type CreateAgentSessionResult,
+  createAgentSession,
+  ModelRuntime,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, fauxProvider, type FauxResponseStep } from "@earendil-works/pi-ai";
-import { BoardStore, type BoardPost } from "../../src/board/board-store.ts";
+import { type BoardPost, BoardStore } from "../../src/board/board-store.ts";
 import { SwarmOrchestrator } from "../../src/runtime/orchestrator.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
 import { createWorkerTools } from "../../src/runtime/tools.ts";
@@ -66,9 +66,7 @@ const git = (cwd: string, args: readonly string[]): Promise<void> =>
  * handler, the workspace manager, a real `ModelRuntime` streaming the faux provider, and the real
  * `createAgentSession`, which the harness records so a test can await a worker's idle turn.
  */
-export async function createSpawnHarness(
-  options: SpawnHarnessOptions = {},
-): Promise<SpawnHarness> {
+export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Promise<SpawnHarness> {
   const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-spawn-"));
   const repo = path.join(base, "repo");
   const swarmDir = path.join(base, "swarm");
@@ -106,16 +104,23 @@ export async function createSpawnHarness(
 
   const board = await BoardStore.open({
     swarmDir,
-    members: () => roster.members(),
+    // The board's member view predates the roster's `spawning` state; a tentative row reads as
+    // `working` until its session exists, which is the truth the board needs for its warnings.
+    members: () =>
+      roster.members().map((member) => ({
+        name: member.name,
+        role: member.role,
+        state: member.state === "spawning" ? "working" : member.state,
+        model: member.model,
+        channels: [...member.channels],
+      })),
     onWake: (member, posts) => {
       void runtime?.wake(member, posts);
     },
   });
   const workspace = new WorkspaceManager({ swarmDir });
 
-  const recordSession = async (
-    request: SpawnSessionRequest,
-  ): Promise<CreateAgentSessionResult> => {
+  const recordSession = async (request: SpawnSessionRequest): Promise<CreateAgentSessionResult> => {
     tools.set(request.name, request.options.customTools ?? []);
     sessionOptions.set(request.name, request.options);
     const result = await createAgentSession(request.options);
@@ -198,6 +203,28 @@ export function firstRequest(text = "acknowledged"): {
     },
     requested,
   };
+}
+
+/**
+ * Wait for an asynchronous effect to become observable. `agent_settled` handlers finish their
+ * roster and board writes after the session reports itself idle, so a test that asserts on those
+ * effects polls for them with a bounded deadline instead of racing the handler.
+ */
+export async function waitFor<T>(
+  read: () => Promise<T> | T,
+  done: (value: T) => boolean,
+  label: string,
+  timeoutMs = 2000,
+): Promise<T> {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    const value = await read();
+    if (done(value)) return value;
+    if (performance.now() > deadline) {
+      throw new Error(`timed out waiting for ${label}: ${JSON.stringify(value)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 /** The committed board posts, read from `board.jsonl` so a test sees what is durable, not cached. */

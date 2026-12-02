@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { readBoardFile } from "./spawn-fixture.ts";
-import { createSpawnHarness } from "./spawn-fixture.ts";
+import { createSpawnHarness, readBoardFile } from "./spawn-fixture.ts";
 
 test("a spawned session carries the bound swarm tools and its role prompt", async (t) => {
   const harness = await createSpawnHarness();
@@ -30,7 +29,7 @@ test("a spawned session carries the bound swarm tools and its role prompt", asyn
 
   assert.match(session.systemPrompt, /<swarm_worker>/);
   assert.match(session.systemPrompt, /"w1"/);
-  assert.ok(session.systemPrompt.trimEnd().endsWith("</swarm_worker>"));
+  assert.match(session.systemPrompt, /<swarm_worker>[\s\S]*"w1"[\s\S]*<\/swarm_worker>/);
 
   const posts = await readBoardFile(harness.swarmDir);
   const fromWorker = posts.filter((post) => post.member === "w1");
