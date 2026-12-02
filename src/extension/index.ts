@@ -13,6 +13,7 @@ import type { SessionFactory } from "../runtime/worker-runtime.ts";
 import { renderWidget, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
 import { SwarmPanel } from "../ui/panel.ts";
 import { DEFAULT_SHUTDOWN_TIMEOUT_MS, SwarmSession } from "./session.ts";
+import type { WatchdogScheduler } from "./watchdog.ts";
 
 export { DEFAULT_SHUTDOWN_TIMEOUT_MS };
 
@@ -44,6 +45,8 @@ export interface SwarmExtensionOptions {
   workerExtensions?: "load" | "none";
   /** The shutdown grace deadline in milliseconds; defaults to `DEFAULT_SHUTDOWN_TIMEOUT_MS`. */
   shutdownTimeoutMs?: number;
+  /** The stall watchdog's interval and timer seam; defaults leave the production values. */
+  watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
 }
 
 /** What a later `/swarm` command reads and toggles for the current host instance. */
@@ -153,6 +156,12 @@ export const createSwarmExtension = (
     const changed = active !== value;
     active = value;
     applyActive(value);
+    // The watchdog runs exactly while swarm mode does, so a swarm whose tools are off never wakes a
+    // monitor for a coordinator that never entered swarm mode.
+    if (session !== undefined) {
+      if (value) session.watchdog.start();
+      else session.watchdog.stop();
+    }
     if (!changed) return;
     if (value && session !== undefined) mountTui(ctx, session);
     else clearTui(ctx);
@@ -254,6 +263,12 @@ export const createSwarmExtension = (
         ...(options.workerExtensions === undefined
           ? {}
           : { workerExtensions: options.workerExtensions }),
+        ...(options.watchdog?.intervalMs === undefined
+          ? {}
+          : { watchdogIntervalMs: options.watchdog.intervalMs }),
+        ...(options.watchdog?.scheduler === undefined
+          ? {}
+          : { watchdogScheduler: options.watchdog.scheduler }),
         shutdownTimeoutMs: options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
         notify: (message, type) => notifyTui(ctx, message, type),
         wakeCoordinator: (posts) =>

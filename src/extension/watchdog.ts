@@ -16,9 +16,7 @@ export const TICK_PROMPT = `[tick] Watchdog tick: read the board and check the w
 export const RESUME_PROMPT = `[tick] The swarm is active again after dormancy: read the board since your park point, alert the coordinator only if something is stalled, then park with ${PARK}.`;
 
 /** One scheduled tick's callback. */
-export interface WatchdogTick {
-  (): void;
-}
+export type WatchdogTick = () => void;
 
 /** The timer seam, so a test can drive ticks and prove how the interval is created and cleared. */
 export interface WatchdogScheduler {
@@ -46,33 +44,172 @@ export interface StallWatchdogOptions {
   scheduler?: WatchdogScheduler;
 }
 
-/** Not implemented yet: this stub only fixes the module boundary the tests import. */
+const COORDINATOR = "coordinator";
+const MONITOR = "monitor";
+const DONE = "[done]";
+
+const nodeScheduler: WatchdogScheduler = {
+  setInterval: (callback, ms) => setInterval(callback, ms),
+  clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+};
+
+/**
+ * Keep the timer from holding Pi's process open: `CT-4` requires
+ * `setInterval(...).unref()`, so a watchdog that outlives its session must still let Pi exit.
+ */
+const unref = (handle: unknown): void => {
+  const candidate = handle as { unref?: () => void } | null | undefined;
+  if (candidate !== null && candidate !== undefined && typeof candidate.unref === "function") {
+    candidate.unref();
+  }
+};
+
+/**
+ * The stall watchdog: one interval that offers an idle monitor a synthetic tick while a swarm is
+ * active, and goes dormant — timer cleared — when the coordinator posts `[done]`, when no live
+ * worker remains, or when the board and the roster have not changed for five ticks with nobody
+ * working. Any later board post resumes it.
+ *
+ * Invariants: exactly one interval exists while `state()` is `"active"` and none otherwise; a
+ * disposed watchdog observes nothing; the roster is read only through `members()`.
+ */
 export class StallWatchdog {
-  start(): void {
-    throw new Error("StallWatchdog is not implemented");
-  }
+  readonly #members: () => readonly RosterMember[];
+  readonly #wake: (name: string, text: string) => Promise<boolean>;
+  readonly #intervalMs: number;
+  readonly #scheduler: WatchdogScheduler;
 
-  stop(): void {
-    throw new Error("StallWatchdog is not implemented");
-  }
+  #state: WatchdogState = "stopped";
+  #reason: DormantReason | null = null;
+  #handle: unknown;
+  #disposed = false;
+  #head = 0;
+  #signature: string | undefined;
+  #idleTicks = 0;
 
-  observe(_post: BoardPost): void {
-    throw new Error("StallWatchdog is not implemented");
-  }
-
-  async runTick(): Promise<TickResult> {
-    throw new Error("StallWatchdog is not implemented");
+  constructor(options: StallWatchdogOptions) {
+    this.#members = options.members;
+    this.#wake = options.wake;
+    this.#intervalMs = options.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
+    this.#scheduler = options.scheduler ?? nodeScheduler;
   }
 
   state(): WatchdogState {
-    throw new Error("StallWatchdog is not implemented");
+    return this.#state;
   }
 
   dormantReason(): DormantReason | null {
-    throw new Error("StallWatchdog is not implemented");
+    return this.#reason;
+  }
+
+  start(): void {
+    if (this.#disposed || this.#state === "active") return;
+    this.#state = "active";
+    this.#reason = null;
+    this.#idleTicks = 0;
+    this.#signature = undefined;
+    this.#schedule();
+  }
+
+  stop(): void {
+    if (this.#disposed) return;
+    this.#state = "stopped";
+    this.#clear();
   }
 
   dispose(): void {
-    throw new Error("StallWatchdog is not implemented");
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#state = "stopped";
+    this.#clear();
+  }
+
+  /**
+   * One durable board post. The head is tracked for the idle comparison; a coordinator `[done]`
+   * outranks a resume, so a repeated `[done]` cannot restart a dormant timer.
+   */
+  observe(post: BoardPost): void {
+    if (this.#disposed) return;
+    this.#head = post.seq;
+    if (post.member === COORDINATOR && post.text.includes(DONE)) {
+      this.#dormant("done");
+      return;
+    }
+    if (this.#state !== "dormant") return;
+    this.#state = "active";
+    this.#reason = null;
+    this.#idleTicks = 0;
+    this.#signature = undefined;
+    this.#schedule();
+    void this.#wakeMonitors(RESUME_PROMPT);
+  }
+
+  async runTick(): Promise<TickResult> {
+    if (this.#disposed || this.#state !== "active") return { outcome: "skipped", woken: [] };
+    const members = this.#members();
+    const workers = members.filter(
+      (member) => member.role !== COORDINATOR && member.role !== MONITOR,
+    );
+    // A stopped member can act again only through a mention, and a mention is a board post that
+    // resumes a dormant watchdog, so only spawning, working, and waiting workers count as live.
+    const live = workers.some(
+      (member) =>
+        member.state === "spawning" || member.state === "working" || member.state === "waiting",
+    );
+    if (!live) return this.#dormant("no-members");
+
+    // The coordinator row is a fixed `working` record, never a turn, so it takes no part in either
+    // the idle signature or the "nobody working" test; otherwise dormancy would be unreachable.
+    const working = workers.some((member) => member.state === "working");
+    const signature = this.#signatureOf(members);
+    if (working) this.#idleTicks = 0;
+    else if (signature === this.#signature) this.#idleTicks += 1;
+    else this.#idleTicks = 1;
+    this.#signature = signature;
+    if (!working && this.#idleTicks >= WATCHDOG_IDLE_TICKS) return this.#dormant("idle");
+
+    return { outcome: "ticked", woken: await this.#wakeMonitors(TICK_PROMPT) };
+  }
+
+  #signatureOf(members: readonly RosterMember[]): string {
+    const states = members
+      .filter((member) => member.role !== COORDINATOR)
+      .map((member) => `${member.name}:${member.state}`)
+      .sort();
+    return `${this.#head}|${states.join(",")}`;
+  }
+
+  async #wakeMonitors(text: string): Promise<string[]> {
+    const woken: string[] = [];
+    for (const member of this.#members()) {
+      if (member.role !== MONITOR || member.state !== "waiting") continue;
+      // A monitor that cannot take the prompt now is skipped, never queued: a tick must not turn
+      // into a backlog of synthetic turns once the monitor is free again.
+      const taken = await this.#wake(member.name, text).catch(() => false);
+      if (taken) woken.push(member.name);
+    }
+    return woken;
+  }
+
+  #dormant(reason: DormantReason): TickResult {
+    this.#state = "dormant";
+    this.#reason = reason;
+    this.#clear();
+    return { outcome: "dormant", reason, woken: [] };
+  }
+
+  #schedule(): void {
+    if (this.#handle !== undefined) return;
+    const handle = this.#scheduler.setInterval(() => {
+      void this.runTick().catch(() => undefined);
+    }, this.#intervalMs);
+    unref(handle);
+    this.#handle = handle;
+  }
+
+  #clear(): void {
+    if (this.#handle === undefined) return;
+    this.#scheduler.clearInterval(this.#handle);
+    this.#handle = undefined;
   }
 }
