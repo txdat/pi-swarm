@@ -1,6 +1,6 @@
 ---
 name: swarm-monitor
-description: Watch a pi-swarm for stalls. Use when the coordinator adds you with `swarm(add, role: "monitor")`: handle the watchdog's `[tick]` prompts, alert the coordinator with the `#seq` that shows a problem, back off after three alerts, and never do a worker's task.
+description: "Watch a pi-swarm for stalls. Use when the coordinator adds you with `swarm(add, role: \"monitor\")`: handle the watchdog's `[tick]` prompts, alert the coordinator with the `#seq` that shows a problem, back off after three alerts, and never do a worker's task."
 ---
 
 # Swarm monitor
