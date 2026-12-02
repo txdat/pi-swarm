@@ -176,6 +176,8 @@ export class SwarmSession {
       () => roster.members().map(boardMember),
       (member, posts) => {
         if (member === COORDINATOR) {
+          // The board consumed this member's wait before calling us, so one post is one wake; the
+          // park point is cleared so the next restore does not re-park behind an answered post.
           void roster.update(COORDINATOR, { parkedOn: null }).catch(() => undefined);
           options.wakeCoordinator(posts);
           return;
@@ -231,6 +233,8 @@ export class SwarmSession {
       if (parked.status === "unread") void workerRuntime.wake(member.name, parked.posts);
     }
 
+    // A row besides the coordinator is the durable activation signal: the roster already persists
+    // it, so no separate flag can disagree with the rows, and every reload re-derives the answer.
     const active = roster.members().some((member) => member.role !== COORDINATOR);
     return new SwarmSession({
       swarmDir,
