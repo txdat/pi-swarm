@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { isWorkerSpawn } from "../../src/runtime/spawn-context.ts";
 import { createSpawnHarness, worktrees } from "../runtime/spawn-fixture.ts";
