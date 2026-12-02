@@ -77,6 +77,8 @@ export interface ExtensionHarness {
     /** Whether the host reports itself idle; a streaming host passes `false`. */
     idle?: boolean;
     watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
+    /** The live-worker cap the host configures; omitted keeps the extension's default. */
+    maxLiveWorkers?: number;
   }) => Promise<ExtensionInstance>;
   sessionsFor: (name: string) => AgentSession[];
   sessionFor: (name: string) => AgentSession;
@@ -243,6 +245,9 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
         ? {}
         : { shutdownTimeoutMs: startOptions.shutdownTimeoutMs }),
       ...(startOptions.watchdog === undefined ? {} : { watchdog: startOptions.watchdog }),
+      ...(startOptions.maxLiveWorkers === undefined
+        ? {}
+        : { maxLiveWorkers: startOptions.maxLiveWorkers }),
     });
 
     const emit = async (
