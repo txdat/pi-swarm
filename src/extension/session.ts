@@ -1,0 +1,260 @@
+import { rename } from "node:fs/promises";
+import path from "node:path";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { type BoardPost, BoardStore, type MemberState } from "../board/board-store.ts";
+import { SwarmOrchestrator } from "../runtime/orchestrator.ts";
+import { type RosterMember, RosterStore } from "../runtime/roster.ts";
+import { createWorkerTools } from "../runtime/tools.ts";
+import { type SessionFactory, WorkerRuntime } from "../runtime/worker-runtime.ts";
+import { WorkspaceManager } from "../workspace/workspace-manager.ts";
+
+/** The 5 s grace deadline `CT-4` gives a worker session to abort before it is force-disposed. */
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
+
+const COORDINATOR = "coordinator";
+const SWARM_DIR = "swarm";
+const SAFE_ID = /[^A-Za-z0-9_-]/g;
+
+export interface ModelRef {
+  provider: string;
+  id: string;
+}
+
+export interface SwarmSessionOptions {
+  /** The Pi agent directory the swarm state lives under. */
+  agentDir: string;
+  /** The coordinator's own working directory, which an `inherit` worker shares. */
+  cwd: string;
+  /** `ctx.sessionManager.getSessionId()`; it names the swarm directory. */
+  sessionId: string;
+  /** `ctx.sessionManager.getSessionFile()`, the session an `add` with `fork` continues. */
+  sessionFile?: string | undefined;
+  /** The models a spawn or switch may choose. */
+  availableModels: () => readonly ModelRef[];
+  /** Every model known to the host, for the `all` variant of `models`. */
+  allModels: () => readonly ModelRef[];
+  /** The coordinator's current model ref, persisted on its roster row. */
+  coordinatorModel: string | null;
+  /** The host's own model switch; `false` when the ref has no configured credentials. */
+  setCoordinatorModel: (ref: string) => Promise<boolean>;
+  modelRuntime?: ModelRuntime;
+  createSession?: SessionFactory;
+  workerExtensions?: "load" | "none";
+  shutdownTimeoutMs: number;
+  /** Report a recovered state file; the host decides whether the user can see it. */
+  notify: (message: string, type: "info" | "warning" | "error") => void;
+  /** Hand the coordinator its board wake, as the host's custom message. */
+  wakeCoordinator: (posts: readonly BoardPost[]) => void;
+}
+
+const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * The directory one Pi session's swarm state lives in. The session id is Pi's, but it still names a
+ * path, so every character outside `[A-Za-z0-9_-]` becomes `_`: the mapping is deterministic for
+ * the reload that must find the same state, and no id can place a write outside `swarm/`.
+ */
+export const swarmDirFor = (agentDir: string, sessionId: string): string =>
+  path.join(agentDir, SWARM_DIR, sessionId.replace(SAFE_ID, "_"));
+
+const boardMember = (member: RosterMember) => ({
+  name: member.name,
+  role: member.role,
+  state: (member.state === "spawning" ? "working" : member.state) as MemberState,
+  model: member.model,
+  channels: [...member.channels],
+});
+
+/** Move one unreadable state file aside so a clean store can be opened without losing the bytes. */
+const backup = async (file: string): Promise<void> => {
+  await rename(file, `${file}.bak`);
+};
+
+/**
+ * The roster for one swarm, backed up and replaced when its file cannot be read. Recovery is the
+ * caller's job because `RosterStore` must never destroy the only copy of a swarm (CT-4).
+ */
+const openRoster = async (options: SwarmSessionOptions, swarmDir: string): Promise<RosterStore> => {
+  try {
+    return await RosterStore.open({
+      swarmDir,
+      coordinatorModel: options.coordinatorModel,
+    });
+  } catch (error) {
+    const file = path.join(swarmDir, "roster.json");
+    try {
+      await backup(file);
+    } catch {
+      throw error;
+    }
+    options.notify(
+      `pi-swarm: moved the unreadable ${path.basename(file)} to ${path.basename(file)}.bak; starting with an empty roster (${detail(error)})`,
+      "warning",
+    );
+    return RosterStore.open({ swarmDir, coordinatorModel: options.coordinatorModel });
+  }
+};
+
+const openBoard = async (
+  options: SwarmSessionOptions,
+  swarmDir: string,
+  members: () => readonly ReturnType<typeof boardMember>[],
+  onWake: (member: string, posts: BoardPost[]) => void,
+): Promise<BoardStore> => {
+  const open = () => BoardStore.open({ swarmDir, members, onWake });
+  try {
+    return await open();
+  } catch (error) {
+    const file = path.join(swarmDir, "board.jsonl");
+    try {
+      await backup(file);
+    } catch {
+      throw error;
+    }
+    options.notify(
+      `pi-swarm: moved the unreadable ${path.basename(file)} to ${path.basename(file)}.bak; starting with an empty board (${detail(error)})`,
+      "warning",
+    );
+    return open();
+  }
+};
+
+/**
+ * One Pi session's swarm: the persisted roster and board, the runtime behind their members, and the
+ * orchestrator the coordinator tools call. It opens once in `session_start`, restores the persisted
+ * swarm, and closes once in `session_shutdown`; every store and session it owns lives exactly that
+ * long, so two extension instances never share a roster.
+ */
+export class SwarmSession {
+  readonly swarmDir: string;
+  readonly roster: RosterStore;
+  readonly board: BoardStore;
+  readonly workspace: WorkspaceManager;
+  readonly runtime: WorkerRuntime;
+  readonly orchestrator: SwarmOrchestrator;
+  /** Whether a swarm was already running when this session opened, which activates its tools. */
+  readonly active: boolean;
+  readonly #shutdownTimeoutMs: number;
+  #closed = false;
+
+  private constructor(input: {
+    swarmDir: string;
+    roster: RosterStore;
+    board: BoardStore;
+    workspace: WorkspaceManager;
+    runtime: WorkerRuntime;
+    orchestrator: SwarmOrchestrator;
+    active: boolean;
+    shutdownTimeoutMs: number;
+  }) {
+    this.swarmDir = input.swarmDir;
+    this.roster = input.roster;
+    this.board = input.board;
+    this.workspace = input.workspace;
+    this.runtime = input.runtime;
+    this.orchestrator = input.orchestrator;
+    this.active = input.active;
+    this.#shutdownTimeoutMs = input.shutdownTimeoutMs;
+  }
+
+  static async open(options: SwarmSessionOptions): Promise<SwarmSession> {
+    const swarmDir = swarmDirFor(options.agentDir, options.sessionId);
+    const roster = await openRoster(options, swarmDir);
+
+    // A worker that was live when Pi ended has no session now. Mark it stopped before the board and
+    // the runtime read the roster, so a mention is what revives it, never a stale `working` row.
+    for (const member of roster.members()) {
+      if (member.role === COORDINATOR) continue;
+      if (member.state !== "working" && member.state !== "waiting") continue;
+      await roster.update(member.name, { state: "stopped" });
+    }
+
+    let runtime: WorkerRuntime | undefined;
+    const board = await openBoard(
+      options,
+      swarmDir,
+      () => roster.members().map(boardMember),
+      (member, posts) => {
+        if (member === COORDINATOR) {
+          void roster.update(COORDINATOR, { parkedOn: null }).catch(() => undefined);
+          options.wakeCoordinator(posts);
+          return;
+        }
+        if (runtime === undefined) return;
+        void runtime.wake(member, posts);
+      },
+    );
+    const workspace = new WorkspaceManager({ swarmDir });
+    // The bound tools close over the orchestrator the worker runtime is created before, so the
+    // factory reads the one the spawn below fills in; a spawn only runs after both exist.
+    let orchestrator: SwarmOrchestrator | undefined;
+    runtime = await WorkerRuntime.open({
+      swarmDir,
+      coordinatorCwd: options.cwd,
+      roster,
+      board,
+      workspace,
+      ...(options.modelRuntime === undefined ? {} : { modelRuntime: options.modelRuntime }),
+      agentDir: options.agentDir,
+      ...(options.createSession === undefined ? {} : { createSession: options.createSession }),
+      ...(options.workerExtensions === undefined
+        ? {}
+        : { workerExtensions: options.workerExtensions }),
+      customTools: (name) => {
+        if (orchestrator === undefined || runtime === undefined) {
+          throw new Error("the worker tools were built before the orchestrator existed");
+        }
+        return createWorkerTools({ caller: name, orchestrator, runtime });
+      },
+    });
+    const workerRuntime = runtime;
+    orchestrator = await SwarmOrchestrator.open({
+      swarmDir,
+      roster,
+      workerRuntime,
+      availableModels: options.availableModels,
+      allModels: options.allModels,
+      coordinatorModel: options.coordinatorModel,
+      coordinatorSessionFile: () => options.sessionFile,
+      setCoordinatorModel: options.setCoordinatorModel,
+    });
+
+    // Board waits live in memory only, so a restored swarm must re-register one per surviving
+    // member or no mention could ever revive it. A member that was parked re-parks at its park
+    // point; any other member parks at the last post it could see, so nothing already handled is
+    // replayed as new work. An unread mention found here is dispatched now, which revives the
+    // member it mentions.
+    for (const member of roster.members()) {
+      if (member.state === "killed" || member.state === "spawning") continue;
+      const since = member.parkedOn ?? visibleHead(board, member.name);
+      const parked = board.wait({ member: member.name, since, mentionsOnly: true });
+      if (parked.status === "unread") void workerRuntime.wake(member.name, parked.posts);
+    }
+
+    const active = roster.members().some((member) => member.role !== COORDINATOR);
+    return new SwarmSession({
+      swarmDir,
+      roster,
+      board,
+      workspace,
+      runtime: workerRuntime,
+      orchestrator,
+      active,
+      shutdownTimeoutMs: options.shutdownTimeoutMs,
+    });
+  }
+
+  /** Dispose the worker pool within the grace deadline, then close the board. Idempotent. */
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await this.runtime.shutdown(this.#shutdownTimeoutMs);
+    await this.board.close();
+  }
+}
+
+/** The seq of the last post a member may see; it is where a restore parks a member that was live. */
+const visibleHead = (board: BoardStore, member: string): number => {
+  const recent = board.readBoard({ member, limit: 1 });
+  return recent.kind === "posts" ? (recent.posts.at(-1)?.seq ?? 0) : 0;
+};
