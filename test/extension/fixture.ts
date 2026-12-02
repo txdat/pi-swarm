@@ -64,6 +64,7 @@ export interface ExtensionInstance {
       | "session_before_switch"
       | "session_shutdown"
       | "before_agent_start"
+      | "agent_settled"
       | "model_select",
     payload: Record<string, unknown>,
   ): Promise<unknown>;
@@ -310,6 +311,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
         | "session_before_switch"
         | "session_shutdown"
         | "before_agent_start"
+        | "agent_settled"
         | "model_select",
       payload: Record<string, unknown>,
     ): Promise<unknown> => {

@@ -398,3 +398,114 @@ test("a mention of the parked coordinator sends one wake message", async (t) => 
   assert.deepEqual(wake.options, { triggerTurn: true, deliverAs: "followUp" });
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, null);
 });
+
+test("ending a coordinator turn parks it, so a later mention wakes it without swarm_wait", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const post = (text: string) => [
+    fauxAssistantMessage([fauxToolCall("post_message", { text })]),
+    fauxAssistantMessage("posted"),
+  ];
+  const instance = await harness.start();
+
+  // The first mention wakes the coordinator through the park `session_start` restored, and that
+  // wake consumes it, so the turn that follows begins with no park subscription.
+  harness.respond(post("@coordinator please check"));
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the first wake",
+  );
+
+  // The turn ends without an explicit swarm_wait; the settle parks at the point the turn began,
+  // so the mention already handed over is not delivered a second time.
+  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_settled", {});
+  assert.equal(instance.pi.sent.length, 1);
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
+
+  // A second worker's mention must wake the coordinator with no park call of its own.
+  harness.respond(post("@coordinator [done]"));
+  await spawn(instance, harness.modelRef, "w2");
+  await harness.sessionFor("w2").waitForIdle();
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 2,
+    "the settle park's wake",
+  );
+  const [, wake] = instance.pi.sent;
+  assert.equal(wake.message.customType, "swarm_wake");
+  assert.match(String(wake.message.content), /#4 w2 in main: @coordinator \[done\]/);
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, null);
+});
+
+test("a mention posted during the coordinator's turn is handed over at the settle", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const post = (text: string) => [
+    fauxAssistantMessage([fauxToolCall("post_message", { text })]),
+    fauxAssistantMessage("posted"),
+  ];
+  const instance = await harness.start();
+
+  // A first mention wakes the coordinator and consumes its park; the woken turn begins with
+  // nothing parked, so a second mention that lands during it cannot wake the coordinator as it
+  // arrives. The settle hands it over instead of parking behind it.
+  harness.respond(post("@coordinator first"));
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the first wake",
+  );
+  assert.match(String(instance.pi.sent[0].message.content), /#2 w1 in main: @coordinator first/);
+  await instance.emit("before_agent_start", {});
+
+  harness.respond(post("@coordinator [done]"));
+  await spawn(instance, harness.modelRef, "w2");
+  await harness.sessionFor("w2").waitForIdle();
+  assert.equal(instance.pi.sent.length, 1);
+
+  await instance.emit("agent_settled", {});
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 2,
+    "the settle handover",
+  );
+  assert.match(String(instance.pi.sent[1].message.content), /#4 w2 in main: @coordinator \[done\]/);
+});
+
+test("a settle never replaces an explicit swarm_wait with mentions_only false", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start();
+  await spawn(instance, harness.modelRef, "w1");
+  await harness.sessionFor("w1").waitForIdle();
+
+  await instance.call("post_message", { text: "note" });
+  await instance.call("swarm_wait", { since: 2, mentions_only: false });
+  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_settled", {});
+
+  // The explicit park keeps its point and its mentions_only, which the roster and the wake of a
+  // post without a mention prove together.
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
+  assert.equal(instance.pi.sent.length, 0);
+
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  await spawn(instance, harness.modelRef, "w2");
+  await harness.sessionFor("w2").waitForIdle();
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the explicit park's wake",
+  );
+  assert.match(String(instance.pi.sent[0].message.content), /#3 coordinator in main: @w2 work/);
+});
