@@ -13,6 +13,12 @@ export interface ModelRef {
   id: string;
 }
 
+/** The live workers a swarm may hold when no cap is configured. */
+export const DEFAULT_MAX_LIVE_WORKERS = 8;
+
+/** The roster states that hold, or are about to hold, an in-process worker session. */
+const LIVE_WORKER_STATES: ReadonlySet<RosterState> = new Set(["spawning", "working", "waiting"]);
+
 const exists = async (file: string): Promise<boolean> => {
   try {
     await stat(file);
@@ -33,6 +39,8 @@ export interface SwarmOrchestratorOptions {
   /** Every model known to the registry, listed by the `all` variant of `models`. */
   allModels?(): readonly ModelRef[];
   maxDepth?: number;
+  /** The live workers one swarm may hold at once; defaults to `DEFAULT_MAX_LIVE_WORKERS`. */
+  maxLiveWorkers?: number;
   coordinatorModel?: string | null;
   /**
    * The host session's own file, which `add` forks from when the source is the coordinator. The
@@ -156,6 +164,7 @@ export class SwarmOrchestrator {
     const channels =
       input.channels === undefined || input.channels.length === 0 ? ["main"] : [...input.channels];
     const workspace = input.workspace ?? "inherit";
+    this.#assertLiveCapacity(names.length);
 
     const members: SpawnedWorker[] = [];
     for (const [index, name] of names.entries()) {
@@ -246,6 +255,27 @@ export class SwarmOrchestrator {
       );
     }
     return file;
+  }
+
+  /**
+   * Refuse a batch that would push the swarm past `maxLiveWorkers`. Only a spawn adds a live
+   * worker, so this runs once per `add`, before the first workspace or session exists. The roster
+   * decides which workers are live: `spawning`, `working`, and `waiting` rows hold or are about to
+   * hold a session, while a `stopped` row holds none until a mention revives it and a `killed` row
+   * was disposed; the coordinator is the host's own session and never occupies a worker slot. The
+   * message names both numbers so a caller can kill a worker or ask for a larger cap.
+   */
+  #assertLiveCapacity(requested: number): void {
+    const limit = this.options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+    const live = this.roster
+      .members()
+      .filter(
+        (member) => member.role !== "coordinator" && LIVE_WORKER_STATES.has(member.state),
+      ).length;
+    if (live + requested <= limit) return;
+    throw new SwarmError(
+      `cannot add ${requested} worker${requested === 1 ? "" : "s"}: ${live} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
+    );
   }
 
   #runtime(): WorkerRuntime {

@@ -36,6 +36,8 @@ export interface SwarmSessionOptions {
   allModels: () => readonly ModelRef[];
   /** The coordinator's current model ref, persisted on its roster row. */
   coordinatorModel: string | null;
+  /** The live workers one swarm may hold at once; the orchestrator's default applies when omitted. */
+  maxLiveWorkers?: number;
   /** The host's own model switch; `false` when the ref has no configured credentials. */
   setCoordinatorModel: (ref: string) => Promise<boolean>;
   modelRuntime?: ModelRuntime;
@@ -242,6 +244,7 @@ export class SwarmSession {
       coordinatorModel: options.coordinatorModel,
       coordinatorSessionFile: () => options.sessionFile,
       setCoordinatorModel: options.setCoordinatorModel,
+      ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
     });
 
     // Board waits live in memory only, so a restored swarm must re-register one per surviving
