@@ -442,7 +442,7 @@ test("ending a coordinator turn parks it, so a later mention wakes it without sw
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, null);
 });
 
-test("a mention posted during the coordinator's turn is handed over at the settle", async (t) => {
+test("a mention that lands while the coordinator runs without a park is handed over once", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   const post = (text: string) => [
@@ -451,9 +451,8 @@ test("a mention posted during the coordinator's turn is handed over at the settl
   ];
   const instance = await harness.start();
 
-  // A first mention wakes the coordinator and consumes its park; the woken turn begins with
-  // nothing parked, so a second mention that lands during it cannot wake the coordinator as it
-  // arrives. The settle hands it over instead of parking behind it.
+  // A first mention wakes the coordinator and consumes its park, so the woken turn runs with no
+  // subscription: a second mention cannot be dispatched to it as it lands.
   harness.respond(post("@coordinator first"));
   await spawn(instance, harness.modelRef);
   await harness.sessionFor("w1").waitForIdle();
@@ -465,19 +464,61 @@ test("a mention posted during the coordinator's turn is handed over at the settl
   assert.match(String(instance.pi.sent[0].message.content), /#2 w1 in main: @coordinator first/);
   await instance.emit("before_agent_start", {});
 
+  // The post observer hands that second mention over as it lands, once.
   harness.respond(post("@coordinator [done]"));
   await spawn(instance, harness.modelRef, "w2");
   await harness.sessionFor("w2").waitForIdle();
-  assert.equal(instance.pi.sent.length, 1);
-
-  await instance.emit("agent_settled", {});
-
   await waitFor(
     () => instance.pi.sent.length,
     (count) => count === 2,
-    "the settle handover",
+    "the handover without a park",
   );
   assert.match(String(instance.pi.sent[1].message.content), /#4 w2 in main: @coordinator \[done\]/);
+
+  // The settle parks behind a post already handed over, so it is never delivered a second time.
+  await instance.emit("agent_settled", {});
+  assert.equal(instance.pi.sent.length, 2);
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
+});
+
+test("a mention dispatched to the settle park is not handed over again at the next settle", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const post = (text: string) => [
+    fauxAssistantMessage([fauxToolCall("post_message", { text })]),
+    fauxAssistantMessage("posted"),
+  ];
+  const instance = await harness.start();
+
+  // The settle parks the coordinator, so the next turn starts with a live subscription.
+  harness.respond(post("@coordinator first"));
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the first wake",
+  );
+  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_settled", {});
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
+
+  // A mention that lands during the next turn is dispatched to that park, and because that
+  // consumes the subscription the settle that follows must park at the new head without handing
+  // the same post over again.
+  await instance.emit("before_agent_start", {});
+  harness.respond(post("@coordinator [done]"));
+  await spawn(instance, harness.modelRef, "w2");
+  await harness.sessionFor("w2").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 2,
+    "the dispatched wake",
+  );
+
+  await instance.emit("agent_settled", {});
+  assert.equal(instance.pi.sent.length, 2);
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
 });
 
 test("a settle never replaces an explicit swarm_wait with mentions_only false", async (t) => {
