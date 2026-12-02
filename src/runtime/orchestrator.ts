@@ -239,7 +239,10 @@ export class SwarmOrchestrator {
     if (!(await switchModel(ref))) {
       throw new SwarmError(`"${ref}" has no configured credentials`);
     }
-    return this.roster.update("coordinator", { model: ref });
+    // A real host fires `model_select` inside `setModel`, whose handler writes this same row; the
+    // row already carrying `ref` is that write, so switching it again would only fsync twice.
+    const current = this.roster.get("coordinator");
+    return current?.model === ref ? current : this.roster.update("coordinator", { model: ref });
   }
 
   /** The session file an `add` with `fork` continues, refused before any side effect when absent. */

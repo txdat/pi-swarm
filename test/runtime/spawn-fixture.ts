@@ -45,6 +45,8 @@ export interface SpawnHarness {
   agentDir: string;
   sessionDir: string;
   roster: RosterStore;
+  /** Every `roster.update` call the harness saw, by member name, so a test can count writes. */
+  rosterUpdates: string[];
   board: BoardStore;
   workspace: WorkspaceManager;
   runtime: WorkerRuntime;
@@ -109,6 +111,13 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     swarmDir,
     coordinatorModel: `${model.provider}/${model.id}`,
   });
+  const rosterUpdates: string[] = [];
+  // Wrap the store so a test can tell one roster write from two of the same row.
+  const update = roster.update.bind(roster);
+  roster.update = (name, patch) => {
+    rosterUpdates.push(name);
+    return update(name, patch);
+  };
 
   const sessions = new Map<string, AgentSession>();
   const tools = new Map<string, ToolDefinition[]>();
@@ -196,6 +205,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     agentDir,
     sessionDir,
     roster,
+    rosterUpdates,
     board,
     workspace,
     runtime,

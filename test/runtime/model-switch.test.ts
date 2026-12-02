@@ -7,6 +7,7 @@ import {
   createSpawnHarness,
   idle,
   row,
+  type SpawnHarness,
   toolResults,
 } from "./spawn-fixture.ts";
 
@@ -26,6 +27,8 @@ test("a coordinator switch without a name switches the coordinator's own model",
   });
   assert.deepEqual(harness.coordinatorSwitches, [ALT]);
   assert.equal(harness.roster.get("coordinator")?.model, ALT);
+  // No host event carried the switch here, so the orchestrator's own write is the one that lands.
+  assert.deepEqual(harness.rosterUpdates, ["coordinator"]);
   assert.equal((await harness.orchestrator.models("coordinator")).current, ALT);
 
   // A host that refuses the switch keeps the roster on the model it still runs.
@@ -33,6 +36,27 @@ test("a coordinator switch without a name switches the coordinator's own model",
   t.after(refusing.cleanup);
   await assert.rejects(refusing.orchestrator.model("coordinator", { model: ALT }), /credentials/);
   assert.equal(refusing.roster.get("coordinator")?.model, MODEL);
+});
+
+test("a coordinator switch whose host already recorded the row writes it once", async (t) => {
+  // A real host fires `model_select` inside `setModel`, whose handler is the writer for that path;
+  // the orchestrator must not write the same row a second time after it.
+  let harness: SpawnHarness | undefined;
+  const created = await createSpawnHarness({
+    setCoordinatorModel: async (ref) => {
+      if (harness === undefined) throw new Error("the harness is not ready");
+      await harness.roster.update("coordinator", { model: ref });
+      return true;
+    },
+  });
+  harness = created;
+  t.after(created.cleanup);
+
+  const switched = await created.orchestrator.model("coordinator", { model: ALT });
+
+  assert.equal(switched.switched, "coordinator");
+  assert.deepEqual(created.rosterUpdates, ["coordinator"]);
+  assert.equal(created.roster.get("coordinator")?.model, ALT);
 });
 
 test("a worker's own switch mid-turn changes only its model", async (t) => {

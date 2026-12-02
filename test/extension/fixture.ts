@@ -239,6 +239,9 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       sent: [],
       sentUser: [],
     };
+    // The host's own switch, assigned once `emit` exists: it moves `ctx.model` and fires
+    // `model_select` for a model it was not already on, the way `pi.setModel` does.
+    let selectHostModel: (next: Model<string>) => Promise<unknown> = async () => undefined;
     const api = {
       on: (event: string, handler: Handler) => {
         const list = pi.handlers.get(event) ?? [];
@@ -270,7 +273,14 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       sendUserMessage: (content: unknown, sendOptions?: Record<string, unknown>) => {
         pi.sentUser.push({ content, options: sendOptions });
       },
-      setModel: async () => true,
+      setModel: async (model: Model<string>) => {
+        const selectable = models.some(
+          (entry) => entry.provider === model.provider && entry.id === model.id,
+        );
+        if (!selectable) return false;
+        await selectHostModel(model);
+        return true;
+      },
       getAllTools: () => [...pi.tools.values()],
     } as unknown as ExtensionAPI;
 
@@ -315,6 +325,14 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       return result;
     };
 
+    selectHostModel = async (next) => {
+      const previous = host.model;
+      host.model = next;
+      // `pi.setModel` emits nothing when the model does not change, so neither does this.
+      if (previous.provider === next.provider && previous.id === next.id) return undefined;
+      return emit("model_select", { model: next, previousModel: previous, source: "set" });
+    };
+
     const instance: ExtensionInstance = {
       pi,
       ctx,
@@ -348,13 +366,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       selectModel: async (id: string) => {
         const next = faux.getModel(id);
         if (next === undefined) throw new Error(`the fixture has no faux model "${id}"`);
-        const previous = host.model;
-        host.model = next;
-        return emit("model_select", {
-          model: next,
-          previousModel: previous,
-          source: "set",
-        });
+        return selectHostModel(next);
       },
       setSessionFile: (file: string | undefined) => {
         host.sessionFile = file;
