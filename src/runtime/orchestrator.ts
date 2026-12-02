@@ -1,0 +1,126 @@
+import type { MemberRole } from "../board/board-store.ts";
+import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
+import { SwarmError } from "./errors.ts";
+import type { RosterMember, RosterState } from "./roster.ts";
+import { RosterStore } from "./roster.ts";
+
+export interface ModelRef {
+  provider: string;
+  id: string;
+}
+
+export interface SwarmOrchestratorOptions {
+  swarmDir: string;
+  /** The models `model` validates against, from `ctx.modelRegistry.getAvailable()`. */
+  availableModels(): readonly ModelRef[];
+  /** Every model known to the registry, listed by the `all` variant of `models`. */
+  allModels?(): readonly ModelRef[];
+  maxDepth?: number;
+  coordinatorModel?: string | null;
+}
+
+export interface SwarmStatusRow {
+  name: string;
+  role: MemberRole;
+  state: RosterState;
+  model: string | null;
+  channels: string[];
+  spawner: string | null;
+  depth: number;
+  parkedOn: number | null;
+  readSeq: number;
+  lastPostSeq: number;
+}
+
+export interface SwarmStatus {
+  title: string | null;
+  members: SwarmStatusRow[];
+  killedCount: number;
+}
+
+export interface SwarmModels {
+  all: boolean;
+  current: string | null;
+  models: string[];
+}
+
+export interface SwarmTitle {
+  title: string;
+}
+
+/**
+ * The `swarm` actions that do not spawn or kill: `status`, `models`, and `title`. The roster is
+ * the only authority on a caller's role, depth, and spawner, so each action resolves the caller's
+ * name before it decides anything.
+ */
+export class SwarmOrchestrator {
+  private readonly roster: RosterStore;
+  private readonly options: SwarmOrchestratorOptions;
+
+  private constructor(roster: RosterStore, options: SwarmOrchestratorOptions) {
+    this.roster = roster;
+    this.options = options;
+  }
+
+  static async open(options: SwarmOrchestratorOptions): Promise<SwarmOrchestrator> {
+    const roster = await RosterStore.open({
+      swarmDir: options.swarmDir,
+      coordinatorModel: options.coordinatorModel,
+    });
+    return new SwarmOrchestrator(roster, options);
+  }
+
+  async status(caller: string): Promise<SwarmStatus> {
+    this.#decide({ action: "status", caller: this.#actor(caller) });
+    return {
+      title: this.roster.title,
+      // The field names mirror the board's roster row so the TUI and the tool handler read one
+      // vocabulary; session files and workspace paths stay out of a status result.
+      members: this.roster.members().map((member) => ({
+        name: member.name,
+        role: member.role,
+        state: member.state,
+        model: member.model,
+        channels: [...member.channels],
+        spawner: member.spawner,
+        depth: member.depth,
+        parkedOn: member.parkedOn,
+        readSeq: member.readSeq,
+        lastPostSeq: member.lastPostSeq,
+      })),
+      killedCount: this.roster.killedCount(),
+    };
+  }
+
+  async models(caller: string, options?: { all?: boolean }): Promise<SwarmModels> {
+    const actor = this.#actor(caller);
+    this.#decide({ action: "models", caller: actor });
+    const all = options?.all === true;
+    // The default set is exactly what a `model` request is validated against, so a caller never
+    // picks a model the switch would reject. Session scoping is not applied here.
+    const refs = all
+      ? (this.options.allModels?.() ?? this.options.availableModels())
+      : this.options.availableModels();
+    const models = [...new Set(refs.map((ref) => `${ref.provider}/${ref.id}`))].sort();
+    return { all, current: actor.model, models };
+  }
+
+  async title(caller: string, title: string): Promise<SwarmTitle> {
+    this.#decide({ action: "title", caller: this.#actor(caller) });
+    return { title: await this.roster.setTitle(title) };
+  }
+
+  #actor(name: string): RosterMember {
+    const member = this.roster.get(name);
+    if (member === undefined) throw new SwarmError(`unknown member "${name}"`);
+    return member;
+  }
+
+  #decide(request: { action: "status" | "models" | "title"; caller: RosterMember }): void {
+    const decision = authorize({
+      ...request,
+      maxDepth: this.options.maxDepth ?? DEFAULT_MAX_DEPTH,
+    });
+    if (!decision.allowed) throw new SwarmError(decision.reason);
+  }
+}
