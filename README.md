@@ -48,6 +48,26 @@ any other key cancels), `r` refreshes, and `escape` closes it.
 
 Board tools (`post_message`, `read_board`, `swarm_wait`) stay inactive in normal Pi sessions and activate automatically when a swarm starts.
 
+## Configuration
+
+Every option has a working default, so nothing has to be configured. A host or an SDK consumer can pass them to `createSwarmExtension`; a Pi user sets them in `<agentDir>/pi-swarm.json` (`~/.pi/agent/pi-swarm.json` unless `--agent-dir`/`PI_CODING_AGENT_DIR` moved it):
+
+```json
+{
+  "maxLiveWorkers": 4,
+  "shutdownTimeoutMs": 5000,
+  "workerExtensions": "none",
+  "watchdog": { "intervalMs": 60000 }
+}
+```
+
+- `maxLiveWorkers` — live workers one swarm may hold at once; a positive integer, default `8`.
+- `shutdownTimeoutMs` — the grace deadline a worker session gets before it is force-disposed; a positive integer, default `5000`.
+- `workerExtensions` — `"load"` (default) or `"none"`: whether worker sessions load the host's other extensions. `"none"` keeps a second control plane, such as a globally registered orchestrator entry, out of every worker.
+- `watchdog.intervalMs` — the stall watchdog's tick interval; a positive integer, default `60000`.
+
+The file is read at each session start, so `/reload` picks up an edit. A value the SDK passes explicitly wins over the file field by field, and the SDK-only seams (the model runtime, the session factory, the watchdog's timer) never come from a file. An unknown key, a value of the wrong type, or malformed JSON is reported in the TUI and only that setting keeps its default; a missing file is not an error.
+
 ## Architecture & Development
 
 - Architecture specification: [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html)
