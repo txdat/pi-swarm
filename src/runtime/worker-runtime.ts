@@ -84,6 +84,11 @@ export interface SpawnedWorker {
   channels: string[];
   sessionFile: string | null;
   workspaceRecord: WorkspaceRecord;
+  /**
+   * The board seq of the brief this spawn posted, so a caller can cite the brief's `#seq` without
+   * reading the board back.
+   */
+  briefSeq: number;
 }
 
 export interface KilledWorker {
@@ -382,6 +387,7 @@ export class WorkerRuntime {
       channels: [...input.channels],
       sessionFile: session.sessionFile ?? null,
       workspaceRecord,
+      briefSeq: receipt.seq,
     };
   }
 
