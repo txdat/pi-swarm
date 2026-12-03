@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import type { TUI } from "@earendil-works/pi-tui";
+import { type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
 import type { SwarmPanelSource } from "../../src/ui/overview.ts";
@@ -316,5 +316,144 @@ test("a rejected kill becomes a notice and the overlay keeps working", async () 
   await rendered;
   assert.ok(tui.count() > before);
   assert.ok(fake.planCalls() > calls);
+  panel.dispose();
+});
+
+test("the overlay marks the selected member and clips every line to the given width", async () => {
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w1"), member("w2")],
+    transcript: "a transcript line that is much longer than the narrow terminal can show",
+  });
+  const long = `Screenshot: /tmp/${"a".repeat(120)}.png | caption ${"b".repeat(120)}`;
+  fake.setPosts([post(7, long), post(8, "plain body that runs past the width too ".repeat(4))]);
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+    hyperlinks: true,
+  });
+  await panel.refresh();
+
+  const lines = panel.render(40);
+  for (const line of lines) {
+    assert.ok(visibleWidth(line) <= 40, `${visibleWidth(line)} columns in ${JSON.stringify(line)}`);
+  }
+  const linked = lines.find((line) => line.includes("\u001b]8;;file://"));
+  assert.ok(linked !== undefined, lines.join("\n"));
+  assert.equal(
+    linked.split("\u001b]8;;file://").length - 1,
+    linked.split("\u001b]8;;\u001b\\").length - 1,
+    linked,
+  );
+  assert.ok(
+    lines.some((line) => line.startsWith("> w1 (")),
+    lines.join("\n"),
+  );
+  assert.ok(
+    lines.some((line) => line.startsWith("  w2 (")),
+    lines.join("\n"),
+  );
+  panel.dispose();
+});
+
+test("a viewport taller content scrolls with pageUp and pageDown and clamps at both ends", async () => {
+  const fake = await fakeSource({ members: [member("coordinator"), member("w1")] });
+  fake.setPosts(
+    Array.from({ length: 12 }, (_, index) =>
+      post(index + 1, `body-${index + 1}\nmore-${index + 1}`),
+    ),
+  );
+  const tui = { ...deferredTui().tui, terminal: { rows: 10 } };
+  const panel = new SwarmPanel(fake.source, { compact: false, tui, intervalMs: 2_000_000 });
+  await panel.refresh();
+
+  const top = [...panel.render(80)];
+  assert.ok(top.length <= 10, `${top.length} lines`);
+  assert.ok(
+    top.some((line) => line.includes("body-1")),
+    top.join("\n"),
+  );
+  assert.ok(
+    top.some((line) => line.includes("PgUp/PgDn")),
+    top.join("\n"),
+  );
+
+  panel.handleInput("\x1b[6~");
+  const down = [...panel.render(80)];
+  assert.ok(down.length <= 10, `${down.length} lines`);
+  assert.notDeepEqual(down, top);
+  assert.equal(
+    down.some((line) => line.includes("body-1 ")),
+    false,
+    down.join("\n"),
+  );
+
+  panel.handleInput("\x1b[5~");
+  assert.deepEqual([...panel.render(80)], top);
+
+  for (let page = 0; page < 20; page += 1) panel.handleInput("\x1b[6~");
+  const last = [...panel.render(80)];
+  assert.ok(
+    last.some((line) => line.includes("more-12")),
+    last.join("\n"),
+  );
+
+  panel.dispose();
+});
+
+test("the kill prompt and a notice stay visible inside a short viewport", async () => {
+  const fake = await fakeSource({ members: [member("coordinator"), member("w1")] });
+  fake.setPosts(Array.from({ length: 10 }, (_, index) => post(index + 1, `body-${index + 1}`)));
+  const deferred = deferredTui();
+  const tui = { ...deferred.tui, terminal: { rows: 6 } };
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui,
+    intervalMs: 2_000_000,
+    onKill: async (name: string) => `killed ${name}`,
+  });
+  await panel.refresh();
+
+  panel.handleInput("k");
+  const armed = [...panel.render(80)];
+  assert.ok(armed.length <= 6, `${armed.length} lines`);
+  assert.ok(
+    armed.some((line) => line.includes("Kill w1?")),
+    armed.join("\n"),
+  );
+
+  const rendered = deferred.next();
+  panel.handleInput("y");
+  await rendered;
+  const killed = [...panel.render(80)];
+  assert.ok(killed.length <= 6, `${killed.length} lines`);
+  assert.ok(
+    killed.some((line) => line.includes("killed w1")),
+    killed.join("\n"),
+  );
+  panel.dispose();
+});
+
+test("a two-row viewport keeps the kill prompt on screen", async () => {
+  const fake = await fakeSource({ members: [member("coordinator"), member("w1")] });
+  fake.setPosts([post(1, "body-1"), post(2, "body-2"), post(3, "body-3")]);
+  const deferred = deferredTui();
+  const tui = { ...deferred.tui, terminal: { rows: 2 } };
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui,
+    intervalMs: 2_000_000,
+    onKill: async (name: string) => `killed ${name}`,
+  });
+  await panel.refresh();
+
+  panel.handleInput("k");
+  const lines = [...panel.render(80)];
+  assert.ok(lines.length <= 2, `${lines.length} lines: ${lines.join(" | ")}`);
+  assert.ok(
+    lines.some((line) => line.includes("Kill w1?")),
+    lines.join("\n"),
+  );
   panel.dispose();
 });

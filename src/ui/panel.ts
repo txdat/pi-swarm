@@ -1,5 +1,12 @@
 import { stat } from "node:fs/promises";
-import { type Component, getCapabilities, matchesKey, type TUI } from "@earendil-works/pi-tui";
+import {
+  type Component,
+  getCapabilities,
+  matchesKey,
+  type Terminal,
+  type TUI,
+  truncateToWidth,
+} from "@earendil-works/pi-tui";
 import {
   readTranscript,
   renderOverview,
@@ -12,7 +19,11 @@ import type { PlanView } from "./plan.ts";
 export interface SwarmPanelOptions {
   /** The compact widget draws one summary line; the overlay draws the full overview. */
   compact: boolean;
-  tui: Pick<TUI, "requestRender">;
+  /**
+   * The host TUI. `terminal` is optional so a test draw seeds only `requestRender`; without it the
+   * overlay has no row budget and draws every line, as it does before the first terminal resize.
+   */
+  tui: Pick<TUI, "requestRender"> & { terminal?: Pick<Terminal, "rows"> };
   done?: (result: undefined) => void;
   onStatus?: (text: string) => void;
   hyperlinks?: boolean;
@@ -22,6 +33,16 @@ export interface SwarmPanelOptions {
 }
 
 const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Clip one drawn line to the viewport width. `truncateToWidth` measures grapheme cells and keeps
+ * ANSI and OSC 8 sequences balanced, so a clipped `Screenshot:` hyperlink still closes its link.
+ */
+const clip = (line: string, width: number): string =>
+  width > 0 ? truncateToWidth(line, width) : line;
+
+/** The keys one page moves; a row is reserved for the scroll indicator line. */
+const PAGE_FALLBACK = 10;
 
 /**
  * The live view behind both the compact widget and the `/swarm` overlay: it reads the plan file
@@ -40,6 +61,8 @@ export class SwarmPanel implements Component {
   #transcriptFor: string | null = null;
   #transcriptKey: string | undefined;
   #selected: string | null;
+  /** The first body line the overlay draws; the terminal's rows bound how many follow it. */
+  #scroll = 0;
   #pendingKill: string | null = null;
   #notice: string | null = null;
   #unwatch: (() => void) | undefined;
@@ -136,19 +159,35 @@ export class SwarmPanel implements Component {
     };
   }
 
-  render(_width: number): readonly string[] {
+  render(width: number): readonly string[] {
     const snapshot = this.#snapshot();
-    if (this.#options.compact) return renderWidget(snapshot);
-    const lines = [
+    if (this.#options.compact) return renderWidget(snapshot).map((line) => clip(line, width));
+    const body = [
       ...renderOverview(snapshot, {
         hyperlinks: this.#options.hyperlinks ?? getCapabilities().hyperlinks,
       }),
     ];
+    const footer: string[] = [];
     if (this.#pendingKill !== null) {
-      lines.push(`Kill ${this.#pendingKill}? press y to confirm, any other key to cancel`);
+      footer.push(`Kill ${this.#pendingKill}? press y to confirm, any other key to cancel`);
     }
-    if (this.#notice !== null) lines.push(this.#notice);
-    return lines;
+    if (this.#notice !== null) footer.push(this.#notice);
+    const rows = this.#options.tui.terminal?.rows;
+    // The body gets the rows the footer leaves, and one of them goes to the indicator once the
+    // body scrolls; that keeps body, indicator, and footer at or under the terminal's height even
+    // when a tiny window has no row left for a line to scroll.
+    const room = rows === undefined ? body.length : Math.max(0, rows - footer.length);
+    const scrollable = body.length > room;
+    const viewport = Math.min(body.length, scrollable ? Math.max(0, room - 1) : room);
+    this.#scroll = Math.min(Math.max(0, this.#scroll), Math.max(0, body.length - viewport));
+    const start = this.#scroll;
+    const end = Math.min(body.length, start + viewport);
+    const lines = body.slice(start, end);
+    if (scrollable && viewport > 0) {
+      lines.push(`lines ${start + 1}-${end} of ${body.length} · PgUp/PgDn`);
+    }
+    lines.push(...footer);
+    return lines.map((line) => clip(line, width));
   }
 
   selectMember(name: string): void {
@@ -183,6 +222,10 @@ export class SwarmPanel implements Component {
       this.#schedule();
       return;
     }
+    if (matchesKey(data, "pageUp") || matchesKey(data, "pageDown")) {
+      this.#page(matchesKey(data, "pageUp") ? -1 : 1);
+      return;
+    }
     if (matchesKey(data, "escape")) {
       this.#options.done?.(undefined);
       return;
@@ -202,6 +245,14 @@ export class SwarmPanel implements Component {
         : current;
     const member = members[next];
     if (next !== current && member !== undefined) this.selectMember(member.name);
+  }
+
+  /** Move the viewport one page; `render` clamps the result to the feed's own length. */
+  #page(direction: -1 | 1): void {
+    const rows = this.#options.tui.terminal?.rows;
+    const size = rows === undefined ? PAGE_FALLBACK : Math.max(1, rows - 1);
+    this.#scroll = Math.max(0, this.#scroll + direction * size);
+    this.#options.tui.requestRender();
   }
 
   /** Arm the confirmation for the selected member; a coordinator is never a kill target. */
