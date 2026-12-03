@@ -58,8 +58,9 @@ export const parsePlan = (raw: string): PlanView | null => {
 
   const goalRaw = parsed.goal;
   if (goalRaw !== undefined && !isObject(goalRaw)) return null;
-  const threadsRaw = parsed.threads ?? [];
-  const tasksRaw = parsed.tasks ?? {};
+  // A present `null` is a wrong type, not an absent key, so only `undefined` defaults.
+  const threadsRaw = parsed.threads === undefined ? [] : parsed.threads;
+  const tasksRaw = parsed.tasks === undefined ? {} : parsed.tasks;
   if (!Array.isArray(threadsRaw) || !isObject(tasksRaw)) return null;
 
   const threads: PlanThread[] = [];

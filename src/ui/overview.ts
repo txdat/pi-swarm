@@ -102,6 +102,10 @@ const postLines = (post: BoardPost, options: RenderOptions, baseDir: string): st
   );
 };
 
+/** A summary comes only from the plan's own entries, so a worker named `constructor` borrows none. */
+const summaryOf = (plan: PlanView, name: string): string | undefined =>
+  Object.hasOwn(plan.tasks, name) ? plan.tasks[name] : undefined;
+
 interface OutcomeGroup {
   title: string;
   goal: string;
@@ -152,13 +156,13 @@ export const renderOverview = (
     for (const group of groups) {
       lines.push(`Outcome: ${group.title} — ${group.goal}`);
       for (const member of group.members) {
-        lines.push(memberLine(member, snapshot.selected, plan.tasks[member.name]));
+        lines.push(memberLine(member, snapshot.selected, summaryOf(plan, member.name)));
       }
     }
     if (unassigned.length > 0) {
       lines.push("Unassigned");
       for (const member of unassigned) {
-        lines.push(memberLine(member, snapshot.selected, plan.tasks[member.name]));
+        lines.push(memberLine(member, snapshot.selected, summaryOf(plan, member.name)));
       }
     }
   } else {
