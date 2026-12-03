@@ -173,14 +173,17 @@ export class SwarmPanel implements Component {
     }
     if (this.#notice !== null) footer.push(this.#notice);
     const rows = this.#options.tui.terminal?.rows;
-    // The indicator costs one row of every scrollable draw, so the window never grows because of
-    // it; an unknown row count (a test draw) shows the whole feed and keeps the footer visible.
-    const viewport = rows === undefined ? body.length : Math.max(1, rows - footer.length - 1);
+    // The body gets the rows the footer leaves, and one of them goes to the indicator once the
+    // body scrolls; that keeps body, indicator, and footer at or under the terminal's height even
+    // when a tiny window has no row left for a line to scroll.
+    const room = rows === undefined ? body.length : Math.max(0, rows - footer.length);
+    const scrollable = body.length > room;
+    const viewport = Math.min(body.length, scrollable ? Math.max(0, room - 1) : room);
     this.#scroll = Math.min(Math.max(0, this.#scroll), Math.max(0, body.length - viewport));
     const start = this.#scroll;
     const end = Math.min(body.length, start + viewport);
     const lines = body.slice(start, end);
-    if (rows !== undefined && body.length > viewport) {
+    if (scrollable && viewport > 0) {
       lines.push(`lines ${start + 1}-${end} of ${body.length} · PgUp/PgDn`);
     }
     lines.push(...footer);
