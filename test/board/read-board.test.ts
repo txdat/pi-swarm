@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { coordinator, createBoardFixture, member, postSeqs, readLines, rosterRow } from "./fixture.ts";
+import {
+  coordinator,
+  createBoardFixture,
+  member,
+  postSeqs,
+  readLines,
+  rosterRow,
+} from "./fixture.ts";
 
 const range = (from: number, to: number): number[] =>
   Array.from({ length: to - from + 1 }, (_, index) => from + index);
@@ -135,21 +142,29 @@ test("status joins roster fields with board counters and counts killed members",
 
 test("status omits killed members from the table and still counts them", async (t) => {
   const fx = await createBoardFixture({
-    members: [coordinator(), member("bob", { state: "waiting" }), member("dead", { state: "killed" })],
+    members: [
+      coordinator(),
+      member("bob", { state: "waiting" }),
+      member("dead", { state: "killed" }),
+    ],
   });
   t.after(fx.cleanup);
   const store = await fx.open();
-  assert.deepEqual((await store.postMessage({ member: "coordinator", text: "@bob hi" })).warnings, []);
-  assert.deepEqual((await store.postMessage({ member: "coordinator", text: "@dead hi" })).warnings, [
-    "killed mention @dead",
-  ]);
+  assert.deepEqual(
+    (await store.postMessage({ member: "coordinator", text: "@bob hi" })).warnings,
+    [],
+  );
+  assert.deepEqual(
+    (await store.postMessage({ member: "coordinator", text: "@dead hi" })).warnings,
+    ["killed mention @dead"],
+  );
 
   const status = store.readBoard({ member: "coordinator", status: true });
   assert.equal(status.kind, "roster");
-  assert.deepEqual(
-    status.kind === "roster" ? status.members.map((row) => row.name) : [],
-    ["coordinator", "bob"],
-  );
+  assert.deepEqual(status.kind === "roster" ? status.members.map((row) => row.name) : [], [
+    "coordinator",
+    "bob",
+  ]);
   assert.equal(status.kind === "roster" ? status.killedCount : -1, 1);
 });
 

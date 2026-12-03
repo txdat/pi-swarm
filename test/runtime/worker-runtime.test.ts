@@ -416,7 +416,12 @@ test("kill tears down one member and leaves the helper manageable", async (t) =>
   const board = harness.board.readBoard({ member: "coordinator", status: true });
   assert.equal(board.kind, "roster");
   if (board.kind === "roster") {
-    assert.equal(board.members.find((member) => member.name === "w1")?.parkedOn, null);
+    // A killed member leaves the live table and is only counted, so its park cannot be read there.
+    assert.equal(
+      board.members.some((member) => member.name === "w1"),
+      false,
+    );
+    assert.equal(board.killedCount, 1);
   }
 
   const promptsBefore = harness.prompts.get("w1")?.length ?? 0;
