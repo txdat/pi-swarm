@@ -79,9 +79,9 @@ test("the selected member carries a cursor and every other member keeps the inde
   assert.ok(lineWith(flat, "w1 (").startsWith("  w1 ("), lineWith(flat, "w1 ("));
 
   const plan = {
-    goal: "G",
-    threads: [{ id: "t1", title: "Thread", outcome: "Ship the overlay" }],
-    tasks: [{ id: "a", title: "Task", thread: "t1", assignee: "w1" }],
+    goal: { title: "G", line: "" },
+    tasks: { w1: "Render the overlay" },
+    threads: [{ id: "t1", title: "Thread", goal: "Ship the overlay", tasks: ["w1"] }],
   };
   const grouped = renderOverview({ ...snapshot([]), members, plan, selected: "w1" });
   assert.ok(lineWith(grouped, "w1 (").startsWith("> w1 ("), lineWith(grouped, "w1 ("));

@@ -96,7 +96,11 @@ const fakeSource = async (options: {
   plan?: PlanView | null;
 }): Promise<FakeSource> => {
   let posts: readonly BoardPost[] = [post(7, "hello")];
-  let plan: PlanView | null = options.plan ?? { goal: "G", threads: [], tasks: [] };
+  let plan: PlanView | null = options.plan ?? {
+    goal: { title: "G", line: "" },
+    threads: [],
+    tasks: {},
+  };
   let planCalls = 0;
   let transcriptCalls = 0;
   const listeners = new Set<() => void>();
@@ -276,7 +280,7 @@ test("r reads the plan again and redraws without the interval", async () => {
   await panel.refresh();
   assert.equal(fake.planCalls(), 1);
 
-  fake.setPlan({ goal: "New", threads: [], tasks: [] });
+  fake.setPlan({ goal: { title: "New", line: "" }, threads: [], tasks: {} });
   const rendered = tui.next();
   panel.handleInput("r");
   await rendered;
