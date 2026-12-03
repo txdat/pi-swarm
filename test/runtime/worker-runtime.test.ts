@@ -408,9 +408,19 @@ test("kill tears down one member and leaves the helper manageable", async (t) =>
   assert.equal(killed.workspace.status, "cleaned");
 
   const rows = await status(harness);
-  assert.equal(row(rows, "w1").state, "killed");
-  assert.equal(row(rows, "w1").parkedOn, null);
+  // The killed member leaves the table the coordinator reads and is only counted; the roster keeps
+  // its row, which is where a by-name action and the board's killed-mention warning still find it.
+  assert.equal(
+    rows.members.some((member) => member.name === "w1"),
+    false,
+    JSON.stringify(rows),
+  );
+  assert.equal(rows.killedCount, 1);
   assert.notEqual(row(rows, "h1").state, "killed");
+  await assert.rejects(
+    harness.orchestrator.kill("coordinator", "w1"),
+    /member "w1" is already killed/,
+  );
   assert.deepEqual(await worktrees(harness.repo), []);
 
   const board = harness.board.readBoard({ member: "coordinator", status: true });
@@ -432,7 +442,13 @@ test("kill tears down one member and leaves the helper manageable", async (t) =>
 
   const killedHelper = await harness.orchestrator.kill("coordinator", "h1");
   assert.equal(killedHelper.name, "h1");
-  assert.equal(row(await status(harness), "h1").state, "killed");
+  const afterHelpers = await status(harness);
+  assert.equal(
+    afterHelpers.members.some((member) => member.name === "h1"),
+    false,
+    JSON.stringify(afterHelpers),
+  );
+  assert.equal(afterHelpers.killedCount, 2);
 });
 
 test("a denied kill changes no roster, board, or park state", async (t) => {
@@ -469,7 +485,11 @@ test("a denied kill changes no roster, board, or park state", async (t) => {
   const killed = await harness.orchestrator.kill("w1", "h1");
   assert.equal(killed.name, "h1");
   const final = await status(harness);
-  assert.equal(row(final, "h1").state, "killed");
+  assert.equal(
+    final.members.some((member) => member.name === "h1"),
+    false,
+  );
+  assert.equal(final.killedCount, 1);
   assert.equal(row(final, "w2").state, "waiting");
 });
 

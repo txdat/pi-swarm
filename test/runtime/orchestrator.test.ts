@@ -16,7 +16,7 @@ import { createSwarmFixture } from "./fixture.ts";
 
 const noModels = (): readonly ModelRef[] => [];
 
-test("status lists every member for any known caller", async () => {
+test("status lists every live member for any known caller", async () => {
   const fixture = await createSwarmFixture();
   try {
     const store = await RosterStore.open({
@@ -77,18 +77,6 @@ test("status lists every member for any known caller", async () => {
           channels: ["main"],
           spawner: "coordinator",
           depth: 1,
-          parkedOn: null,
-          readSeq: 0,
-          lastPostSeq: 0,
-        },
-        {
-          name: "h1",
-          role: "worker",
-          state: "killed",
-          model: null,
-          channels: ["main"],
-          spawner: "w1",
-          depth: 2,
           parkedOn: null,
           readSeq: 0,
           lastPostSeq: 0,
