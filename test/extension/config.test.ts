@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { loadUserSettings, resolveSettings, USER_CONFIG_FILE } from "../../src/extension/config.ts";
+import type { WatchdogScheduler } from "../../src/extension/watchdog.ts";
+import { coordinator, createExtensionHarness, member, writeRoster } from "./fixture.ts";
+
+const fakeScheduler = (timers: { ms: number }[]): WatchdogScheduler => ({
+  setInterval: (_callback, ms) => {
+    const handle = { id: timers.length + 1 };
+    timers.push({ ms });
+    return handle;
+  },
+  clearInterval: () => undefined,
+});
+
+/** One agent directory holding `pi-swarm.json` with the given text, or no file when text is null. */
+const agentDirWith = async (text: string | null): Promise<{ dir: string; cleanup: () => void }> => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pi-swarm-config-"));
+  if (text !== null) await writeFile(path.join(dir, USER_CONFIG_FILE), text);
+  return { dir, cleanup: () => void rm(dir, { recursive: true, force: true }) };
+};
+
+test("a user file sets the settings the extension runs with", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    member("w1", { state: "stopped" }),
+  ]);
+  await writeFile(
+    path.join(harness.agentDir, USER_CONFIG_FILE),
+    JSON.stringify({ watchdog: { intervalMs: 1234 } }),
+  );
+
+  // A restored swarm with a worker row is active, so the watchdog schedules its one interval.
+  const timers: { ms: number }[] = [];
+  await harness.start({ watchdog: { scheduler: fakeScheduler(timers) } });
+
+  // Only the file can carry this interval: the host passed no explicit one, so a default 60000
+  // here means the extension never read the file.
+  assert.deepEqual(
+    timers.map((timer) => timer.ms),
+    [1234],
+  );
+});
+
+test("a host setting overrides the user file and a missing file keeps the defaults", async (t) => {
+  const empty = await agentDirWith(null);
+  t.after(empty.cleanup);
+  const file = await agentDirWith(
+    JSON.stringify({ maxLiveWorkers: 3, shutdownTimeoutMs: 1500, watchdog: { intervalMs: 900 } }),
+  );
+  t.after(file.cleanup);
+
+  const loaded = await loadUserSettings(file.dir);
+  assert.deepEqual(loaded.warnings, []);
+  assert.deepEqual(loaded.settings, {
+    maxLiveWorkers: 3,
+    shutdownTimeoutMs: 1500,
+    watchdog: { intervalMs: 900 },
+  });
+  assert.deepEqual(await loadUserSettings(empty.dir), { settings: {}, warnings: [] });
+
+  // A host value wins field by field; a field it leaves out still comes from the file.
+  assert.deepEqual(resolveSettings({ maxLiveWorkers: 6 }, loaded.settings), {
+    maxLiveWorkers: 6,
+    shutdownTimeoutMs: 1500,
+    watchdogIntervalMs: 900,
+  });
+  assert.deepEqual(resolveSettings({}, loaded.settings), {
+    maxLiveWorkers: 3,
+    shutdownTimeoutMs: 1500,
+    watchdogIntervalMs: 900,
+  });
+  assert.deepEqual(resolveSettings({ watchdog: { intervalMs: 50 } }, loaded.settings), {
+    maxLiveWorkers: 3,
+    shutdownTimeoutMs: 1500,
+    watchdogIntervalMs: 50,
+  });
+});
+
+test("a malformed file is reported once and leaves every setting at its default", async (t) => {
+  const dir = await agentDirWith('{ "maxLiveWorkers": 4');
+  t.after(dir.cleanup);
+
+  const loaded = await loadUserSettings(dir.dir);
+
+  assert.deepEqual(loaded.settings, {});
+  assert.equal(loaded.warnings.length, 1);
+  assert.match(loaded.warnings[0], /pi-swarm\.json/);
+});
+
+test("a document that is not an object is reported", async (t) => {
+  const dir = await agentDirWith("[]");
+  t.after(dir.cleanup);
+
+  const loaded = await loadUserSettings(dir.dir);
+
+  assert.deepEqual(loaded.settings, {});
+  assert.equal(loaded.warnings.length, 1);
+  assert.match(loaded.warnings[0], /JSON object/);
+});
+
+test("an unknown key is reported while the keys beside it apply", async (t) => {
+  const dir = await agentDirWith(
+    JSON.stringify({ maxLiveWorkers: 2, maxLiveWorker: 9, watchdog: { intervalMs: 10, every: 5 } }),
+  );
+  t.after(dir.cleanup);
+
+  const loaded = await loadUserSettings(dir.dir);
+
+  assert.deepEqual(loaded.settings, { maxLiveWorkers: 2, watchdog: { intervalMs: 10 } });
+  assert.deepEqual(
+    loaded.warnings.map((warning) => warning.replace(/^[^:]+: /, "")),
+    ['ignoring "maxLiveWorker": unknown key', 'ignoring "watchdog.every": unknown key'],
+  );
+});
+
+test("a value of the wrong type is reported and dropped", async (t) => {
+  const dir = await agentDirWith(
+    JSON.stringify({
+      maxLiveWorkers: "8",
+      workerExtensions: "all",
+      shutdownTimeoutMs: -1,
+      watchdog: { intervalMs: 0 },
+    }),
+  );
+  t.after(dir.cleanup);
+
+  const loaded = await loadUserSettings(dir.dir);
+
+  assert.deepEqual(loaded.settings, {});
+  assert.deepEqual(
+    loaded.warnings.map((warning) => warning.replace(/^[^:]+: /, "")),
+    [
+      'ignoring "maxLiveWorkers": expected a positive integer',
+      'ignoring "shutdownTimeoutMs": expected a positive integer',
+      'ignoring "workerExtensions": expected "load" or "none"',
+      'ignoring "watchdog.intervalMs": expected a positive integer',
+    ],
+  );
+});
+
+test("a bad user file is reported where the user can see it and the swarm still binds", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await writeFile(path.join(harness.agentDir, USER_CONFIG_FILE), "{ not json");
+
+  const instance = await harness.start({ mode: "tui" });
+
+  const reported = instance.uiCalls.notify.find(([message]) => message.includes("pi-swarm.json"));
+  assert.ok(reported !== undefined, JSON.stringify(instance.uiCalls.notify));
+  assert.equal(reported[1], "warning");
+  // The session is unbound only when binding failed; a bad config file is a warning, not a failure.
+  assert.ok(instance.pi.tools.has("swarm"));
+  assert.equal(
+    instance.uiCalls.notify.some(([, type]) => type === "error"),
+    false,
+  );
+});
