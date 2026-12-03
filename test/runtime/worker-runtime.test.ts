@@ -486,6 +486,38 @@ test("an unknown model creates no member, workspace, or post", async (t) => {
   assert.deepEqual(await worktrees(harness.repo), []);
 });
 
+test("a spawn reports the seq of the brief it posted", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+  const added = await harness.orchestrator.add("coordinator", {
+    name: "w",
+    n: 2,
+    brief: "work",
+    model: MODEL,
+  });
+  await idle(harness, "w-1");
+  await idle(harness, "w-2");
+
+  const posts = await readBoardFile(harness.swarmDir);
+  assert.deepEqual(
+    added.members.map((member) => ({ name: member.name, briefSeq: member.briefSeq })),
+    [
+      { name: "w-1", briefSeq: 1 },
+      { name: "w-2", briefSeq: 2 },
+    ],
+  );
+  for (const member of added.members) {
+    const brief = posts.filter((post) => post.seq === member.briefSeq);
+    assert.equal(brief.length, 1);
+    assert.deepEqual(
+      { member: brief[0]?.member, text: brief[0]?.text },
+      { member: "coordinator", text: `@${member.name} work` },
+    );
+  }
+});
+
 test("tasks and counts spawn one member per name", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
