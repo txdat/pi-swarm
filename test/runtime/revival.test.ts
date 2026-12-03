@@ -165,3 +165,46 @@ test("a revival past the live-worker cap is refused and retried once a slot is f
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
   assert.deepEqual(transcriptText(revived, "assistant"), ["parked", "back on the plan"]);
 });
+
+test("two mentions sharing one free slot open one revival and refuse the other", async (t) => {
+  // One slot, so the two reopens a single post triggers cannot both take it.
+  const harness = await createSpawnHarness({ maxLiveWorkers: 1 });
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
+    fauxAssistantMessage("parked"),
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 2 })]),
+    fauxAssistantMessage("parked"),
+    fauxAssistantMessage("awake"),
+  ]);
+  await addWorker(harness, { name: "w1", brief: "first" });
+  await idle(harness, "w1");
+  const first = await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  await reload(harness, ["w1"]);
+  await addWorker(harness, { name: "w2", brief: "second" });
+  await idle(harness, "w2");
+  const second = await awaitRow(harness, "w2", (member) => member.state === "waiting");
+  await reload(harness, ["w2"]);
+
+  // The restored subscriptions a reload leaves for both stopped members.
+  assert.equal(harness.board.wait({ member: "w1", since: first.parkedOn ?? 0 }).status, "parked");
+  assert.equal(
+    harness.board.wait({ member: "w2", since: second.parkedOn ?? 0 }).status,
+    "parked",
+  );
+
+  // One post mentions both, so both reopens pass the cap check before either writes its row.
+  await harness.runtime.post("coordinator", "@w1 @w2 wake up");
+  const notice = await waitFor(
+    () => readBoardFile(harness.swarmDir).then((posts) => posts.at(-1)),
+    (post) => post?.text.includes("was not revived") === true,
+    "the cap notice",
+  );
+  assert.ok(notice !== undefined);
+  assert.match(notice.text, /1 live \(maxLiveWorkers 1\)/);
+  // The two spawns plus exactly one revival: the second reopen took no session.
+  assert.deepEqual(harness.sessionCreations, ["w1", "w2", "w1"]);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  assert.equal((await row(harness, "w2")).state, "stopped");
+});
