@@ -318,18 +318,24 @@ export class SwarmOrchestrator {
       title: this.roster.title,
       // The field names mirror the board's roster row so the TUI and the tool handler read one
       // vocabulary; session files and workspace paths stay out of a status result.
-      members: this.roster.members().map((member) => ({
-        name: member.name,
-        role: member.role,
-        state: member.state,
-        model: member.model,
-        channels: [...member.channels],
-        spawner: member.spawner,
-        depth: member.depth,
-        parkedOn: member.parkedOn,
-        readSeq: member.readSeq,
-        lastPostSeq: member.lastPostSeq,
-      })),
+      members: this.roster
+        .members()
+        // A killed member leaves the table and is only counted, the rule `read_board({ status: true })`
+        // already applies, so the two tables a coordinator reads cannot disagree. The roster keeps
+        // the row itself, which is what a by-name action and a killed mention still resolve.
+        .filter((member) => member.state !== "killed")
+        .map((member) => ({
+          name: member.name,
+          role: member.role,
+          state: member.state,
+          model: member.model,
+          channels: [...member.channels],
+          spawner: member.spawner,
+          depth: member.depth,
+          parkedOn: member.parkedOn,
+          readSeq: member.readSeq,
+          lastPostSeq: member.lastPostSeq,
+        })),
       killedCount: this.roster.killedCount(),
     };
   }
