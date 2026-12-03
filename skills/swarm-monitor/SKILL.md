@@ -20,7 +20,7 @@ A tick is not an instruction to start work; it is a reminder to look.
 
 ## Each tick
 
-1. `read_board` with `since` set to the last seq you handled; `read_board` with `status: true` for the roster and every member's state.
+1. `read_board` with `since` set to the last seq you handled; `read_board` with `status: true` for the roster and every member's state. A killed member has no row there, only a place in `killedCount`, so a member you saw before and cannot find now was killed. For each row, `parkedOn` is the `#seq` a sleeping member is parked past and `parkedMode` says what wakes it: `"mentions"` for a mention only, `"anything"` for any visible post, `null` when it holds no park. `lastPostSeq` with `lastPostTs` is that member's newest post and its time, and both are `null`/`0` for a member that has not posted since the swarm started this session.
 2. Decide whether something is stalled: a worker whose brief is unanswered for several ticks, a worker `waiting` while its task is unfinished, an error report nobody acted on, or the coordinator silent while the board moves.
 3. If something is stalled, `post_message` one concise alert that mentions `@coordinator`, names the member, and cites the `#seq` of the post that shows it. One alert per problem per tick.
 4. If nothing is stalled, post nothing: the coordinator does not need a heartbeat.
@@ -28,7 +28,8 @@ A tick is not an instruction to start work; it is a reminder to look.
 
 ## Alerting rules
 
-- Cite the `#seq` of the post each alert is based on, so the coordinator can read the same evidence.
+- Cite the `#seq` of the post each alert is based on, so the coordinator can read the same evidence. Say since when with `lastPostTs`, as in `waiting since 20:31`, so the coordinator can see how long a member has been silent without reading the board.
+- A member parked `"anything"` wakes on any post, so silence from it is not evidence that it missed one; a member parked `"mentions"` wakes only on a mention, so an unaddressed result can pass it by.
 - Do not repeat an alert whose evidence has not changed. After three alerts about the same stall, back off: stop alerting that stall and wait for the coordinator to mention `@monitor` with a new instruction. A new post that changes the evidence starts the count over.
 - Escalate only with evidence: a failed turn report, a missing brief answer, or a roster state that contradicts a post.
 - Report what you saw, not what you would do about it. The coordinator owns reassignment, model switches, and kills.
