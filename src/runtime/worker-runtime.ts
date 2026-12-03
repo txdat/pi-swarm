@@ -29,6 +29,7 @@ import type {
   WorkspaceRecord,
 } from "../workspace/workspace-manager.ts";
 import { SwarmError } from "./errors.ts";
+import { DEFAULT_MAX_LIVE_WORKERS, liveWorkerCount } from "./live-workers.ts";
 import type { RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import { runInWorkerSpawnContext } from "./spawn-context.ts";
 
@@ -61,6 +62,8 @@ export interface WorkerRuntimeOptions {
    */
   workerExtensions?: "load" | "none";
   thinkingLevel?: ThinkingLevel;
+  /** The live workers one swarm may hold at once, including a revival; defaults to 8. */
+  maxLiveWorkers?: number;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
 }
@@ -192,6 +195,8 @@ export class WorkerRuntime {
   #live = new Map<string, LiveWorker>();
   /** One reopen per stopped member, so two mentions that arrive together share one session. */
   #reviving = new Map<string, Promise<void>>();
+  /** Reopens that passed the cap check but have not yet written their `working` row. */
+  #reserved = new Set<string>();
   /** Set by `shutdown`; no wake, revive, or spawn may start a session after teardown began. */
   #closed = false;
 
@@ -460,7 +465,19 @@ export class WorkerRuntime {
     const live = this.#live.get(member);
     if (live === undefined || live.disposed) await this.#revive(member);
     const target = this.#live.get(member);
-    if (target === undefined || target.disposed) return;
+    if (target === undefined || target.disposed) {
+      // The board drops a waiter before this handler runs, so a stopped member would never hear the
+      // next mention if nothing re-armed it. The posts it could not take are dropped with it; the
+      // notice the failed revival posts is what tells its spawner, and only a fresh mention retries.
+      if (this.roster.get(member)?.state === "stopped") {
+        const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
+        const armed = this.board.wait({ member, since, mentionsOnly: true });
+        // A mention that landed while the revival was running is unread at `since`; hand it over so
+        // the member hears it instead of the board leaving the member with no subscription.
+        if (armed.status === "unread") void this.wake(member, armed.posts);
+      }
+      return;
+    }
     target.pending.push(...posts);
     void this.roster
       .update(member, { parkedOn: null } satisfies RosterPatch)
@@ -471,7 +488,8 @@ export class WorkerRuntime {
   /**
    * Reopen a `stopped` member's persisted session so the posts waiting for it have a session again.
    * A member that cannot be reopened stays stopped and the member responsible for it is told, so a
-   * mention never disappears silently. Concurrent mentions share the one reopen.
+   * mention never disappears silently; its board subscription is re-armed so a later mention retries
+   * the revival instead of finding nobody subscribed. Concurrent mentions share the one reopen.
    */
   async #revive(name: string): Promise<void> {
     if (this.#closed) return;
@@ -499,39 +517,58 @@ export class WorkerRuntime {
       }
       if (member.model === null) throw new SwarmError(`member "${name}" has no model to reopen`);
       const model = this.#resolveModel(member.model);
+      // A revival opens the same in-process session a spawn does, so it obeys the same cap. A
+      // reopen that has not yet written its `working` row reserves its slot, so two mentions
+      // arriving at one free slot cannot both open a session.
+      const limit = this.options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+      const liveNow = liveWorkerCount(this.roster.members()) + this.#reserved.size;
+      if (liveNow >= limit) {
+        await this.#report(
+          name,
+          `worker "${name}" was not revived: ${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
+        );
+        return;
+      }
       const cwd = member.workspaceRecord?.path ?? this.options.coordinatorCwd;
-      const session = await this.#createWorkerSession(
-        name,
-        cwd,
-        model,
-        SessionManager.open(member.sessionFile, this.sessionDir, cwd),
-      );
-      const live: LiveWorker = {
-        session,
-        unsubscribe: () => undefined,
-        pending: [],
-        failure: null,
-        dispatching: false,
-        failing: false,
-        disposed: false,
-      };
-      this.#live.set(name, live);
+      // The reservation outlives session creation: the roster row is what every other capacity
+      // check reads, so the slot stays taken until that row says `working`.
+      this.#reserved.add(name);
       try {
-        live.unsubscribe = session.subscribe((event) => {
-          void this.#onEvent(name, event);
-        });
-        // The roster is the authority on who is live, so a reopen that cannot record `working`
-        // leaves no session behind for the next revival to collide with.
-        await this.roster.update(name, {
-          state: "working",
-          sessionFile: session.sessionFile ?? member.sessionFile,
-        });
-      } catch (error) {
-        live.disposed = true;
-        live.unsubscribe();
-        this.#live.delete(name);
-        session.dispose();
-        throw error;
+        const session = await this.#createWorkerSession(
+          name,
+          cwd,
+          model,
+          SessionManager.open(member.sessionFile, this.sessionDir, cwd),
+        );
+        const live: LiveWorker = {
+          session,
+          unsubscribe: () => undefined,
+          pending: [],
+          failure: null,
+          dispatching: false,
+          failing: false,
+          disposed: false,
+        };
+        this.#live.set(name, live);
+        try {
+          live.unsubscribe = session.subscribe((event) => {
+            void this.#onEvent(name, event);
+          });
+          // The roster is the authority on who is live, so a reopen that cannot record `working`
+          // leaves no session behind for the next revival to collide with.
+          await this.roster.update(name, {
+            state: "working",
+            sessionFile: session.sessionFile ?? member.sessionFile,
+          });
+        } catch (error) {
+          live.disposed = true;
+          live.unsubscribe();
+          this.#live.delete(name);
+          session.dispose();
+          throw error;
+        }
+      } finally {
+        this.#reserved.delete(name);
       }
     } catch (error) {
       await this.#report(

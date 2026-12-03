@@ -189,10 +189,7 @@ test("two mentions sharing one free slot open one revival and refuse the other",
 
   // The restored subscriptions a reload leaves for both stopped members.
   assert.equal(harness.board.wait({ member: "w1", since: first.parkedOn ?? 0 }).status, "parked");
-  assert.equal(
-    harness.board.wait({ member: "w2", since: second.parkedOn ?? 0 }).status,
-    "parked",
-  );
+  assert.equal(harness.board.wait({ member: "w2", since: second.parkedOn ?? 0 }).status, "parked");
 
   // One post mentions both, so both reopens pass the cap check before either writes its row.
   await harness.runtime.post("coordinator", "@w1 @w2 wake up");

@@ -176,6 +176,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     agentDir,
     sessionDir,
     workerExtensions: options.workerExtensions ?? "none",
+    ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
     customTools: (name) => {
       if (orchestrator === undefined) throw new Error("the orchestrator is not ready");
       return createWorkerTools({ caller: name, orchestrator, runtime: runtime as WorkerRuntime });

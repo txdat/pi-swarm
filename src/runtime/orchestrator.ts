@@ -3,6 +3,7 @@ import type { MemberRole } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { SwarmError } from "./errors.ts";
+import { DEFAULT_MAX_LIVE_WORKERS, liveWorkerCount } from "./live-workers.ts";
 import { expandNames, taskNames } from "./names.ts";
 import type { RosterMember, RosterState } from "./roster.ts";
 import { RosterStore } from "./roster.ts";
@@ -12,12 +13,6 @@ export interface ModelRef {
   provider: string;
   id: string;
 }
-
-/** The live workers a swarm may hold when no cap is configured. */
-export const DEFAULT_MAX_LIVE_WORKERS = 8;
-
-/** The roster states that hold, or are about to hold, an in-process worker session. */
-const LIVE_WORKER_STATES: ReadonlySet<RosterState> = new Set(["spawning", "working", "waiting"]);
 
 const exists = async (file: string): Promise<boolean> => {
   try {
@@ -270,20 +265,17 @@ export class SwarmOrchestrator {
   }
 
   /**
-   * Refuse a batch that would push the swarm past `maxLiveWorkers`. Only a spawn adds a live
-   * worker, so this runs once per `add`, before the first workspace or session exists. The roster
-   * decides which workers are live: `spawning`, `working`, and `waiting` rows hold or are about to
-   * hold a session, while a `stopped` row holds none until a mention revives it and a `killed` row
-   * was disposed; the coordinator is the host's own session and never occupies a worker slot. The
-   * message names both numbers so a caller can kill a worker or ask for a larger cap.
+   * Refuse a batch that would push the swarm past `maxLiveWorkers`. Only a spawn grows the live
+   * count through `add`, so this runs once per `add`, before the first workspace or session exists;
+   * `WorkerRuntime` applies the same cap to a revival. The roster decides which workers are live:
+   * `spawning`, `working`, and `waiting` rows hold or are about to hold a session, while a `stopped`
+   * row holds none until a mention revives it and a `killed` row was disposed; the coordinator is
+   * the host's own session and never occupies a worker slot. The message names both numbers so a
+   * caller can kill a worker or ask for a larger cap.
    */
   #assertLiveCapacity(requested: number): void {
     const limit = this.options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-    const live = this.roster
-      .members()
-      .filter(
-        (member) => member.role !== "coordinator" && LIVE_WORKER_STATES.has(member.state),
-      ).length;
+    const live = liveWorkerCount(this.roster.members());
     if (live + requested <= limit) return;
     throw new SwarmError(
       `cannot add ${requested} worker${requested === 1 ? "" : "s"}: ${live} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
