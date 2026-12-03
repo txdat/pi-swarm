@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { coordinator, createBoardFixture, member, postSeqs, rosterRow } from "./fixture.ts";
+import {
+  coordinator,
+  createBoardFixture,
+  member,
+  postSeqs,
+  readLines,
+  rosterRow,
+} from "./fixture.ts";
 
 const range = (from: number, to: number): number[] =>
   Array.from({ length: to - from + 1 }, (_, index) => from + index);
@@ -100,6 +107,8 @@ test("status joins roster fields with board counters and counts killed members",
   await store.postMessage({ member: "bob", text: "yo", channel: "dev" });
   store.wait({ member: "bob", since: 2 });
 
+  // The timestamps come from the durable lines, so reading them moves no member's readSeq.
+  const lines = await readLines(fx.boardFile);
   const status = store.readBoard({ member: "coordinator", status: true });
   assert.equal(status.kind, "roster");
   assert.deepEqual(status.kind === "roster" ? status.members : [], [
@@ -109,8 +118,10 @@ test("status joins roster fields with board counters and counts killed members",
       role: "coordinator",
       model: "anthropic/claude-sonnet-4-5",
       parkedOn: null,
+      parkedMode: null,
       readSeq: 0,
       lastPostSeq: 1,
+      lastPostTs: lines[0]?.ts,
       channels: ["main"],
     },
     {
@@ -119,20 +130,99 @@ test("status joins roster fields with board counters and counts killed members",
       role: "worker",
       model: null,
       parkedOn: 2,
+      parkedMode: "mentions",
       readSeq: 0,
       lastPostSeq: 2,
+      lastPostTs: lines[1]?.ts,
       channels: ["main", "dev"],
-    },
-    {
-      name: "dead",
-      state: "killed",
-      role: "worker",
-      model: null,
-      parkedOn: null,
-      readSeq: 0,
-      lastPostSeq: 0,
-      channels: ["main"],
     },
   ]);
   assert.equal(status.kind === "roster" ? status.killedCount : -1, 1);
+});
+
+test("status omits killed members from the table and still counts them", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("bob", { state: "waiting" }),
+      member("dead", { state: "killed" }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  assert.deepEqual(
+    (await store.postMessage({ member: "coordinator", text: "@bob hi" })).warnings,
+    [],
+  );
+  assert.deepEqual(
+    (await store.postMessage({ member: "coordinator", text: "@dead hi" })).warnings,
+    ["killed mention @dead"],
+  );
+
+  const status = store.readBoard({ member: "coordinator", status: true });
+  assert.equal(status.kind, "roster");
+  assert.deepEqual(status.kind === "roster" ? status.members.map((row) => row.name) : [], [
+    "coordinator",
+    "bob",
+  ]);
+  assert.equal(status.kind === "roster" ? status.killedCount : -1, 1);
+});
+
+test("status reports the mode each parked member waits in and clears it with the park", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("bob", { state: "waiting" }),
+      member("carol", { state: "waiting" }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  await store.postMessage({ member: "coordinator", text: "hello" });
+  store.wait({ member: "bob", since: 1 });
+  store.wait({ member: "carol", since: 1, mentionsOnly: false });
+
+  const parked = store.readBoard({ member: "coordinator", status: true });
+  assert.equal(rosterRow(parked, "bob")?.parkedOn, 1);
+  assert.equal(rosterRow(parked, "bob")?.parkedMode, "mentions");
+  assert.equal(rosterRow(parked, "carol")?.parkedOn, 1);
+  assert.equal(rosterRow(parked, "carol")?.parkedMode, "anything");
+  assert.equal(rosterRow(parked, "coordinator")?.parkedOn, null);
+  assert.equal(rosterRow(parked, "coordinator")?.parkedMode, null);
+
+  await store.postMessage({ member: "coordinator", text: "@bob wake" });
+  const woken = store.readBoard({ member: "coordinator", status: true });
+  for (const name of ["bob", "carol"]) {
+    assert.equal(rosterRow(woken, name)?.parkedOn, null);
+    assert.equal(rosterRow(woken, name)?.parkedMode, null);
+  }
+
+  store.wait({ member: "bob", since: 2 });
+  store.wait({ member: "carol", since: 2, mentionsOnly: false });
+  const parkedAgain = store.readBoard({ member: "coordinator", status: true });
+  assert.equal(rosterRow(parkedAgain, "bob")?.parkedMode, "mentions");
+  assert.equal(rosterRow(parkedAgain, "carol")?.parkedMode, "anything");
+});
+
+test("status reports the timestamp of each member's newest post", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob"), member("quiet")],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  await store.postMessage({ member: "bob", text: "first" });
+  await store.postMessage({ member: "bob", text: "second" });
+  await store.postMessage({ member: "coordinator", text: "third" });
+
+  const read = store.readBoard({ member: "coordinator", seqs: [1, 2, 3] });
+  const posted = read.kind === "posts" ? read.posts : [];
+  assert.deepEqual(postSeqs(read), [1, 2, 3]);
+
+  const status = store.readBoard({ member: "coordinator", status: true });
+  assert.equal(rosterRow(status, "bob")?.lastPostSeq, 2);
+  assert.equal(rosterRow(status, "bob")?.lastPostTs, posted[1]?.ts);
+  assert.equal(rosterRow(status, "coordinator")?.lastPostSeq, 3);
+  assert.equal(rosterRow(status, "coordinator")?.lastPostTs, posted[2]?.ts);
+  assert.equal(rosterRow(status, "quiet")?.lastPostSeq, 0);
+  assert.equal(rosterRow(status, "quiet")?.lastPostTs, null);
 });

@@ -34,8 +34,10 @@ export interface RosterRow {
   role: MemberRole;
   model: string | null;
   parkedOn: number | null;
+  parkedMode: "mentions" | "anything" | null;
   readSeq: number;
   lastPostSeq: number;
+  lastPostTs: string | null;
   channels: string[];
 }
 
@@ -119,7 +121,10 @@ export class BoardStore {
   // Board-derived counters live for this store's lifetime only: CT-2 mirrors them into
   // roster.json, and a restart re-delivers unread posts rather than losing one.
   #readSeq = new Map<string, number>();
+  // The timestamp is written wherever the seq is, so a row never reports one post's seq beside
+  // another post's time; both stay empty after open(), which re-delivers rather than restores.
   #lastPostSeq = new Map<string, number>();
+  #lastPostTs = new Map<string, string>();
   // One subscription per member, consumed by the wake it authorizes.
   #waits = new Map<string, ParkSubscription>();
 
@@ -263,6 +268,7 @@ export class BoardStore {
     this.#nextSeq = post.seq + 1;
     this.#posts.push(post);
     this.#lastPostSeq.set(post.member, post.seq);
+    this.#lastPostTs.set(post.member, post.ts);
 
     const warnings = this.#unresolvedMentions(post.mentions);
     this.#dispatch(post, warnings);
@@ -324,20 +330,32 @@ export class BoardStore {
   }
 
   #roster(): ReadBoardResult {
-    const members = this.members().map((target) => ({
-      name: target.name,
-      state: target.state,
-      role: target.role,
-      model: target.model,
-      parkedOn: this.#waits.get(target.name)?.since ?? null,
-      readSeq: this.#readSeq.get(target.name) ?? 0,
-      lastPostSeq: this.#lastPostSeq.get(target.name) ?? 0,
-      channels: [...target.channels],
-    }));
+    const reported = this.members();
+    const members = reported
+      // A killed member keeps its row out of the live table but stays in the provider's list, so
+      // its mention still warns and the count below stays accurate after the filter.
+      .filter((target) => target.state !== "killed")
+      .map((target): RosterRow => {
+        // The park's mode and point come from the one subscription, so they clear together when a
+        // wake consumes it and can never describe different parks.
+        const park = this.#waits.get(target.name);
+        return {
+          name: target.name,
+          state: target.state,
+          role: target.role,
+          model: target.model,
+          parkedOn: park?.since ?? null,
+          parkedMode: park === undefined ? null : park.mentionsOnly ? "mentions" : "anything",
+          readSeq: this.#readSeq.get(target.name) ?? 0,
+          lastPostSeq: this.#lastPostSeq.get(target.name) ?? 0,
+          lastPostTs: this.#lastPostTs.get(target.name) ?? null,
+          channels: [...target.channels],
+        };
+      });
     return {
       kind: "roster",
       members,
-      killedCount: members.filter((target) => target.state === "killed").length,
+      killedCount: reported.filter((target) => target.state === "killed").length,
     };
   }
 
