@@ -312,3 +312,28 @@ test("the swarm-pane skill's plan.json section teaches agy's document", async ()
   assert.match(section, /tasks` list names it/);
   assert.match(section, /previous `goal` string \+ `tasks` array form is malformed/);
 });
+
+test("parsePlan rejects a container that is present as null", () => {
+  const documents = [
+    '{"threads": null}',
+    '{"tasks": null}',
+    '{"goal": {"title": "G", "line": "L"}, "tasks": null, "threads": null}',
+  ];
+  for (const document of documents) {
+    assert.equal(parsePlan(document), null, document);
+  }
+});
+
+test("renderOverview reads only a worker's own summary", () => {
+  const plan = {
+    goal: null,
+    tasks: {},
+    threads: [{ id: "t", title: "T", goal: "O", tasks: ["constructor"] }],
+  };
+  const lines = renderOverview(snapshot(plan, [member("constructor")]), { hyperlinks: false });
+  assert.deepEqual(lines.slice(0, 3), [
+    "Swarm: Demo",
+    "Outcome: T — O",
+    "  constructor (worker, waiting, faux/faux-1)",
+  ]);
+});
