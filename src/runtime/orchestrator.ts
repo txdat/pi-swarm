@@ -3,6 +3,7 @@ import type { MemberRole } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { SwarmError } from "./errors.ts";
+import { DEFAULT_MAX_LIVE_WORKERS, liveWorkerCount } from "./live-workers.ts";
 import { expandNames, taskNames } from "./names.ts";
 import type { RosterMember, RosterState } from "./roster.ts";
 import { RosterStore } from "./roster.ts";
@@ -12,12 +13,6 @@ export interface ModelRef {
   provider: string;
   id: string;
 }
-
-/** The live workers a swarm may hold when no cap is configured. */
-export const DEFAULT_MAX_LIVE_WORKERS = 8;
-
-/** The roster states that hold, or are about to hold, an in-process worker session. */
-const LIVE_WORKER_STATES: ReadonlySet<RosterState> = new Set(["spawning", "working", "waiting"]);
 
 const exists = async (file: string): Promise<boolean> => {
   try {
@@ -45,6 +40,12 @@ export interface SwarmOrchestratorOptions {
   availableModels(): readonly ModelRef[];
   /** Every model known to the registry, listed by the `all` variant of `models`. */
   allModels?(): readonly ModelRef[];
+  /**
+   * The models the host scoped this session to (`--models` / `enabledModels`). `models` lists them
+   * when there are any; an empty or absent scope means every available model is offered, which is
+   * Pi's own reading of an unscoped session.
+   */
+  scopedModels?(): readonly ModelRef[];
   maxDepth?: number;
   /** The live workers one swarm may hold at once; defaults to `DEFAULT_MAX_LIVE_WORKERS`. */
   maxLiveWorkers?: number;
@@ -270,20 +271,17 @@ export class SwarmOrchestrator {
   }
 
   /**
-   * Refuse a batch that would push the swarm past `maxLiveWorkers`. Only a spawn adds a live
-   * worker, so this runs once per `add`, before the first workspace or session exists. The roster
-   * decides which workers are live: `spawning`, `working`, and `waiting` rows hold or are about to
-   * hold a session, while a `stopped` row holds none until a mention revives it and a `killed` row
-   * was disposed; the coordinator is the host's own session and never occupies a worker slot. The
-   * message names both numbers so a caller can kill a worker or ask for a larger cap.
+   * Refuse a batch that would push the swarm past `maxLiveWorkers`. Only a spawn grows the live
+   * count through `add`, so this runs once per `add`, before the first workspace or session exists;
+   * `WorkerRuntime` applies the same cap to a revival. The roster decides which workers are live:
+   * `spawning`, `working`, and `waiting` rows hold or are about to hold a session, while a `stopped`
+   * row holds none until a mention revives it and a `killed` row was disposed; the coordinator is
+   * the host's own session and never occupies a worker slot. The message names both numbers so a
+   * caller can kill a worker or ask for a larger cap.
    */
   #assertLiveCapacity(requested: number): void {
     const limit = this.options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-    const live = this.roster
-      .members()
-      .filter(
-        (member) => member.role !== "coordinator" && LIVE_WORKER_STATES.has(member.state),
-      ).length;
+    const live = liveWorkerCount(this.roster.members());
     if (live + requested <= limit) return;
     throw new SwarmError(
       `cannot add ${requested} worker${requested === 1 ? "" : "s"}: ${live} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
@@ -341,10 +339,15 @@ export class SwarmOrchestrator {
     this.#decide({ action: "models", caller: actor });
     const all = options?.all === true;
     // The default set is exactly what a `model` request is validated against, so a caller never
-    // picks a model the switch would reject. Session scoping is not applied here.
+    // picks a model the switch would reject. Within that set the session's scope narrows what is
+    // offered: a listed model is still one a spawn or switch accepts, while an unscoped session
+    // lists every available model, because an empty scope means no scoping is configured.
+    const scoped = this.options.scopedModels?.() ?? [];
     const refs = all
       ? (this.options.allModels?.() ?? this.options.availableModels())
-      : this.options.availableModels();
+      : scoped.length > 0
+        ? scoped
+        : this.options.availableModels();
     const models = [...new Set(refs.map((ref) => `${ref.provider}/${ref.id}`))].sort();
     return { all, current: actor.model, models };
   }

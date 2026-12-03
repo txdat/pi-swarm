@@ -54,6 +54,8 @@ export interface SpawnHarness {
   faux: ReturnType<typeof fauxProvider>;
   /** Every session the real SDK created, by worker name. */
   sessions: Map<string, AgentSession>;
+  /** Every session creation the harness saw, in order, so a test can count revivals per member. */
+  sessionCreations: string[];
   /** The `customTools` each spawn passed to `createAgentSession`, by worker name. */
   tools: Map<string, ToolDefinition[]>;
   /** The options each spawn passed to `createAgentSession`, by worker name. */
@@ -120,6 +122,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   };
 
   const sessions = new Map<string, AgentSession>();
+  const sessionCreations: string[] = [];
   const tools = new Map<string, ToolDefinition[]>();
   const sessionOptions = new Map<string, CreateAgentSessionOptions>();
   const prompts = new Map<string, { text: string; options: unknown }[]>();
@@ -151,6 +154,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     const result = await createAgentSession(request.options);
     const session = result.session;
     sessions.set(request.name, session);
+    sessionCreations.push(request.name);
     const dispatched: { text: string; options: unknown }[] = [];
     prompts.set(request.name, dispatched);
     // Wrap the real dispatch so a test can read exactly what the runtime asked the session to send.
@@ -172,6 +176,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     agentDir,
     sessionDir,
     workerExtensions: options.workerExtensions ?? "none",
+    ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
     customTools: (name) => {
       if (orchestrator === undefined) throw new Error("the orchestrator is not ready");
       return createWorkerTools({ caller: name, orchestrator, runtime: runtime as WorkerRuntime });
@@ -212,6 +217,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     orchestrator,
     faux,
     sessions,
+    sessionCreations,
     tools,
     options: sessionOptions,
     prompts,

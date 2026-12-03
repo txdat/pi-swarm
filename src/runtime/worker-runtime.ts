@@ -29,6 +29,7 @@ import type {
   WorkspaceRecord,
 } from "../workspace/workspace-manager.ts";
 import { SwarmError } from "./errors.ts";
+import { DEFAULT_MAX_LIVE_WORKERS, liveWorkerCount } from "./live-workers.ts";
 import type { RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import { runInWorkerSpawnContext } from "./spawn-context.ts";
 
@@ -61,6 +62,8 @@ export interface WorkerRuntimeOptions {
    */
   workerExtensions?: "load" | "none";
   thinkingLevel?: ThinkingLevel;
+  /** The live workers one swarm may hold at once, including a revival; defaults to 8. */
+  maxLiveWorkers?: number;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
 }
@@ -84,6 +87,11 @@ export interface SpawnedWorker {
   channels: string[];
   sessionFile: string | null;
   workspaceRecord: WorkspaceRecord;
+  /**
+   * The board seq of the brief this spawn posted, so a caller can cite the brief's `#seq` without
+   * reading the board back.
+   */
+  briefSeq: number;
 }
 
 export interface KilledWorker {
@@ -127,12 +135,32 @@ const wakeText = (post: BoardPost): string =>
   `#${post.seq} ${post.member} in ${post.channel}: ${post.text}`;
 
 /**
- * The role block appended to every worker session's system prompt: the name the board tools post
- * as, and the one rule that keeps a worker's turn from ending silently.
+ * The member facts a worker's role block states. A helper has to know who spawned it to report back,
+ * and every worker has to know the channels it can see and the tree it may edit, none of which its
+ * tools reveal.
  */
-export function workerSystemPrompt(name: string): string {
+export interface WorkerPromptContext {
+  name: string;
+  role: MemberRole;
+  channels: readonly string[];
+  spawner: string | null;
+  workspace: { mode: WorkspaceMode; path: string };
+}
+
+/**
+ * The role block appended to every worker session's system prompt: the name the board tools post
+ * as, the role it acts in, who spawned it, the channels it is subscribed to, its workspace, and the
+ * one rule that keeps a worker's turn from ending silently.
+ */
+export function workerSystemPrompt(context: WorkerPromptContext): string {
+  const { name, role, workspace } = context;
+  // A member added without channels is on the default channel, which is where its posts land.
+  const channels = (context.channels.length === 0 ? [MAIN_CHANNEL] : context.channels).join(", ");
   return `<swarm_worker>
-You are "${name}", a worker in a pi-swarm. Your board tools act as "${name}".
+You are "${name}", a ${role} in a pi-swarm. Your board tools act as "${name}".
+Your spawner is "${context.spawner ?? "unknown"}"; report completion and blockers to it with post_message.
+You are subscribed to channels: ${channels}.
+Your workspace is "${workspace.mode}" at ${workspace.path}.
 Call swarm_wait to park until a post mentions you instead of ending a turn that has no work left;
 a wake arrives as a board post. Use post_message and read_board to coordinate with the swarm.
 </swarm_worker>`;
@@ -192,6 +220,8 @@ export class WorkerRuntime {
   #live = new Map<string, LiveWorker>();
   /** One reopen per stopped member, so two mentions that arrive together share one session. */
   #reviving = new Map<string, Promise<void>>();
+  /** Reopens that passed the cap check but have not yet written their `working` row. */
+  #reserved = new Set<string>();
   /** Set by `shutdown`; no wake, revive, or spawn may start a session after teardown began. */
   #closed = false;
 
@@ -329,10 +359,16 @@ export class WorkerRuntime {
     let session: AgentSession;
     try {
       session = await this.#createWorkerSession(
-        input.name,
         workspaceRecord.path,
         model,
         this.#sessionManager(workspaceRecord.path, input.forkFrom),
+        {
+          name: input.name,
+          role: input.role,
+          channels: input.channels,
+          spawner: input.caller,
+          workspace: { mode: workspaceRecord.mode, path: workspaceRecord.path },
+        },
       );
     } catch (error) {
       await this.workspace.cleanup(input.name, workspaceRecord);
@@ -382,6 +418,7 @@ export class WorkerRuntime {
       channels: [...input.channels],
       sessionFile: session.sessionFile ?? null,
       workspaceRecord,
+      briefSeq: receipt.seq,
     };
   }
 
@@ -460,7 +497,19 @@ export class WorkerRuntime {
     const live = this.#live.get(member);
     if (live === undefined || live.disposed) await this.#revive(member);
     const target = this.#live.get(member);
-    if (target === undefined || target.disposed) return;
+    if (target === undefined || target.disposed) {
+      // The board drops a waiter before this handler runs, so a stopped member would never hear the
+      // next mention if nothing re-armed it. The posts it could not take are dropped with it; the
+      // notice the failed revival posts is what tells its spawner, and only a fresh mention retries.
+      if (this.roster.get(member)?.state === "stopped") {
+        const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
+        const armed = this.board.wait({ member, since, mentionsOnly: true });
+        // A mention that landed while the revival was running is unread at `since`; hand it over so
+        // the member hears it instead of the board leaving the member with no subscription.
+        if (armed.status === "unread") void this.wake(member, armed.posts);
+      }
+      return;
+    }
     target.pending.push(...posts);
     void this.roster
       .update(member, { parkedOn: null } satisfies RosterPatch)
@@ -471,7 +520,8 @@ export class WorkerRuntime {
   /**
    * Reopen a `stopped` member's persisted session so the posts waiting for it have a session again.
    * A member that cannot be reopened stays stopped and the member responsible for it is told, so a
-   * mention never disappears silently. Concurrent mentions share the one reopen.
+   * mention never disappears silently; its board subscription is re-armed so a later mention retries
+   * the revival instead of finding nobody subscribed. Concurrent mentions share the one reopen.
    */
   async #revive(name: string): Promise<void> {
     if (this.#closed) return;
@@ -499,39 +549,64 @@ export class WorkerRuntime {
       }
       if (member.model === null) throw new SwarmError(`member "${name}" has no model to reopen`);
       const model = this.#resolveModel(member.model);
+      // A revival opens the same in-process session a spawn does, so it obeys the same cap. A
+      // reopen that has not yet written its `working` row reserves its slot, so two mentions
+      // arriving at one free slot cannot both open a session.
+      const limit = this.options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+      const liveNow = liveWorkerCount(this.roster.members()) + this.#reserved.size;
+      if (liveNow >= limit) {
+        await this.#report(
+          name,
+          `worker "${name}" was not revived: ${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
+        );
+        return;
+      }
       const cwd = member.workspaceRecord?.path ?? this.options.coordinatorCwd;
-      const session = await this.#createWorkerSession(
-        name,
-        cwd,
-        model,
-        SessionManager.open(member.sessionFile, this.sessionDir, cwd),
-      );
-      const live: LiveWorker = {
-        session,
-        unsubscribe: () => undefined,
-        pending: [],
-        failure: null,
-        dispatching: false,
-        failing: false,
-        disposed: false,
-      };
-      this.#live.set(name, live);
+      // The reservation outlives session creation: the roster row is what every other capacity
+      // check reads, so the slot stays taken until that row says `working`.
+      this.#reserved.add(name);
       try {
-        live.unsubscribe = session.subscribe((event) => {
-          void this.#onEvent(name, event);
-        });
-        // The roster is the authority on who is live, so a reopen that cannot record `working`
-        // leaves no session behind for the next revival to collide with.
-        await this.roster.update(name, {
-          state: "working",
-          sessionFile: session.sessionFile ?? member.sessionFile,
-        });
-      } catch (error) {
-        live.disposed = true;
-        live.unsubscribe();
-        this.#live.delete(name);
-        session.dispose();
-        throw error;
+        const session = await this.#createWorkerSession(
+          cwd,
+          model,
+          SessionManager.open(member.sessionFile, this.sessionDir, cwd),
+          {
+            name,
+            role: member.role,
+            channels: member.channels,
+            spawner: member.spawner,
+            workspace: { mode: member.workspaceRecord?.mode ?? "inherit", path: cwd },
+          },
+        );
+        const live: LiveWorker = {
+          session,
+          unsubscribe: () => undefined,
+          pending: [],
+          failure: null,
+          dispatching: false,
+          failing: false,
+          disposed: false,
+        };
+        this.#live.set(name, live);
+        try {
+          live.unsubscribe = session.subscribe((event) => {
+            void this.#onEvent(name, event);
+          });
+          // The roster is the authority on who is live, so a reopen that cannot record `working`
+          // leaves no session behind for the next revival to collide with.
+          await this.roster.update(name, {
+            state: "working",
+            sessionFile: session.sessionFile ?? member.sessionFile,
+          });
+        } catch (error) {
+          live.disposed = true;
+          live.unsubscribe();
+          this.#live.delete(name);
+          session.dispose();
+          throw error;
+        }
+      } finally {
+        this.#reserved.delete(name);
       }
     } catch (error) {
       await this.#report(
@@ -614,10 +689,10 @@ export class WorkerRuntime {
   }
 
   async #createWorkerSession(
-    name: string,
     cwd: string,
     model: NonNullable<ReturnType<ModelRuntime["getModel"]>>,
     sessionManager: SessionManager,
+    worker: WorkerPromptContext,
   ): Promise<AgentSession> {
     const settingsManager = SettingsManager.create(cwd, this.agentDir);
     const resourceLoader = new DefaultResourceLoader({
@@ -625,7 +700,7 @@ export class WorkerRuntime {
       agentDir: this.agentDir,
       settingsManager,
       noExtensions: this.options.workerExtensions === "none",
-      appendSystemPromptOverride: (base) => [...base, workerSystemPrompt(name)],
+      appendSystemPromptOverride: (base) => [...base, workerSystemPrompt(worker)],
     });
     const options: CreateAgentSessionOptions = {
       cwd,
@@ -638,13 +713,13 @@ export class WorkerRuntime {
       resourceLoader,
       sessionManager,
       settingsManager,
-      customTools: this.options.customTools?.(name) ?? [],
+      customTools: this.options.customTools?.(worker.name) ?? [],
     };
     // Loading the loader and creating the session are what re-enters this package in a worker's
     // own cwd; both run inside the guard so the package's factory can short-circuit there.
     const result = await runInWorkerSpawnContext(async () => {
       await resourceLoader.reload();
-      return this.createSession({ name, options });
+      return this.createSession({ name: worker.name, options });
     });
     return result.session;
   }

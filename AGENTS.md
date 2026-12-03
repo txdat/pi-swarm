@@ -60,3 +60,7 @@ pi install .           # install local package into Pi (needs a fresh dist/)
 ```
 
 Tests import `src/` directly, so a build is not needed to run them; rebuild before `pi install .` or `pi -e .` after changing `src/`.
+
+## Testing With Real Workers
+
+Whenever pi-swarm is tested with real workers (a live session, not unit tests or fakes), use **only** the model `opencode-go/deepseek-v4.1-flash` for every worker, e.g. `swarm({ action: "add", name: "w1", model: "opencode-go/deepseek-v4.1-flash" })`. Do not run real-worker tests on any other model.
