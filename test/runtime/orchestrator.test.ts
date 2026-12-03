@@ -275,6 +275,7 @@ test("the session's scope narrows the models list without narrowing what a spawn
             cleanupPending: false,
             repoRoot: null,
           },
+          briefSeq: spawns.length,
         };
       },
     } as unknown as WorkerRuntime;
