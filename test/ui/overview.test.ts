@@ -71,3 +71,20 @@ test("Screenshot lines become clickable paths and other lines stay as they are",
   assert.ok(lineWith(plain, "screenshot").includes("screenshot"));
   assert.ok(plain.join("\n").includes("Screenshot:   | no path"));
 });
+
+test("the selected member carries a cursor and every other member keeps the indent", () => {
+  const members = [rosterMember("w1"), rosterMember("w2")];
+  const flat = renderOverview({ ...snapshot([]), members, selected: "w2" });
+  assert.ok(lineWith(flat, "w2 (").startsWith("> w2 ("), lineWith(flat, "w2 ("));
+  assert.ok(lineWith(flat, "w1 (").startsWith("  w1 ("), lineWith(flat, "w1 ("));
+
+  const plan = {
+    goal: "G",
+    threads: [{ id: "t1", title: "Thread", outcome: "Ship the overlay" }],
+    tasks: [{ id: "a", title: "Task", thread: "t1", assignee: "w1" }],
+  };
+  const grouped = renderOverview({ ...snapshot([]), members, plan, selected: "w1" });
+  assert.ok(lineWith(grouped, "w1 (").startsWith("> w1 ("), lineWith(grouped, "w1 ("));
+  assert.ok(lineWith(grouped, "w2 (").startsWith("  w2 ("), lineWith(grouped, "w2 ("));
+  assert.ok(lineWith(grouped, "Unassigned").includes("Unassigned"));
+});
