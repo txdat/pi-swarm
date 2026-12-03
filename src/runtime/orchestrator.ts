@@ -40,6 +40,12 @@ export interface SwarmOrchestratorOptions {
   availableModels(): readonly ModelRef[];
   /** Every model known to the registry, listed by the `all` variant of `models`. */
   allModels?(): readonly ModelRef[];
+  /**
+   * The models the host scoped this session to (`--models` / `enabledModels`). `models` lists them
+   * when there are any; an empty or absent scope means every available model is offered, which is
+   * Pi's own reading of an unscoped session.
+   */
+  scopedModels?(): readonly ModelRef[];
   maxDepth?: number;
   /** The live workers one swarm may hold at once; defaults to `DEFAULT_MAX_LIVE_WORKERS`. */
   maxLiveWorkers?: number;
@@ -333,10 +339,15 @@ export class SwarmOrchestrator {
     this.#decide({ action: "models", caller: actor });
     const all = options?.all === true;
     // The default set is exactly what a `model` request is validated against, so a caller never
-    // picks a model the switch would reject. Session scoping is not applied here.
+    // picks a model the switch would reject. Within that set the session's scope narrows what is
+    // offered: a listed model is still one a spawn or switch accepts, while an unscoped session
+    // lists every available model, because an empty scope means no scoping is configured.
+    const scoped = this.options.scopedModels?.() ?? [];
     const refs = all
       ? (this.options.allModels?.() ?? this.options.availableModels())
-      : this.options.availableModels();
+      : scoped.length > 0
+        ? scoped
+        : this.options.availableModels();
     const models = [...new Set(refs.map((ref) => `${ref.provider}/${ref.id}`))].sort();
     return { all, current: actor.model, models };
   }

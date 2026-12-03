@@ -339,6 +339,13 @@ export const createSwarmExtension = (
           })),
         allModels: () =>
           ctx.modelRegistry.getAll().map((model) => ({ provider: model.provider, id: model.id })),
+        // Pi resolves `--models`/`enabledModels` into `ctx.scopedModels` and leaves it empty when the
+        // session scopes nothing, so an empty list is what tells the swarm the session is unscoped.
+        scopedModels: () =>
+          ctx.scopedModels.map((entry) => ({
+            provider: entry.model.provider,
+            id: entry.model.id,
+          })),
         coordinatorModel: modelRef(ctx.model),
         setCoordinatorModel: async (ref) => {
           const slash = ref.indexOf("/");

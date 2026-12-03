@@ -7,6 +7,11 @@ import type { ModelRef, SwarmStatus } from "../../src/runtime/orchestrator.ts";
 import { SwarmOrchestrator } from "../../src/runtime/orchestrator.ts";
 import type { RosterPatch } from "../../src/runtime/roster.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
+import type {
+  SpawnedWorker,
+  SpawnWorkerInput,
+  WorkerRuntime,
+} from "../../src/runtime/worker-runtime.ts";
 import { createSwarmFixture } from "./fixture.ts";
 
 const noModels = (): readonly ModelRef[] => [];
@@ -155,6 +160,148 @@ test("models lists available or all for the caller", async () => {
       (error: unknown) => error instanceof SwarmError && error.message.includes("ghost"),
     );
     assert.deepEqual(await readFile(fixture.rosterFile), before);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+const mixedAvailable = (): readonly ModelRef[] => [
+  { provider: "openai", id: "gpt-5" },
+  { provider: "anthropic", id: "claude-sonnet-4" },
+  { provider: "openai", id: "gpt-5" },
+];
+
+const mixedComplete = (): readonly ModelRef[] => [
+  ...mixedAvailable(),
+  { provider: "openai", id: "gpt-5-mini" },
+];
+
+const scopedTo =
+  (...refs: readonly ModelRef[]) =>
+  (): readonly ModelRef[] => [...refs];
+
+const mixedRoster = async (swarmDir: string): Promise<void> => {
+  const store = await RosterStore.open({ swarmDir });
+  await store.add({
+    name: "w1",
+    role: "worker",
+    spawner: "coordinator",
+    model: "anthropic/claude-sonnet-4",
+  });
+};
+
+test("the session's scope narrows the models list and an empty scope lists every available model", async () => {
+  const fixture = await createSwarmFixture();
+  try {
+    await mixedRoster(fixture.swarmDir);
+    const before = await readFile(fixture.rosterFile);
+    const orchestrator = await SwarmOrchestrator.open({
+      swarmDir: fixture.swarmDir,
+      availableModels: mixedAvailable,
+      allModels: mixedComplete,
+      scopedModels: scopedTo({ provider: "anthropic", id: "claude-sonnet-4" }),
+    });
+    const emptyScope = await SwarmOrchestrator.open({
+      swarmDir: fixture.swarmDir,
+      availableModels: mixedAvailable,
+      scopedModels: scopedTo(),
+    });
+    const withoutScope = await SwarmOrchestrator.open({
+      swarmDir: fixture.swarmDir,
+      availableModels: mixedAvailable,
+    });
+
+    assert.deepEqual(await orchestrator.models("w1"), {
+      all: false,
+      current: "anthropic/claude-sonnet-4",
+      models: ["anthropic/claude-sonnet-4"],
+    });
+    const unscopedList = {
+      all: false,
+      current: "anthropic/claude-sonnet-4",
+      models: ["anthropic/claude-sonnet-4", "openai/gpt-5"],
+    };
+    assert.deepEqual(await emptyScope.models("w1"), unscopedList);
+    assert.deepEqual(await withoutScope.models("w1"), unscopedList);
+    assert.deepEqual(await readFile(fixture.rosterFile), before);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("all models ignores the session's scope", async () => {
+  const fixture = await createSwarmFixture();
+  try {
+    await mixedRoster(fixture.swarmDir);
+    const orchestrator = await SwarmOrchestrator.open({
+      swarmDir: fixture.swarmDir,
+      availableModels: mixedAvailable,
+      allModels: mixedComplete,
+      scopedModels: scopedTo({ provider: "openai", id: "gpt-5-mini" }),
+    });
+
+    assert.deepEqual(await orchestrator.models("w1", { all: true }), {
+      all: true,
+      current: "anthropic/claude-sonnet-4",
+      models: ["anthropic/claude-sonnet-4", "openai/gpt-5", "openai/gpt-5-mini"],
+    });
+    assert.deepEqual(await orchestrator.models("w1"), {
+      all: false,
+      current: "anthropic/claude-sonnet-4",
+      models: ["openai/gpt-5-mini"],
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("the session's scope narrows the models list without narrowing what a spawn accepts", async () => {
+  const fixture = await createSwarmFixture();
+  try {
+    const spawns: SpawnWorkerInput[] = [];
+    const runtime = {
+      async spawn(input: SpawnWorkerInput): Promise<SpawnedWorker> {
+        spawns.push(input);
+        return {
+          name: input.name,
+          state: "working",
+          model: input.model,
+          channels: [...input.channels],
+          sessionFile: null,
+          workspaceRecord: {
+            mode: input.workspace,
+            path: fixture.base,
+            managed: false,
+            cleanupPending: false,
+            repoRoot: null,
+          },
+          briefSeq: spawns.length,
+        };
+      },
+    } as unknown as WorkerRuntime;
+    const orchestrator = await SwarmOrchestrator.open({
+      swarmDir: fixture.swarmDir,
+      availableModels: mixedAvailable,
+      scopedModels: scopedTo({ provider: "anthropic", id: "claude-sonnet-4" }),
+      workerRuntime: runtime,
+    });
+
+    assert.deepEqual((await orchestrator.models("coordinator")).models, [
+      "anthropic/claude-sonnet-4",
+    ]);
+    const added = await orchestrator.add("coordinator", {
+      name: "w1",
+      model: "openai/gpt-5",
+      workspace: "inherit",
+    });
+    assert.deepEqual(
+      added.members.map((member) => ({ name: member.name, model: member.model })),
+      [{ name: "w1", model: "openai/gpt-5" }],
+    );
+    assert.deepEqual(
+      spawns.map((spawn) => ({ name: spawn.name, model: spawn.model })),
+      [{ name: "w1", model: "openai/gpt-5" }],
+    );
   } finally {
     await fixture.cleanup();
   }

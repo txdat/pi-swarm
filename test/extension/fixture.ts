@@ -107,6 +107,8 @@ export interface ExtensionHarness {
     shutdownTimeoutMs?: number;
     /** Whether the host reports itself idle; a streaming host passes `false`. */
     idle?: boolean;
+    /** The models the host scoped this session to, as Pi resolves `--models`; empty is unscoped. */
+    scopedModels?: readonly Model<string>[];
     watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
     /** The live-worker cap the host configures; omitted keeps the extension's default. */
     maxLiveWorkers?: number;
@@ -130,6 +132,7 @@ const createContext = (
   sessionId: string,
   host: HostState,
   models: readonly Model<string>[],
+  scoped: readonly Model<string>[],
   idle: boolean,
 ): {
   ctx: ExtensionContext;
@@ -160,6 +163,7 @@ const createContext = (
       find: (provider: string, id: string) =>
         models.find((entry) => entry.provider === provider && entry.id === id),
     },
+    scopedModels: scoped.map((model) => ({ model })),
     get model() {
       return host.model;
     },
@@ -227,6 +231,8 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       sessionId?: string;
       shutdownTimeoutMs?: number;
       idle?: boolean;
+      /** The models the host scoped this session to, as Pi resolves `--models`; empty is unscoped. */
+      scopedModels?: readonly Model<string>[];
       watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
       maxLiveWorkers?: number;
     } = {},
@@ -292,6 +298,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       startOptions.sessionId ?? sessionId,
       host,
       models,
+      startOptions.scopedModels ?? [],
       startOptions.idle ?? true,
     );
     createSwarmExtension(api, {
