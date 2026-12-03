@@ -75,8 +75,8 @@ export const renderWidget = (snapshot: SwarmSnapshot): string[] => {
   return lines;
 };
 
-const memberLine = (member: RosterMember): string =>
-  `  ${member.name} (${member.role}, ${member.state}, ${member.model ?? "-"})`;
+const memberLine = (member: RosterMember, selected: string | null): string =>
+  `${member.name === selected ? ">" : " "} ${member.name} (${member.role}, ${member.state}, ${member.model ?? "-"})`;
 
 /** A `Screenshot:` line links its path when the terminal supports OSC 8, else prints it plainly. */
 export const formatScreenshotLine = (
@@ -146,15 +146,15 @@ export const renderOverview = (
     const { groups, unassigned } = outcomeGroups(snapshot.members, plan);
     for (const group of groups) {
       lines.push(`Outcome: ${group.outcome}`);
-      for (const member of group.members) lines.push(memberLine(member));
+      for (const member of group.members) lines.push(memberLine(member, snapshot.selected));
     }
     if (unassigned.length > 0) {
       lines.push("Unassigned");
-      for (const member of unassigned) lines.push(memberLine(member));
+      for (const member of unassigned) lines.push(memberLine(member, snapshot.selected));
     }
   } else {
     lines.push("Roster");
-    for (const member of snapshot.members) lines.push(memberLine(member));
+    for (const member of snapshot.members) lines.push(memberLine(member, snapshot.selected));
   }
 
   lines.push("Feed");
