@@ -108,3 +108,72 @@ test("a failed append rejects with the I/O cause, commits no seq, and wakes nobo
     [1],
   );
 });
+
+test("a reopened store reports each member's newest post in the status table", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob"), member("quiet")],
+  });
+  t.after(fx.cleanup);
+
+  const store = await fx.open();
+  await store.postMessage({ member: "bob", text: "one" });
+  await store.postMessage({ member: "bob", text: "two" });
+  await store.postMessage({ member: "coordinator", text: "three" });
+  const lines = await readLines(fx.boardFile);
+
+  const reopened = await fx.open();
+  const status = reopened.readBoard({ member: "coordinator", status: true });
+  assert.equal(status.kind, "roster");
+  if (status.kind !== "roster") return;
+  const row = (name: string) => {
+    const found = status.members.find((entry) => entry.name === name);
+    assert.ok(found !== undefined, `no status row for "${name}"`);
+    return found;
+  };
+
+  assert.equal(row("bob").lastPostSeq, 2);
+  assert.equal(row("bob").lastPostTs, lines[1]?.ts);
+  assert.equal(row("coordinator").lastPostSeq, 3);
+  assert.equal(row("coordinator").lastPostTs, lines[2]?.ts);
+  assert.equal(row("quiet").lastPostSeq, 0);
+  assert.equal(row("quiet").lastPostTs, null);
+
+  // The reload continues the durable sequence, so restoring the counters costs no seq.
+  assert.equal((await reopened.postMessage({ member: "bob", text: "four" })).seq, 4);
+  assert.equal((await readLines(fx.boardFile)).length, 4);
+});
+
+test("a reopened store keeps readSeq at 0 and still delivers the posts it restored", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob"), member("quiet")],
+  });
+  t.after(fx.cleanup);
+
+  const store = await fx.open();
+  await store.postMessage({ member: "bob", text: "one" });
+  await store.postMessage({ member: "bob", text: "two" });
+  await store.postMessage({ member: "coordinator", text: "three" });
+  const read = store.readBoard({ member: "bob", since: 0 });
+  assert.equal(read.kind === "posts" ? read.posts.length : 0, 3);
+  const before = store.readBoard({ member: "bob", status: true });
+  assert.equal(
+    before.kind === "roster"
+      ? before.members.find((row) => row.name === "bob")?.readSeq
+      : undefined,
+    3,
+  );
+
+  const reopened = await fx.open();
+  const status = reopened.readBoard({ member: "bob", status: true });
+  assert.equal(status.kind, "roster");
+  if (status.kind !== "roster") return;
+  const bob = status.members.find((row) => row.name === "bob");
+  // A read is not recorded on the board, so a reload restores the posts but not the read position.
+  assert.equal(bob?.readSeq, 0);
+  assert.equal(bob?.lastPostSeq, 2);
+
+  // Nothing restored counts as handled: an old `since` still sees every post on the board.
+  const wait = reopened.wait({ member: "bob", since: 0, mentionsOnly: false });
+  assert.equal(wait.status, "unread");
+  assert.deepEqual(wait.status === "unread" ? wait.posts.map((post) => post.seq) : [], [1, 2, 3]);
+});

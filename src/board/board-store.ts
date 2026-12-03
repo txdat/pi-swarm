@@ -118,11 +118,11 @@ export class BoardStore {
   #posts: BoardPost[] = [];
   #nextSeq = 1;
   #queue: Promise<void> = Promise.resolve();
-  // Board-derived counters live for this store's lifetime only: CT-2 mirrors them into
-  // roster.json, and a restart re-delivers unread posts rather than losing one.
+  // A read position is never written to the board, so it lives for this store's lifetime only:
+  // CT-2 mirrors it into roster.json, and a restart re-delivers unread posts rather than losing one.
   #readSeq = new Map<string, number>();
   // The timestamp is written wherever the seq is, so a row never reports one post's seq beside
-  // another post's time; both stay empty after open(), which re-delivers rather than restores.
+  // another post's time; open() restores both from the durable lines and from no other file.
   #lastPostSeq = new Map<string, number>();
   #lastPostTs = new Map<string, string>();
   // One subscription per member, consumed by the wake it authorizes.
@@ -245,6 +245,13 @@ export class BoardStore {
 
     this.#posts = posts;
     this.#nextSeq = (posts.at(-1)?.seq ?? 0) + 1;
+    // The newest post per member is the pair a status row reports, so a reload restores both from
+    // the durable lines instead of making that member post again to appear. A read position is not
+    // on the board, so open() restores none and unread posts are re-delivered as before.
+    for (const post of posts) {
+      this.#lastPostSeq.set(post.member, post.seq);
+      this.#lastPostTs.set(post.member, post.ts);
+    }
   }
 
   async #append(draft: {
