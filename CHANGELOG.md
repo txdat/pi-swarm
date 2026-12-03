@@ -10,6 +10,8 @@ heading.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
 ### Changed
 
 - **Compact TUI:** the `/swarm` overlay is now one compact page — a header line with the title, live
