@@ -316,12 +316,9 @@ export class WorkerRuntime {
     });
     this.#live.set(input.name, live);
 
-    await this.roster.update(input.name, {
-      state: "working",
-      sessionFile: session.sessionFile ?? null,
-      workspaceRecord,
-    });
-
+    // The brief is posted while the row still reads `spawning`, which is the state the post
+    // observer skips: the spawn's own dispatch below is the brief's one delivery, and a row that
+    // already read `working` would let the observer hand the same brief over a second time.
     const channel = input.channels[0] ?? MAIN_CHANNEL;
     const receipt = await this.board.postMessage({
       member: input.caller,
@@ -331,6 +328,12 @@ export class WorkerRuntime {
     await this.roster
       .update(input.caller, { lastPostSeq: receipt.seq } satisfies RosterPatch)
       .catch(() => undefined);
+
+    await this.roster.update(input.name, {
+      state: "working",
+      sessionFile: session.sessionFile ?? null,
+      workspaceRecord,
+    });
 
     await this.#dispatch(input.name, input.brief);
 
@@ -434,6 +437,12 @@ export class WorkerRuntime {
       return;
     }
     target.pending.push(...posts);
+    // A post handed over is taken, not only one the member read itself: recording the hand-over as
+    // this member's read moves the board's position and the roster's mirror as the post is queued,
+    // so a status row reports the delivery before the turn that takes it even starts, and a queued
+    // post of a member killed mid-turn stays recorded. One writer of the read position, so the
+    // board's non-rewinding rule keeps living in one place.
+    this.read(member, { seqs: posts.map((post) => post.seq) });
     void this.roster
       .update(member, { parkedOn: null } satisfies RosterPatch)
       .catch(() => undefined);

@@ -21,6 +21,13 @@ const SAFE_ID = /[^A-Za-z0-9_-]/g;
 const mentions = (post: BoardPost, member: string): boolean =>
   post.mentions.includes(member) || post.mentions.includes("all");
 
+/**
+ * The board's channel rule, restated where the post observer applies it: a monitor sees every
+ * channel, `main` reaches every member, and any other member sees the channels it was given.
+ */
+const visibleTo = (member: RosterMember, channel: string): boolean =>
+  member.role === "monitor" || channel === MAIN_CHANNEL || member.channels.includes(channel);
+
 export interface ModelRef {
   provider: string;
   id: string;
@@ -119,7 +126,7 @@ const openBoard = async (
   swarmDir: string,
   members: () => readonly ReturnType<typeof boardMember>[],
   onWake: (member: string, posts: BoardPost[]) => void,
-  onPost: (post: BoardPost) => void,
+  onPost: (post: BoardPost) => readonly string[] | undefined,
 ): Promise<BoardStore> => {
   const open = () => BoardStore.open({ swarmDir, members, onWake, onPost });
   try {
@@ -223,20 +230,22 @@ export class SwarmSession {
     // The watchdog needs the runtime, which needs the board: the board's post observer reaches one
     // that is created later, the same late binding the runtime and orchestrator callbacks use.
     let watchdog: StallWatchdog | undefined;
-    // The highest post seq the coordinator has been handed, so no post reaches it twice. The board
-    // hands a post to a parked member only, so a mention that lands while the coordinator runs with
-    // no park would reach nobody; the post observer below hands that one over and records it, and
-    // the settle's park at the head then sits behind a post already delivered.
-    const coordinatorWake = { deliveredSeq: 0 };
+    // One hand-over per post: the highest post seq each member was handed, written by the board's
+    // wake handler for a parked member and by the post observer for a member no park reaches. A
+    // single watermark per member is what keeps the two routes from handing over the same post
+    // twice, and a high-water mark rather than a set is enough because the board appends and
+    // dispatches in seq order and a set would grow without bound.
+    const delivered = new Map<string, number>();
+    const deliveredFor = (name: string): number => delivered.get(name) ?? 0;
     const board = await openBoard(
       options,
       swarmDir,
       () => roster.members().map(boardMember),
       (member, posts) => {
+        // The board dispatches before it calls the post observer, so recording the posts here is
+        // what stops the observer handing the same post to this member a second time.
+        for (const post of posts) delivered.set(member, Math.max(deliveredFor(member), post.seq));
         if (member === COORDINATOR) {
-          for (const post of posts) {
-            coordinatorWake.deliveredSeq = Math.max(coordinatorWake.deliveredSeq, post.seq);
-          }
           // The board consumed this member's wait before calling us, so one post is one wake; the
           // park point is cleared so the next restore does not re-park behind an answered post.
           void roster.update(COORDINATOR, { parkedOn: null }).catch(() => undefined);
@@ -249,14 +258,47 @@ export class SwarmSession {
       (post) => {
         changed();
         watchdog?.observe(post);
-        if (post.seq <= coordinatorWake.deliveredSeq) return;
-        if (!mentions(post, COORDINATOR)) return;
-        // The board's visibility rule, as the dispatch above applies it: `main` plus the
-        // coordinator's own channels; it can never be a monitor, which sees every channel.
-        const channels = roster.get(COORDINATOR)?.channels ?? [];
-        if (post.channel !== MAIN_CHANNEL && !channels.includes(post.channel)) return;
-        coordinatorWake.deliveredSeq = post.seq;
-        options.wakeCoordinator([post]);
+        // One visibility expression for every member, as the board's own rule reads: `main` always
+        // reaches a member, a monitor reaches every channel, and any other member reaches the
+        // channels it was given.
+        for (const member of roster.members()) {
+          if (post.seq <= deliveredFor(member.name)) continue;
+          if (!mentions(post, member.name)) continue;
+          if (!visibleTo(member, post.channel)) continue;
+          if (member.name !== COORDINATOR) {
+            // Only a state in which this runtime owns the member's session can take a post: `waiting`
+            // is idle with no park and `working` is mid-turn, both reached through the same `wake`
+            // path a park uses. A `spawning` row would race its own brief, a `stopped` member has
+            // the park route that revives it, and a `killed` one already warns on the receipt.
+            if (runtime === undefined) continue;
+            if (member.state !== "working" && member.state !== "waiting") continue;
+            delivered.set(member.name, post.seq);
+            void runtime.wake(member.name, [post]);
+            continue;
+          }
+          delivered.set(member.name, post.seq);
+          options.wakeCoordinator([post]);
+        }
+        // A directed mention nothing took is reported on this post's receipt instead of looking
+        // successful. These are the mentions no route above could reach: an explicit `@<name>` on
+        // a channel that member cannot see, which is the one such case the observer can still
+        // observe. `@all` reports nobody, because a channel is the intended reach of a broadcast,
+        // and the board keeps its own `unknown mention` and `killed mention` warnings, so no name
+        // is reported twice. Nothing is reported before the runtime exists, when no member can
+        // take a post yet.
+        if (runtime === undefined) return undefined;
+        const warnings: string[] = [];
+        for (const name of post.mentions) {
+          if (name === "all") continue;
+          if (post.seq <= deliveredFor(name)) continue;
+          const member = roster.get(name);
+          if (member === undefined || member.state === "killed") continue;
+          if (visibleTo(member, post.channel)) continue;
+          warnings.push(
+            `mention @${name} not delivered: the post is on channel "${post.channel}", which @${name} does not see`,
+          );
+        }
+        return warnings.length === 0 ? undefined : warnings;
       },
     );
     const workspace = new WorkspaceManager({ swarmDir });
