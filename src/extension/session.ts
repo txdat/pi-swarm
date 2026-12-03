@@ -284,9 +284,13 @@ export class SwarmSession {
       },
     });
     const workerRuntime = runtime;
+    // The newest post a reload replays decides whether a finished swarm opens dormant: the roster
+    // alone cannot tell an active swarm from one the coordinator already posted `[done]` for.
+    const restored = board.recentPosts(COORDINATOR, 1).at(-1);
     const stall = new StallWatchdog({
       members: () => roster.members(),
       wake: (name, text) => workerRuntime.tickMonitor(name, text),
+      ...(restored === undefined ? {} : { restored }),
       ...(options.watchdogIntervalMs === undefined
         ? {}
         : { intervalMs: options.watchdogIntervalMs }),
