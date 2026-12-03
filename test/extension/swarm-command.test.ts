@@ -258,14 +258,11 @@ test("the widget and status mount only for an active swarm in the TUI", async (t
 });
 
 const planFixture = {
-  goal: "Ship DC-4b",
+  goal: { title: "Ship DC-4b", line: "Pane first, then its skill." },
+  tasks: { w1: "Render the pane", w2: "Document the pane" },
   threads: [
-    { id: "t1", title: "Pane", outcome: "Pane ships" },
-    { id: "t2", title: "Skill", outcome: "Skill ships" },
-  ],
-  tasks: [
-    { id: "a", title: "Render", thread: "t1", assignee: "w1" },
-    { id: "b", title: "Document", thread: "t2", assignee: "w2" },
+    { id: "t1", title: "Pane", goal: "Pane ships", tasks: ["w1"] },
+    { id: "t2", title: "Skill", goal: "Skill ships", tasks: ["w2"] },
   ],
 };
 
@@ -302,12 +299,17 @@ test("the overlay renders a valid plan.json grouped by outcome", async (t) => {
 
   assert.ok(lines.includes("Swarm: Demo"), lines.join("\n"));
   assert.ok(lines.includes("Goal: Ship DC-4b"), lines.join("\n"));
+  assert.ok(lines.includes("  Pane first, then its skill."), lines.join("\n"));
   assert.ok(
-    sectionAfter(lines, "Outcome: Pane ships").some((line) => line.includes("w1")),
+    sectionAfter(lines, "Outcome: Pane — Pane ships").some(
+      (line) => line.includes("w1") && line.includes("Render the pane"),
+    ),
     lines.join("\n"),
   );
   assert.ok(
-    sectionAfter(lines, "Outcome: Skill ships").some((line) => line.includes("w2")),
+    sectionAfter(lines, "Outcome: Skill — Skill ships").some(
+      (line) => line.includes("w2") && line.includes("Document the pane"),
+    ),
     lines.join("\n"),
   );
   assert.ok(
