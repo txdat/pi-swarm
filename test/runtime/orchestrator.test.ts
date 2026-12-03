@@ -7,7 +7,11 @@ import type { ModelRef, SwarmStatus } from "../../src/runtime/orchestrator.ts";
 import { SwarmOrchestrator } from "../../src/runtime/orchestrator.ts";
 import type { RosterPatch } from "../../src/runtime/roster.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
-import type { SpawnWorkerInput, SpawnedWorker, WorkerRuntime } from "../../src/runtime/worker-runtime.ts";
+import type {
+  SpawnedWorker,
+  SpawnWorkerInput,
+  WorkerRuntime,
+} from "../../src/runtime/worker-runtime.ts";
 import { createSwarmFixture } from "./fixture.ts";
 
 const noModels = (): readonly ModelRef[] => [];
@@ -172,7 +176,9 @@ const mixedComplete = (): readonly ModelRef[] => [
   { provider: "openai", id: "gpt-5-mini" },
 ];
 
-const scopedTo = (...refs: readonly ModelRef[]) => (): readonly ModelRef[] => [...refs];
+const scopedTo =
+  (...refs: readonly ModelRef[]) =>
+  (): readonly ModelRef[] => [...refs];
 
 const mixedRoster = async (swarmDir: string): Promise<void> => {
   const store = await RosterStore.open({ swarmDir });
@@ -279,10 +285,9 @@ test("the session's scope narrows the models list without narrowing what a spawn
       workerRuntime: runtime,
     });
 
-    assert.deepEqual(
-      (await orchestrator.models("coordinator")).models,
-      ["anthropic/claude-sonnet-4"],
-    );
+    assert.deepEqual((await orchestrator.models("coordinator")).models, [
+      "anthropic/claude-sonnet-4",
+    ]);
     const added = await orchestrator.add("coordinator", {
       name: "w1",
       model: "openai/gpt-5",

@@ -39,6 +39,8 @@ export interface SwarmSessionOptions {
   availableModels: () => readonly ModelRef[];
   /** Every model known to the host, for the `all` variant of `models`. */
   allModels: () => readonly ModelRef[];
+  /** The models the host scoped this session to; empty when it scopes nothing. */
+  scopedModels: () => readonly ModelRef[];
   /** The coordinator's current model ref, persisted on its roster row. */
   coordinatorModel: string | null;
   /** The live workers one swarm may hold at once; the orchestrator's default applies when omitted. */
@@ -296,6 +298,7 @@ export class SwarmSession {
       workerRuntime,
       availableModels: options.availableModels,
       allModels: options.allModels,
+      scopedModels: options.scopedModels,
       coordinatorModel: options.coordinatorModel,
       ...(options.coordinatorSessionFile === undefined
         ? {}
