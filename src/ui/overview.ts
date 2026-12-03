@@ -75,8 +75,8 @@ export const renderWidget = (snapshot: SwarmSnapshot): string[] => {
   return lines;
 };
 
-const memberLine = (member: RosterMember, selected: string | null): string =>
-  `${member.name === selected ? ">" : " "} ${member.name} (${member.role}, ${member.state}, ${member.model ?? "-"})`;
+const memberLine = (member: RosterMember, selected: string | null, summary?: string): string =>
+  `${member.name === selected ? ">" : " "} ${member.name} (${member.role}, ${member.state}, ${member.model ?? "-"})${summary === undefined ? "" : ` — ${summary}`}`;
 
 /** A `Screenshot:` line links its path when the terminal supports OSC 8, else prints it plainly. */
 export const formatScreenshotLine = (
@@ -103,30 +103,31 @@ const postLines = (post: BoardPost, options: RenderOptions, baseDir: string): st
 };
 
 interface OutcomeGroup {
-  outcome: string;
+  title: string;
+  goal: string;
   members: RosterMember[];
 }
 
+/**
+ * A member is one roster row with one selection key, so it is drawn under the first thread that
+ * names it and nowhere else; a name the roster does not hold is skipped.
+ */
 const outcomeGroups = (
   members: readonly RosterMember[],
   plan: PlanView,
 ): { groups: OutcomeGroup[]; unassigned: RosterMember[] } => {
-  const groups: OutcomeGroup[] = plan.threads.map((thread) => ({
-    outcome: thread.outcome,
-    members: [],
-  }));
-  const groupIndex = new Map(plan.threads.map((thread, index) => [thread.id, index]));
+  const groups: OutcomeGroup[] = [];
   const assigned = new Set<string>();
-  for (const task of plan.tasks) {
-    const index = groupIndex.get(task.thread);
-    if (index === undefined) continue;
-    const member = members.find((entry) => entry.name === task.assignee);
-    if (member === undefined) continue;
-    const group = groups[index];
-    if (group !== undefined && !group.members.some((entry) => entry.name === member.name)) {
+  for (const thread of plan.threads) {
+    const group: OutcomeGroup = { title: thread.title, goal: thread.goal, members: [] };
+    groups.push(group);
+    for (const name of thread.tasks) {
+      if (assigned.has(name)) continue;
+      const member = members.find((entry) => entry.name === name);
+      if (member === undefined) continue;
       group.members.push(member);
+      assigned.add(name);
     }
-    assigned.add(member.name);
   }
   return {
     groups,
@@ -140,17 +141,25 @@ export const renderOverview = (
 ): string[] => {
   const lines: string[] = [`Swarm: ${snapshot.title ?? "untitled"}`];
   const plan = snapshot.plan;
-  if (plan?.goal != null && plan.goal !== "") lines.push(`Goal: ${plan.goal}`);
+  const goal = plan?.goal ?? null;
+  if (goal !== null) {
+    lines.push(`Goal: ${goal.title}`);
+    if (goal.line !== "") lines.push(`  ${goal.line}`);
+  }
 
   if (plan !== null && plan.threads.length > 0) {
     const { groups, unassigned } = outcomeGroups(snapshot.members, plan);
     for (const group of groups) {
-      lines.push(`Outcome: ${group.outcome}`);
-      for (const member of group.members) lines.push(memberLine(member, snapshot.selected));
+      lines.push(`Outcome: ${group.title} — ${group.goal}`);
+      for (const member of group.members) {
+        lines.push(memberLine(member, snapshot.selected, plan.tasks[member.name]));
+      }
     }
     if (unassigned.length > 0) {
       lines.push("Unassigned");
-      for (const member of unassigned) lines.push(memberLine(member, snapshot.selected));
+      for (const member of unassigned) {
+        lines.push(memberLine(member, snapshot.selected, plan.tasks[member.name]));
+      }
     }
   } else {
     lines.push("Roster");
