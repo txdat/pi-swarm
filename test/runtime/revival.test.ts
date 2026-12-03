@@ -114,3 +114,54 @@ test("a mention of a stopped worker that cannot be revived notifies the swarm", 
   assert.equal((await row(harness, "w1")).state, "stopped");
   assert.equal(harness.sessions.size, 1);
 });
+
+test("a revival past the live-worker cap is refused and retried once a slot is freed", async (t) => {
+  // One slot, so a single live worker fills it while the stopped member waits for its mention.
+  const harness = await createSpawnHarness({ maxLiveWorkers: 1 });
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
+    fauxAssistantMessage("parked"),
+    fauxAssistantMessage("holding the slot"),
+    fauxAssistantMessage("back on the plan"),
+  ]);
+  await addWorker(harness, { name: "w1", brief: "remember the plan" });
+  await idle(harness, "w1");
+  const parked = await awaitRow(
+    harness,
+    "w1",
+    (member) => member.state === "waiting" && member.parkedOn === 1,
+  );
+  const firstSession = harness.sessions.get("w1");
+  assert.ok(firstSession !== undefined);
+
+  await reload(harness, ["w1"]);
+  assert.equal(harness.board.wait({ member: "w1", since: parked.parkedOn ?? 0 }).status, "parked");
+  // The cap is full again, so the mention has no slot to revive into.
+  await addWorker(harness, { name: "w2", brief: "hold the slot" });
+  await idle(harness, "w2");
+
+  const mention = await harness.runtime.post("coordinator", "@w1 resume the plan");
+  const notice = await waitFor(
+    () => readBoardFile(harness.swarmDir).then((posts) => posts.at(-1)),
+    (post) => post !== undefined && post.seq > mention.seq && post.mentions.includes("coordinator"),
+    "the cap notice",
+  );
+  assert.ok(notice !== undefined);
+  assert.match(notice.text, /1 live \(maxLiveWorkers 1\)/);
+  assert.equal((await row(harness, "w1")).state, "stopped");
+  assert.equal(harness.sessions.get("w1"), firstSession);
+
+  // Freeing the slot lets the next mention revive the member from its own session file.
+  await harness.orchestrator.kill("coordinator", "w2");
+  await harness.runtime.post("coordinator", "@w1 the slot is free");
+  const revived = await waitFor(
+    () => harness.sessions.get("w1"),
+    (reopened) => reopened !== undefined && reopened !== firstSession,
+    "the revived session",
+  );
+  assert.ok(revived !== undefined);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  assert.deepEqual(transcriptText(revived, "assistant"), ["parked", "back on the plan"]);
+});
