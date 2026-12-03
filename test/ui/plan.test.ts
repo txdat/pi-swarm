@@ -206,19 +206,18 @@ test("renderOverview draws the goal, each outcome heading, and every worker summ
     { hyperlinks: false },
   );
 
-  assert.deepEqual(lines.slice(0, 11), [
-    "Swarm: Demo",
-    "Goal: Fix Hub split pane layouts",
-    "  Audit, fix, then verify in both themes.",
+  assert.deepEqual(lines.slice(0, 9), [
+    "Swarm: Demo · 1 working · 2 waiting · #0",
+    "Goal: Fix Hub split pane layouts — Audit, fix, then verify in both themes.",
     "Outcome: Split pane cards — Panes share one card with clean headers.",
-    "  auditor (worker, waiting, faux/faux-1) — Audit split panes across states",
-    "  fixer (worker, working, faux/faux-1) — Put split panes in one card",
+    "  ⏸️ auditor     waiting  Audit split panes across states",
+    "  ▶️ fixer       working  Put split panes in one card",
     "Outcome: Docs — Docs match the pane.",
-    "  writer (worker, waiting, faux/faux-1)",
+    "  ⏸️ writer      waiting",
     "Outcome: Follow-up — Reorders arrive.",
     "Unassigned",
-    "  coordinator (coordinator, working, faux/faux-1) — Keep the board moving",
   ]);
+  assert.ok(lines.includes("  ▶️ coordinator working  Keep the board moving"), lines.join("\n"));
   assert.equal(lines.includes("Roster"), false, lines.join("\n"));
 });
 
@@ -230,20 +229,18 @@ test("renderOverview draws no goal line for a null goal and no line for an empty
     snapshot({ goal: { title: "G", line: "" }, tasks: {}, threads }, members),
     { hyperlinks: false },
   );
-  assert.deepEqual(titled.slice(0, 4), [
-    "Swarm: Demo",
+  assert.deepEqual(titled.slice(0, 3), [
+    "Swarm: Demo · 0 working · 1 waiting · #0",
     "Goal: G",
     "Outcome: T — O",
-    "  w1 (worker, waiting, faux/faux-1)",
   ]);
 
   const untitled = renderOverview(snapshot({ goal: null, tasks: {}, threads }, members), {
     hyperlinks: false,
   });
-  assert.deepEqual(untitled.slice(0, 3), [
-    "Swarm: Demo",
+  assert.deepEqual(untitled.slice(0, 2), [
+    "Swarm: Demo · 0 working · 1 waiting · #0",
     "Outcome: T — O",
-    "  w1 (worker, waiting, faux/faux-1)",
   ]);
 });
 
@@ -281,8 +278,10 @@ test("the swarm-pane skill's plan.json section teaches agy's document", async ()
     ...(plan?.threads ?? []).flatMap((thread) => thread.tasks.map((name) => member(name))),
   ];
   const lines = renderOverview(snapshot(plan, members), { hyperlinks: false });
-  assert.ok(lines.includes(`Goal: ${plan?.goal?.title ?? ""}`), lines.join("\n"));
-  assert.ok(lines.includes(`  ${plan?.goal?.line ?? ""}`), lines.join("\n"));
+  assert.ok(
+    lines.includes(`Goal: ${plan?.goal?.title ?? ""} — ${plan?.goal?.line ?? ""}`),
+    lines.join("\n"),
+  );
   for (const thread of plan?.threads ?? []) {
     assert.ok(lines.includes(`Outcome: ${thread.title} — ${thread.goal}`), lines.join("\n"));
   }
@@ -332,8 +331,8 @@ test("renderOverview reads only a worker's own summary", () => {
   };
   const lines = renderOverview(snapshot(plan, [member("constructor")]), { hyperlinks: false });
   assert.deepEqual(lines.slice(0, 3), [
-    "Swarm: Demo",
+    "Swarm: Demo · 0 working · 1 waiting · #0",
     "Outcome: T — O",
-    "  constructor (worker, waiting, faux/faux-1)",
+    "  ⏸️ constructor waiting",
   ]);
 });

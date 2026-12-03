@@ -98,11 +98,12 @@ test("drawing the widget leaves the coordinator's readSeq to its own reads", asy
   await panel.refresh();
 
   // Seq 4 is on a channel the coordinator cannot see, so the panel's newest visible post is seq 3
-  // and the coordinator has still read nothing.
+  // and the coordinator has still read nothing. The newest post's line goes to the footer status,
+  // so the widget drawing it cannot move the coordinator's own read cursor.
   assert.equal((await boardRow(instance, "coordinator")).readSeq, 0);
-  const [summary, newest] = panel.render(80);
-  assert.ok(summary?.endsWith("#3"), `summary line: ${summary}`);
-  assert.equal(newest, "#3 w1: three");
+  const lines = panel.render(80);
+  assert.equal(lines.length, 1, lines.join("\n"));
+  assert.ok(lines[0]?.endsWith("#3"), `summary line: ${lines[0]}`);
 
   const posts = toolResult<{ posts: { seq: number }[] }>(await instance.call("read_board", {}));
   assert.deepEqual(

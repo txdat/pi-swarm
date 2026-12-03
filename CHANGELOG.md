@@ -8,6 +8,28 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [Unreleased]
+
+### Changed
+
+- **Compact TUI:** the `/swarm` overlay is now one compact page — a header line with the title, live
+  counts and newest `#seq`, the goal on one line, one aligned row per member, the last six board
+  posts, a three-line transcript preview, and a footer keybar. It fills the terminal instead of
+  floating over the transcript.
+- **Transcript view:** `enter` on a selected worker opens its whole transcript, following the newest
+  message until a scroll key takes over; `escape` returns to the overview and a second one closes
+  the overlay.
+- **Selection cursor and theme:** the overlay's cursor is the small triangle `▸` (`▶` is the working
+  mark), and headings, the selected row, state marks, feed ids, and transcript roles are painted with
+  the host theme, so the page reads with depth without borders or extra rows.
+- **Preview command:** `npm run preview` mounts the overlay over fake data through
+  `scripts/preview-extension.ts`, so the layout is checkable without a swarm or a model call.
+- **State marks:** a member's row leads with a state mark reused from dev-stack's icon vocabulary
+  (`▶️` working, `⏸️` waiting, `🛑` stopped, `❌` killed, `⚪` spawning), and it no longer carries the
+  model or role, which `swarm(status)` reports.
+- **Widget and status:** the compact widget is the single summary line, and the footer status shows
+  the newest board post instead of repeating that summary.
+
 ## [0.1.0] - 2026-12-03
 
 First release: the coordinator-and-workers swarm model, adapted from Antigravity's (`agy`) native
