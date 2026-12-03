@@ -49,7 +49,9 @@ const sectionAfter = (lines: readonly string[], heading: string): string[] => {
   const start = lines.findIndex((line) => line.trim() === heading);
   if (start < 0) throw new Error(`no rendered heading ${JSON.stringify(heading)}`);
   const rest = lines.slice(start + 1);
-  const end = rest.findIndex((line) => line.trim() !== "" && !line.startsWith("  "));
+  // A member line is indented, or leads with the cursor that marks the selected member.
+  const isMember = (line: string): boolean => line.startsWith("  ") || line.startsWith("> ");
+  const end = rest.findIndex((line) => line.trim() !== "" && !isMember(line));
   return end < 0 ? rest : rest.slice(0, end);
 };
 
