@@ -14,6 +14,7 @@ import type { SessionFactory } from "../runtime/worker-runtime.ts";
 import { renderWidget, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
 import { SwarmPanel } from "../ui/panel.ts";
 import { readPlan } from "../ui/plan.ts";
+import { loadUserSettings, resolveSettings } from "./config.ts";
 import { DEFAULT_SHUTDOWN_TIMEOUT_MS, SwarmSession } from "./session.ts";
 import type { WatchdogScheduler } from "./watchdog.ts";
 
@@ -327,8 +328,14 @@ export const createSwarmExtension = (
     active = false;
     guidancePending = false;
     try {
+      const agentDir = options.agentDir ?? getAgentDir();
+      // The user's file is read at each session start, so `/reload` picks up an edit, and a value
+      // this host passed explicitly still wins over it field by field.
+      const user = await loadUserSettings(agentDir);
+      for (const warning of user.warnings) notifyTui(ctx, `pi-swarm: ${warning}`, "warning");
+      const settings = resolveSettings(options, user.settings);
       const bound = await SwarmSession.open({
-        agentDir: options.agentDir ?? getAgentDir(),
+        agentDir,
         cwd: ctx.cwd,
         sessionId: ctx.sessionManager.getSessionId(),
         coordinatorSessionFile: () => ctx.sessionManager.getSessionFile(),
@@ -355,17 +362,19 @@ export const createSwarmExtension = (
         },
         ...(options.modelRuntime === undefined ? {} : { modelRuntime: options.modelRuntime }),
         ...(options.createSession === undefined ? {} : { createSession: options.createSession }),
-        ...(options.workerExtensions === undefined
+        ...(settings.workerExtensions === undefined
           ? {}
-          : { workerExtensions: options.workerExtensions }),
-        ...(options.watchdog?.intervalMs === undefined
+          : { workerExtensions: settings.workerExtensions }),
+        ...(settings.watchdogIntervalMs === undefined
           ? {}
-          : { watchdogIntervalMs: options.watchdog.intervalMs }),
+          : { watchdogIntervalMs: settings.watchdogIntervalMs }),
         ...(options.watchdog?.scheduler === undefined
           ? {}
           : { watchdogScheduler: options.watchdog.scheduler }),
-        ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
-        shutdownTimeoutMs: options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
+        ...(settings.maxLiveWorkers === undefined
+          ? {}
+          : { maxLiveWorkers: settings.maxLiveWorkers }),
+        shutdownTimeoutMs: settings.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
         notify: (message, type) => notifyTui(ctx, message, type),
         wakeCoordinator: (posts) =>
           pi.sendMessage(
