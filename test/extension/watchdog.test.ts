@@ -48,7 +48,7 @@ interface WatchdogHarness extends FakeScheduler {
   set(name: string, patch: Partial<RosterMember>): void;
 }
 
-const createHarness = (roster: RosterMember[]): WatchdogHarness => {
+const createHarness = (roster: RosterMember[], restored?: BoardPost): WatchdogHarness => {
   const { scheduler, timers, cleared } = fakeScheduler();
   const woken: [string, string][] = [];
   let members = [...roster];
@@ -58,6 +58,7 @@ const createHarness = (roster: RosterMember[]): WatchdogHarness => {
       woken.push([name, text]);
       return true;
     },
+    ...(restored === undefined ? {} : { restored }),
     scheduler,
   });
   const set = (name: string, patch: Partial<RosterMember>): void => {
@@ -292,6 +293,34 @@ test("@monitor resume resumes a dormant watchdog while a repeated [done] does no
   await flush();
   assert.equal(harness.watchdog.state(), "active");
   assert.equal(harness.timers.length, 2);
+  assert.deepEqual(
+    harness.woken.map(([name]) => name),
+    ["mon"],
+  );
+  assertPrompt(harness.woken[0][1]);
+});
+
+test("a watchdog restored on a [done] post opens dormant and starts only after a new post", async () => {
+  const harness = createHarness(
+    [coordinator(), member("mon", { role: "monitor", state: "waiting" })],
+    post(4, "coordinator", "all shipped — [done]"),
+  );
+
+  // The extension starts the watchdog on every active reload, so the restored dormancy has to hold
+  // through `start()`: a reload is not a post, and nothing restarts the timer for it.
+  assert.equal(harness.watchdog.state(), "dormant");
+  assert.equal(harness.watchdog.dormantReason(), "done");
+  harness.watchdog.start();
+  assert.equal(harness.watchdog.state(), "dormant");
+  assert.equal(harness.timers.length, 0);
+  assert.deepEqual(await harness.watchdog.runTick(), { outcome: "skipped", woken: [] });
+  assert.equal(harness.woken.length, 0);
+
+  harness.watchdog.observe(post(5, "w1", "one more thing"));
+  await flush();
+
+  assert.equal(harness.watchdog.state(), "active");
+  assert.equal(harness.timers.length, 1);
   assert.deepEqual(
     harness.woken.map(([name]) => name),
     ["mon"],

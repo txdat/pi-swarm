@@ -40,6 +40,8 @@ export interface StallWatchdogOptions {
   members(): readonly RosterMember[];
   /** Offer one monitor the synthetic prompt; `false` when that monitor cannot take it now. */
   wake(name: string, text: string): Promise<boolean>;
+  /** The newest board post a restored swarm already holds; omitted when there is none. */
+  restored?: BoardPost;
   intervalMs?: number;
   scheduler?: WatchdogScheduler;
 }
@@ -92,6 +94,7 @@ export class StallWatchdog {
     this.#wake = options.wake;
     this.#intervalMs = options.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
     this.#scheduler = options.scheduler ?? nodeScheduler;
+    if (options.restored !== undefined) this.#restore(options.restored);
   }
 
   state(): WatchdogState {
@@ -104,6 +107,9 @@ export class StallWatchdog {
 
   start(): void {
     if (this.#disposed || this.#state === "active") return;
+    // A restored `[done]` swarm stays dormant, exactly as the live post left it: a reload is not a
+    // board post, so starting a timer for it would spend an interval going dormant again.
+    if (this.#state === "dormant" && this.#reason === "done") return;
     this.#state = "active";
     this.#reason = null;
     this.#idleTicks = 0;
@@ -122,6 +128,15 @@ export class StallWatchdog {
     this.#disposed = true;
     this.#state = "stopped";
     this.#clear();
+  }
+
+  /**
+   * Replay the one post a restored swarm ended on. Unlike `observe` it only records the head and a
+   * coordinator `[done]`, so a restore wakes no monitor for a post the previous session saw.
+   */
+  #restore(post: BoardPost): void {
+    this.#head = post.seq;
+    if (post.member === COORDINATOR && post.text.includes(DONE)) this.#dormant("done");
   }
 
   /**
