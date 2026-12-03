@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to this package are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Pi shows the sections newer than the installed version under "Extension Updates" after an update,
+matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
+heading.
+
+## [0.1.0] - 2026-12-03
+
+First release: the coordinator-and-workers swarm model, adapted from Antigravity's (`agy`) native
+swarm to Pi's in-process SDK.
+
+### Added
+
+- **Swarm tools:** `swarm` with the `add`/`n`/`tasks`/`fork`/`channels`/`role`, `status`, `models`,
+  `model`, `kill`, and `title` actions, plus bounded helper workers that survive their spawner's
+  kill.
+- **Shared message board:** durable append-only `board.jsonl` with monotonic `#seq`, `@mention` /
+  `@all` / `@coordinator` routing, channels, `read_board` filtering, and zero-cost idle parking with
+  reactive wakeups through the settle-and-prompt `swarm_wait`.
+- **Workspace isolation:** `inherit`, a detached Git worktree (`share`), or an isolated local clone
+  (`branch`), with an unborn-`HEAD` check and containment-checked cleanup on `kill`.
+- **Conversation forking:** `fork` branches a worker from the coordinator's or another member's
+  persisted session through `SessionManager.forkFrom`, settling a trailing unanswered tool call
+  before the fork's first request.
+- **Runtime model switching:** a coordinator switches any member's model with its history intact;
+  a worker switches its own without losing its turn.
+- **Reload durability:** board posts and roster persist across restarts, previously live workers
+  return as `stopped` and revive on their next mention.
+- **TUI overview:** the `/swarm` command with a compact live widget and an interactive overlay
+  grouping the roster by `plan.json` outcome `threads`, plus the `swarm-pane` and `swarm-monitor`
+  skills and a dormant/resume stall watchdog.
+- **User config:** a `pi-swarm.json` under the Pi agent directory sets `maxLiveWorkers`,
+  `workerExtensions`, `shutdownTimeoutMs`, and the watchdog interval, with a warning for a value it
+  cannot take.
+- **Release smoke test:** the built package is loaded by a real `pi` process on a fresh profile.
+
+### Changed
+
+- `src/` is the source of truth, built to `dist/` ESM by `tsc`; `pi.extensions` points at
+  `./dist/extension/index.js`.
+- Worker sessions run behind the `AsyncLocalStorage` spawn guard anchored on `globalThis`, so a
+  worker in another `cwd` does not re-enter the package.
+- `swarm(status)` omits killed members, and `read_board` status rows match `agy`'s live table.
+
+### Fixed
+
+- Worker revival honours `maxLiveWorkers`.
+- The worker spawn guard is enforced in the package entry point.
+- A reloaded `[done]` swarm's watchdog stays dormant.
+- The TUI no longer mutates `readSeq` or shows a stale coordinator model and session file.
+- `swarm(add)` with `tasks` combines the shared brief with each task.

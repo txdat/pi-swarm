@@ -1,6 +1,6 @@
 {
   "name": "pi-swarm",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Pi swarm extension: a coordinator and named workers sharing an append-only message board.",
   "type": "module",
   "keywords": ["pi-package"],
@@ -8,7 +8,7 @@
     "extensions": ["./dist/extension/index.js"],
     "skills": ["./skills"]
   },
-  "files": ["dist", "skills", "README.md"],
+  "files": ["dist", "skills", "README.md", "CHANGELOG.md"],
   "dependencies": {},
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
