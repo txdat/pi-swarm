@@ -434,3 +434,26 @@ test("the kill prompt and a notice stay visible inside a short viewport", async 
   );
   panel.dispose();
 });
+
+test("a two-row viewport keeps the kill prompt on screen", async () => {
+  const fake = await fakeSource({ members: [member("coordinator"), member("w1")] });
+  fake.setPosts([post(1, "body-1"), post(2, "body-2"), post(3, "body-3")]);
+  const deferred = deferredTui();
+  const tui = { ...deferred.tui, terminal: { rows: 2 } };
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui,
+    intervalMs: 2_000_000,
+    onKill: async (name: string) => `killed ${name}`,
+  });
+  await panel.refresh();
+
+  panel.handleInput("k");
+  const lines = [...panel.render(80)];
+  assert.ok(lines.length <= 2, `${lines.length} lines: ${lines.join(" | ")}`);
+  assert.ok(
+    lines.some((line) => line.includes("Kill w1?")),
+    lines.join("\n"),
+  );
+  panel.dispose();
+});
