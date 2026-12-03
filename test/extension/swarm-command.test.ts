@@ -591,12 +591,13 @@ test("k in the overlay kills the selected worker after a confirmation", async (t
   );
   assert.ok(lines.includes("killed w1"), lines);
 
-  const status = toolResult<{ members: { name: string; state: string }[] }>(
+  const status = toolResult<{ members: { name: string; state: string }[]; killedCount: number }>(
     await instance.call("swarm", { action: "status" }),
   );
   assert.equal(
-    status.members.find((row) => row.name === "w1")?.state,
-    "killed",
+    status.members.some((row) => row.name === "w1"),
+    false,
     JSON.stringify(status),
   );
+  assert.equal(status.killedCount, 1, JSON.stringify(status));
 });
