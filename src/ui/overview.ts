@@ -4,7 +4,9 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../board/board-store.ts";
 import type { RosterMember } from "../runtime/roster.ts";
+import { POINTER, STATE_MARK, STATE_TOKEN } from "./marks.ts";
 import type { PlanView } from "./plan.ts";
+import { type Paint, PLAIN } from "./style.ts";
 
 /** Everything the panel reads from one swarm; the extension builds it over its bound session. */
 export interface SwarmPanelSource {
@@ -34,6 +36,8 @@ export interface SwarmSnapshot {
 
 export interface RenderOptions {
   hyperlinks: boolean;
+  /** The host theme, or `PLAIN` for an unstyled draw; tests compare plain lines. */
+  paint?: Paint;
 }
 
 export interface SnapshotState {
@@ -64,19 +68,57 @@ export const summaryLine = (snapshot: SwarmSnapshot): string =>
 
 const flatText = (text: string): string => text.replace(/\s+/g, " ").trim();
 
-export const renderWidget = (snapshot: SwarmSnapshot): string[] => {
-  const lines = [summaryLine(snapshot)];
+/** One line above the editor: the newest post takes the footer status instead of a second line. */
+export const renderWidget = (snapshot: SwarmSnapshot): string[] => [summaryLine(snapshot)];
+
+/**
+ * The footer status: the newest board line, so the widget and the status never repeat each other.
+ * An empty board has no status at all, because an empty string would still draw a footer row.
+ */
+export const renderStatus = (snapshot: SwarmSnapshot): string | undefined => {
   const newest = snapshot.posts.at(-1);
-  lines.push(
-    newest === undefined
-      ? "no posts yet"
-      : `#${newest.seq} ${newest.member}: ${flatText(newest.text).slice(0, 80)}`,
-  );
-  return lines;
+  if (newest === undefined) return undefined;
+  // One line only: the footer clips, and a post's later lines are its details, not its headline.
+  const head = flatText(newest.text.split("\n")[0] ?? "");
+  return `#${newest.seq} ${newest.member}: ${head}`;
 };
 
-const memberLine = (member: RosterMember, selected: string | null, summary?: string): string =>
-  `${member.name === selected ? ">" : " "} ${member.name} (${member.role}, ${member.state}, ${member.model ?? "-"})${summary === undefined ? "" : ` — ${summary}`}`;
+/** How many board posts the overlay shows, and how many transcript lines its preview keeps. */
+export const FEED_POSTS = 6;
+export const PREVIEW_LINES = 3;
+/** How many messages the full transcript view keeps; the preview keeps the last `PREVIEW_LINES`. */
+export const TRANSCRIPT_MESSAGES = 200;
+
+/** The widest state word plus one column of air, so a member's state column lines up. */
+const STATE_WIDTH = 9;
+
+/** The longest name decides the column, capped so one long name cannot crowd out the summary. */
+const nameColumn = (members: readonly RosterMember[]): number =>
+  members.reduce((width, member) => Math.min(16, Math.max(width, member.name.length)), 0);
+
+/**
+ * One member is one row: the cursor, its state mark, its name, and its state in fixed columns, then
+ * the plan's summary for it. Names are ASCII and states are fixed words, so the columns line up;
+ * the mark is the only wide glyph and it holds a column of its own.
+ *
+ * Only the selected row is bold and only its cursor is painted, so the eye lands on the row the keys
+ * act on without a highlighted block that would repaint the whole line.
+ */
+const memberLine = (
+  member: RosterMember,
+  selected: string | null,
+  nameWidth: number,
+  paint: Paint,
+  summary?: string,
+): string => {
+  const isSelected = member.name === selected;
+  const cursor = isSelected ? paint.bold(paint.fg("accent", POINTER)) : " ";
+  const mark = paint.fg(STATE_TOKEN[member.state], STATE_MARK[member.state]);
+  const name = paint.bold(member.name.padEnd(nameWidth));
+  const state = paint.fg("muted", member.state.padEnd(STATE_WIDTH));
+  const head = `${cursor} ${mark} ${name} ${state}`;
+  return summary === undefined ? head.trimEnd() : `${head}${summary}`;
+};
 
 /** A `Screenshot:` line links its path when the terminal supports OSC 8, else prints it plainly. */
 export const formatScreenshotLine = (
@@ -95,11 +137,40 @@ export const formatScreenshotLine = (
   return options.hyperlinks ? hyperlink(label, pathToFileURL(absolute).href) : label;
 };
 
-const postLines = (post: BoardPost, options: RenderOptions, baseDir: string): string[] => {
-  const body = post.text.split("\n").map((line) => formatScreenshotLine(line, options, baseDir));
-  return body.map((line, index) =>
-    index === 0 ? `#${post.seq} ${post.member} in ${post.channel}: ${line}` : `  ${line}`,
-  );
+/** At most this many `Screenshot:` lines survive one post, so a picture-heavy post stays compact. */
+const SCREENSHOTS_PER_POST = 2;
+
+/**
+ * A post is one header line: its prose collapsed to a single line, with any `Screenshot:` line kept
+ * as its own indented line so its path stays clickable. A channel other than `main` is tagged.
+ */
+const postLines = (
+  post: BoardPost,
+  options: RenderOptions,
+  baseDir: string,
+  paint: Paint,
+): string[] => {
+  const body = post.text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  const prose = body
+    .filter((line) => !line.startsWith("Screenshot:"))
+    .map((line) => formatScreenshotLine(line, options, baseDir))
+    .join(" ");
+  const shots = body
+    .filter((line) => line.startsWith("Screenshot:"))
+    .slice(0, SCREENSHOTS_PER_POST)
+    .map((line) => `  ${formatScreenshotLine(line, options, baseDir)}`);
+  const seq = paint.fg("dim", `#${post.seq}`);
+  const author = paint.fg("accent", post.member);
+  const where = post.channel === "main" ? "" : paint.fg("dim", ` #${post.channel}`);
+  // A post that is only a screenshot keeps its `#seq` marker and prints the path on the same line.
+  if (prose === "") {
+    const [first] = shots;
+    return first === undefined ? [] : [`${seq} ${author}${where}:${first.trimStart()}`];
+  }
+  return [`${seq} ${author}${where}: ${prose}`, ...shots];
 };
 
 /** A summary comes only from the plan's own entries, so a worker named `constructor` borrows none. */
@@ -143,45 +214,65 @@ export const renderOverview = (
   snapshot: SwarmSnapshot,
   options: RenderOptions = { hyperlinks: false },
 ): string[] => {
-  const lines: string[] = [`Swarm: ${snapshot.title ?? "untitled"}`];
+  const paint = options.paint ?? PLAIN;
+  const lines: string[] = [
+    `${paint.bold(`Swarm: ${snapshot.title ?? "untitled"}`)} ${paint.fg("dim", "·")} ${paint.fg(
+      "muted",
+      `${count(snapshot.members, "working")} working · ${count(snapshot.members, "waiting")} waiting`,
+    )} ${paint.fg("dim", "·")} ${paint.fg("dim", `#${newestSeq(snapshot.posts)}`)}`,
+  ];
   const plan = snapshot.plan;
   const goal = plan?.goal ?? null;
   if (goal !== null) {
-    lines.push(`Goal: ${goal.title}`);
-    if (goal.line !== "") lines.push(`  ${goal.line}`);
+    const tail = goal.line === "" ? "" : ` ${paint.fg("dim", `— ${goal.line}`)}`;
+    lines.push(`${paint.fg("muted", "Goal:")} ${paint.bold(goal.title)}${tail}`);
   }
 
+  const nameWidth = nameColumn(snapshot.members);
   if (plan !== null && plan.threads.length > 0) {
     const { groups, unassigned } = outcomeGroups(snapshot.members, plan);
     for (const group of groups) {
-      lines.push(`Outcome: ${group.title} — ${group.goal}`);
+      lines.push(
+        `${paint.fg("muted", "Outcome:")} ${paint.bold(group.title)} ${paint.fg("dim", `— ${group.goal}`)}`,
+      );
       for (const member of group.members) {
-        lines.push(memberLine(member, snapshot.selected, summaryOf(plan, member.name)));
+        lines.push(
+          memberLine(member, snapshot.selected, nameWidth, paint, summaryOf(plan, member.name)),
+        );
       }
     }
     if (unassigned.length > 0) {
-      lines.push("Unassigned");
+      lines.push(paint.fg("muted", "Unassigned"));
       for (const member of unassigned) {
-        lines.push(memberLine(member, snapshot.selected, summaryOf(plan, member.name)));
+        lines.push(
+          memberLine(member, snapshot.selected, nameWidth, paint, summaryOf(plan, member.name)),
+        );
       }
     }
   } else {
-    lines.push("Roster");
-    for (const member of snapshot.members) lines.push(memberLine(member, snapshot.selected));
-  }
-
-  lines.push("Feed");
-  if (snapshot.posts.length === 0) lines.push("  no posts yet");
-  else {
-    for (const post of snapshot.posts) {
-      lines.push(...postLines(post, options, snapshot.baseDir));
+    lines.push(paint.fg("muted", "Roster"));
+    for (const member of snapshot.members) {
+      lines.push(memberLine(member, snapshot.selected, nameWidth, paint));
     }
   }
 
-  lines.push(`Preview: ${snapshot.selected ?? "-"}`);
-  if (snapshot.transcript.length === 0) lines.push("  no transcript yet");
-  else {
-    for (const line of snapshot.transcript) lines.push(`  ${line}`);
+  // The feed has no heading of its own: `#seq` lines are self-describing, and the row is too costly.
+  // One blank row is what keeps the board from reading as part of the roster.
+  const feed = snapshot.posts.slice(-FEED_POSTS);
+  if (feed.length > 0) lines.push("");
+  for (const post of feed) {
+    lines.push(...postLines(post, options, snapshot.baseDir, paint));
+  }
+
+  if (snapshot.transcript.length > 0) {
+    lines.push(`${paint.fg("muted", "Preview:")} ${paint.bold(snapshot.selected ?? "-")}`);
+    for (const line of snapshot.transcript.slice(-PREVIEW_LINES)) {
+      // `readTranscript` prefixes the role; painting it keeps the words themselves readable.
+      const at = line.indexOf(": ");
+      lines.push(
+        at < 0 ? `  ${line}` : `  ${paint.fg("dim", line.slice(0, at + 1))} ${line.slice(at + 2)}`,
+      );
+    }
   }
   return lines;
 };
@@ -205,8 +296,12 @@ const messageText = (content: unknown): string | undefined => {
   return text === "" ? undefined : text;
 };
 
-/** The last `limit` user or assistant text messages from a session file, oldest first. */
-export const readTranscript = async (file: string, limit = 5): Promise<string[]> => {
+/**
+ * The last `limit` user or assistant messages from a session file, oldest first, as `role: text`.
+ * `flat` collapses a message's lines into one, which the compact preview wants and the full
+ * transcript view does not.
+ */
+const readMessages = async (file: string, limit: number, flat: boolean): Promise<string[]> => {
   if (limit <= 0) return [];
   try {
     const entries = SessionManager.open(file).getEntries();
@@ -216,10 +311,45 @@ export const readTranscript = async (file: string, limit = 5): Promise<string[]>
       const message = entry.message;
       if (message.role !== "user" && message.role !== "assistant") continue;
       const text = messageText(message.content);
-      if (text !== undefined) lines.push(`${message.role}: ${text}`);
+      if (text === undefined) continue;
+      lines.push(`${message.role}: ${flat ? flatText(text) : text}`);
     }
     return lines.slice(-limit);
   } catch {
     return [];
   }
+};
+
+/** The last `limit` messages, each on one line, for the overlay's preview block. */
+export const readTranscript = (file: string, limit = PREVIEW_LINES): Promise<string[]> =>
+  readMessages(file, limit, true);
+
+/** The last `limit` messages with their own line breaks, for the full transcript view. */
+export const readTranscriptRaw = (file: string, limit = TRANSCRIPT_MESSAGES): Promise<string[]> =>
+  readMessages(file, limit, false);
+
+/**
+ * The full transcript view: one header naming the member, then its messages in order. A message's
+ * first line follows its `role:` label, and its later lines are indented under it, so a multi-line
+ * message reads as one block without repeating the role on every line.
+ */
+export const renderTranscript = (
+  member: string | null,
+  /** `undefined` means the panel has not read the session file for this member yet. */
+  lines: readonly string[] | undefined,
+  paint: Paint = PLAIN,
+): string[] => {
+  const tail = lines === undefined ? "" : ` ${paint.fg("dim", `· ${lines.length} messages`)}`;
+  const header = `${paint.fg("muted", "Transcript:")} ${paint.bold(member ?? "-")}${tail}`;
+  if (lines === undefined) return [header, paint.fg("dim", "  loading…")];
+  if (lines.length === 0) return [header, paint.fg("dim", "  no messages yet")];
+  const body: string[] = [];
+  for (const line of lines) {
+    const at = line.indexOf(": ");
+    const role = at < 0 ? "" : paint.fg("dim", line.slice(0, at + 1));
+    const [first = "", ...rest] = (at < 0 ? line : line.slice(at + 2)).split("\n");
+    body.push(role === "" ? `  ${first}` : `  ${role} ${first}`);
+    for (const part of rest) body.push(`    ${part}`);
+  }
+  return [header, "", ...body];
 };

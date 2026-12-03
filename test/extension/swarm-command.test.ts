@@ -5,6 +5,7 @@ import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { resetCapabilitiesCache, setCapabilities, type TUI } from "@earendil-works/pi-tui";
+import { POINTER } from "../../src/ui/marks.ts";
 import type { SwarmPanel } from "../../src/ui/panel.ts";
 import { waitFor } from "../runtime/spawn-fixture.ts";
 import {
@@ -37,7 +38,8 @@ const buildOverlay = async (
     keybindings: unknown,
     done: (result: undefined) => void,
   ) => SwarmPanel;
-  const panel = factory(fakeTui(), {}, {}, done);
+  // No theme: the harness compares plain lines, and the styled path is covered in test/ui.
+  const panel = factory(fakeTui(), undefined, {}, done);
   await panel.refresh();
   return panel;
 };
@@ -50,7 +52,7 @@ const sectionAfter = (lines: readonly string[], heading: string): string[] => {
   if (start < 0) throw new Error(`no rendered heading ${JSON.stringify(heading)}`);
   const rest = lines.slice(start + 1);
   // A member line is indented, or leads with the cursor that marks the selected member.
-  const isMember = (line: string): boolean => line.startsWith("  ") || line.startsWith("> ");
+  const isMember = (line: string): boolean => line.startsWith("  ") || line.startsWith(POINTER);
   const end = rest.findIndex((line) => line.trim() !== "" && !isMember(line));
   return end < 0 ? rest : rest.slice(0, end);
 };
@@ -107,7 +109,11 @@ test("/swarm opens the overlay once the swarm is active in the TUI", async (t) =
   await instance.command("swarm");
   assert.equal(instance.uiCalls.custom.length, 1);
   assert.equal(typeof instance.uiCalls.custom[0][0], "function");
-  assert.deepEqual(instance.uiCalls.custom[0][1], { overlay: true });
+  // The overlay is full-page, so it paints over the transcript instead of floating above it.
+  assert.deepEqual(instance.uiCalls.custom[0][1], {
+    overlay: true,
+    overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%", margin: 0 },
+  });
   assert.deepEqual(sorted(instance.activeTools()), activeAfterFirst);
 });
 
@@ -220,10 +226,7 @@ test("the widget and status mount only for an active swarm in the TUI", async (t
   const panel = factory(fakeTui());
   await panel.refresh();
   assert.equal(panel.render(80)[0], "swarm · Demo · 0 working · 1 waiting · #2");
-  assert.deepEqual(tui.uiCalls.setStatus.at(-1), [
-    "swarm",
-    "swarm · Demo · 0 working · 1 waiting · #2",
-  ]);
+  assert.deepEqual(tui.uiCalls.setStatus.at(-1), ["swarm", "#2 coordinator: status please"]);
   panel.dispose();
 
   const headless = await createExtensionHarness();
@@ -297,9 +300,8 @@ test("the overlay renders a valid plan.json grouped by outcome", async (t) => {
   const lines = [...panel.render(100)];
   panel.dispose();
 
-  assert.ok(lines.includes("Swarm: Demo"), lines.join("\n"));
-  assert.ok(lines.includes("Goal: Ship DC-4b"), lines.join("\n"));
-  assert.ok(lines.includes("  Pane first, then its skill."), lines.join("\n"));
+  assert.ok(lines.includes("Swarm: Demo · 0 working · 2 waiting · #3"), lines.join("\n"));
+  assert.ok(lines.includes("Goal: Ship DC-4b — Pane first, then its skill."), lines.join("\n"));
   assert.ok(
     sectionAfter(lines, "Outcome: Pane — Pane ships").some(
       (line) => line.includes("w1") && line.includes("Render the pane"),
@@ -336,14 +338,16 @@ test("the overlay falls back to the flat roster without plan.json", async (t) =>
   const lines = [...panel.render(100)];
   panel.dispose();
 
-  assert.ok(lines.includes("Swarm: Demo"), lines.join("\n"));
-  for (const [name, role, state] of [
-    ["coordinator", "coordinator", "working"],
-    ["w1", "worker", "waiting"],
-    ["w2", "worker", "waiting"],
+  assert.ok(lines.includes("Swarm: Demo · 0 working · 2 waiting · #2"), lines.join("\n"));
+  for (const [name, state] of [
+    ["coordinator", "working"],
+    ["w1", "waiting"],
+    ["w2", "waiting"],
   ] as const) {
-    const row = linesWith(lines, name).find((line) => line.includes(role) && line.includes(state));
-    assert.ok(row !== undefined, `${name} row missing\n${lines.join("\n")}`);
+    assert.ok(
+      linesWith(lines, name).some((line) => line.includes(state)),
+      `${name} row missing\n${lines.join("\n")}`,
+    );
   }
   assert.equal(
     lines.some((line) => line.startsWith("Goal:")),
@@ -370,7 +374,7 @@ test("the overlay falls back to the flat roster when plan.json is malformed", as
   const lines = [...panel.render(100)];
   panel.dispose();
 
-  assert.ok(lines.includes("Swarm: Demo"), lines.join("\n"));
+  assert.ok(lines.includes("Swarm: Demo · 0 working · 2 waiting · #2"), lines.join("\n"));
   for (const [name, state] of [
     ["coordinator", "working"],
     ["w1", "waiting"],
@@ -413,7 +417,7 @@ const restoredSwarm = async (harness: ExtensionHarness): Promise<void> => {
   ]);
 };
 
-test("the transcript preview follows the selection and keeps the last five messages", async (t) => {
+test("the transcript preview follows the selection and keeps the last three messages", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   await restoredSwarm(harness);
@@ -422,11 +426,11 @@ test("the transcript preview follows the selection and keeps the last five messa
   const panel = await buildOverlay(instance);
 
   const first = [...panel.render(100)].join("\n");
-  for (const text of ["m4", "m5", "m6", "m7", "m8"]) {
+  for (const text of ["m6", "m7", "m8"]) {
     assert.ok(first.includes(text), `${text} missing\n${first}`);
   }
-  assert.equal(first.includes("m3"), false, first);
-  assert.ok(first.indexOf("m8") > first.indexOf("m4"), first);
+  assert.equal(first.includes("m5"), false, first);
+  assert.ok(first.indexOf("m8") > first.indexOf("m6"), first);
 
   panel.selectMember("w2");
   await panel.refresh();
@@ -437,7 +441,7 @@ test("the transcript preview follows the selection and keeps the last five messa
   panel.selectMember("coordinator");
   await panel.refresh();
   const third = [...panel.render(100)].join("\n");
-  assert.ok(third.includes("no transcript yet"), third);
+  assert.equal(third.includes("Preview:"), false, third);
   panel.dispose();
 });
 
@@ -449,6 +453,46 @@ test("the bundled skill documents the plan.json contract", async () => {
     assert.ok(text.includes(field), `${field} missing`);
   }
   assert.ok(text.includes("Screenshot: <path> | <caption>"));
+});
+
+test("enter opens the whole transcript and escape walks back to the overview", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await restoredSwarm(harness);
+  const instance = await harness.start({ mode: "tui" });
+  await instance.command("swarm");
+
+  const doneCalls: (undefined | unknown)[] = [];
+  const panel = await buildOverlay(instance, (result) => doneCalls.push(result));
+  t.after(() => panel.dispose());
+
+  const preview = [...panel.render(100)].join("\n");
+  assert.ok(preview.includes("Preview: w1"), preview);
+  assert.equal(preview.includes("assistant: m1"), false, preview);
+
+  panel.handleInput("\r");
+  const full = await waitFor(
+    () => [...panel.render(100)].join("\n"),
+    (text) => text.includes("Transcript: w1 · 8 messages"),
+    "the full transcript",
+  );
+  for (const text of ["m1", "m4", "m8"]) {
+    assert.ok(full.includes(text), `${text} missing\n${full}`);
+  }
+  assert.ok(full.includes("esc back"), full);
+
+  // Escape leaves the transcript view; a second one closes the overlay.
+  panel.handleInput("\u001b");
+  const back = await waitFor(
+    () => [...panel.render(100)].join("\n"),
+    (text) => !text.includes("Transcript:"),
+    "the overview again",
+  );
+  assert.ok(back.includes("Preview: w1"), back);
+  assert.deepEqual(doneCalls, []);
+
+  panel.handleInput("\u001b");
+  assert.deepEqual(doneCalls, [undefined]);
 });
 
 test("escape closes the overlay and arrows stay within the roster", async (t) => {
@@ -463,13 +507,15 @@ test("escape closes the overlay and arrows stay within the roster", async (t) =>
 
   panel.handleInput("\u001b[A");
   const afterUp = [...panel.render(100)].join("\n");
-  assert.ok(afterUp.includes("Preview: w1"), afterUp);
+  // The first worker is already selected, so up stays on it instead of wrapping to the coordinator.
+  assert.ok(afterUp.includes(`${POINTER} 🛑 w1`), afterUp);
   assert.equal(doneCalls.length, 0);
 
   panel.handleInput("\u001b[B");
   panel.handleInput("\u001b[B");
   const afterDown = [...panel.render(100)].join("\n");
-  assert.ok(afterDown.includes("Preview: w2"), afterDown);
+  // The last worker takes the selection, and the third down press is clamped there.
+  assert.ok(afterDown.includes(`${POINTER} 🛑 w2`), afterDown);
   assert.equal(doneCalls.length, 0);
 
   panel.handleInput("\u001b");
@@ -514,19 +560,13 @@ test("the mounted widget refreshes on board and roster changes without waiting f
 
   await instance.call("post_message", { text: "status please" });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(instance.uiCalls.setStatus.at(-1), [
-    "swarm",
-    "swarm · untitled · 0 working · 1 waiting · #2",
-  ]);
+  assert.deepEqual(instance.uiCalls.setStatus.at(-1), ["swarm", "#2 coordinator: status please"]);
   assert.ok(host.count() >= 1);
 
   const before = host.count();
   await instance.call("swarm", { action: "title", title: "Demo" });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(instance.uiCalls.setStatus.at(-1), [
-    "swarm",
-    "swarm · Demo · 0 working · 1 waiting · #2",
-  ]);
+  assert.deepEqual(instance.uiCalls.setStatus.at(-1), ["swarm", "#2 coordinator: status please"]);
   assert.ok(host.count() > before);
 });
 
@@ -545,7 +585,11 @@ test("alt+s opens the overlay only for an active swarm in the TUI", async (t) =>
   await instance.shortcut("alt+s");
   assert.equal(instance.uiCalls.custom.length, 1);
   assert.equal(typeof instance.uiCalls.custom[0][0], "function");
-  assert.deepEqual(instance.uiCalls.custom[0][1], { overlay: true });
+  // The overlay is full-page, so it paints over the transcript instead of floating above it.
+  assert.deepEqual(instance.uiCalls.custom[0][1], {
+    overlay: true,
+    overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%", margin: 0 },
+  });
 
   const inactive = await createExtensionHarness();
   t.after(inactive.cleanup);

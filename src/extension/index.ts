@@ -11,7 +11,7 @@ import type { BoardPost } from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
-import { renderWidget, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
+import { renderStatus, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
 import { SwarmPanel } from "../ui/panel.ts";
 import { readPlan } from "../ui/plan.ts";
 import { loadUserSettings, resolveSettings } from "./config.ts";
@@ -173,22 +173,28 @@ export const createSwarmExtension = (
       void panel.refresh();
       return panel;
     });
-    ctx.ui.setStatus(STATUS_KEY, renderWidget(snapshotOf(source))[0] ?? "");
+    ctx.ui.setStatus(STATUS_KEY, renderStatus(snapshotOf(source)));
   };
 
+  /** The overlay fills the terminal so the transcript behind it never shows through. */
   const openOverlay = async (ctx: ExtensionContext, bound: SwarmSession): Promise<void> => {
     const source = panelSource(bound, ctx.cwd);
     await ctx.ui.custom(
-      (tui, _theme, _keybindings, done) =>
+      (tui, theme, _keybindings, done) =>
         new SwarmPanel(source, {
           compact: false,
+          fill: true,
+          paint: theme,
           tui,
           done,
           onStatus: (text) => ctx.ui.setStatus(STATUS_KEY, text),
           hyperlinks: getCapabilities().hyperlinks,
           onKill: (name) => killMember(bound, name),
         }),
-      { overlay: true },
+      {
+        overlay: true,
+        overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%", margin: 0 },
+      },
     );
   };
 

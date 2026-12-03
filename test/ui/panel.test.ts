@@ -7,6 +7,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
+import { POINTER } from "../../src/ui/marks.ts";
 import type { SwarmPanelSource } from "../../src/ui/overview.ts";
 import { SwarmPanel } from "../../src/ui/panel.ts";
 import type { PlanView } from "../../src/ui/plan.ts";
@@ -68,6 +69,19 @@ const post = (seq: number, text: string): BoardPost => ({
   mentions: [],
 });
 
+const sessionFileWithMany = async (texts: readonly string[]): Promise<string> => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-"));
+  const cwd = path.join(base, "repo");
+  await mkdir(cwd, { recursive: true });
+  const manager = SessionManager.create(cwd, path.join(base, "sessions"));
+  for (const text of texts) {
+    manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+  }
+  const file = manager.getSessionFile();
+  if (file === undefined) throw new Error("the fixture session has no file");
+  return file;
+};
+
 const sessionFileWith = async (text: string): Promise<string> => {
   const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-"));
   const cwd = path.join(base, "repo");
@@ -93,6 +107,8 @@ interface FakeSource {
 const fakeSource = async (options: {
   members: readonly RosterMember[];
   transcript?: string;
+  /** Several messages, when a test needs more than the preview's three-line tail. */
+  transcripts?: readonly string[];
   plan?: PlanView | null;
 }): Promise<FakeSource> => {
   let posts: readonly BoardPost[] = [post(7, "hello")];
@@ -105,7 +121,11 @@ const fakeSource = async (options: {
   let transcriptCalls = 0;
   const listeners = new Set<() => void>();
   const transcriptFile =
-    options.transcript === undefined ? undefined : await sessionFileWith(options.transcript);
+    options.transcripts !== undefined
+      ? await sessionFileWithMany(options.transcripts)
+      : options.transcript === undefined
+        ? undefined
+        : await sessionFileWith(options.transcript);
   const source = {
     title: () => "Demo",
     members: () => options.members,
@@ -161,7 +181,7 @@ test("a compact refresh skips plan and transcript IO while the overlay reads bot
 
   assert.equal(fake.planCalls(), 0);
   assert.equal(fake.transcriptCalls(), 0);
-  assert.deepEqual(compactLines, ["swarm · Demo · 0 working · 1 waiting · #7", "#7 w1: hello"]);
+  assert.deepEqual(compactLines, ["swarm · Demo · 0 working · 1 waiting · #7"]);
 
   const overlayTui = deferredTui();
   const overlay = new SwarmPanel(fake.source, {
@@ -351,11 +371,11 @@ test("the overlay marks the selected member and clips every line to the given wi
     linked,
   );
   assert.ok(
-    lines.some((line) => line.startsWith("> w1 (")),
+    lines.some((line) => line.startsWith(`${POINTER} ⏸️ w1`)),
     lines.join("\n"),
   );
   assert.ok(
-    lines.some((line) => line.startsWith("  w2 (")),
+    lines.some((line) => line.startsWith("  ⏸️ w2")),
     lines.join("\n"),
   );
   panel.dispose();
@@ -375,7 +395,7 @@ test("a viewport taller content scrolls with pageUp and pageDown and clamps at b
   const top = [...panel.render(80)];
   assert.ok(top.length <= 10, `${top.length} lines`);
   assert.ok(
-    top.some((line) => line.includes("body-1")),
+    top.some((line) => line.includes("body-7")),
     top.join("\n"),
   );
   assert.ok(
@@ -387,8 +407,9 @@ test("a viewport taller content scrolls with pageUp and pageDown and clamps at b
   const down = [...panel.render(80)];
   assert.ok(down.length <= 10, `${down.length} lines`);
   assert.notDeepEqual(down, top);
+  // The header scrolls away, so the viewport really moved rather than re-clamping in place.
   assert.equal(
-    down.some((line) => line.includes("body-1 ")),
+    down.some((line) => line.startsWith("Swarm:")),
     false,
     down.join("\n"),
   );
@@ -457,6 +478,138 @@ test("a two-row viewport keeps the kill prompt on screen", async () => {
   assert.ok(lines.length <= 2, `${lines.length} lines: ${lines.join(" | ")}`);
   assert.ok(
     lines.some((line) => line.includes("Kill w1?")),
+    lines.join("\n"),
+  );
+  panel.dispose();
+});
+
+test("a filled overlay draws exactly the terminal's rows", async () => {
+  const fake = await fakeSource({ members: [member("coordinator"), member("w1")] });
+  const tui = { ...deferredTui().tui, terminal: { rows: 12 } };
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    fill: true,
+    tui,
+    intervalMs: 2_000_000,
+  });
+  await panel.refresh();
+
+  const lines = [...panel.render(80)];
+  assert.equal(lines.length, 12, lines.join("\n"));
+  assert.ok(lines[0]?.includes("Swarm: Demo"), lines.join("\n"));
+  assert.ok(lines.at(-1) === "", JSON.stringify(lines.at(-1)));
+  panel.dispose();
+});
+
+test("enter opens the selected worker's whole transcript and escape goes back", async () => {
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w1")],
+    transcripts: ["m1", "m2", "m3", "m4", "m5"],
+  });
+  const deferred = deferredTui();
+  const tui = { ...deferred.tui, terminal: { rows: 12 } };
+  const doneCalls: unknown[] = [];
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui,
+    intervalMs: 2_000_000,
+    done: (result) => doneCalls.push(result),
+  });
+  await panel.refresh();
+
+  const overview = [...panel.render(80)].join("\n");
+  assert.ok(overview.includes("m5"), overview);
+  assert.equal(overview.includes("m1"), false, overview);
+  assert.ok(overview.includes("Preview: w1"), overview);
+
+  const opened = deferred.next();
+  panel.handleInput("\r");
+  await opened;
+  const full = [...panel.render(80)].join("\n");
+  assert.ok(full.includes("Transcript: w1"), full);
+  for (const text of ["m1", "m2", "m3", "m4", "m5"]) {
+    assert.ok(full.includes(text), `${text} missing\n${full}`);
+  }
+  assert.ok(full.includes("esc back"), full);
+  assert.deepEqual(doneCalls, []);
+
+  panel.handleInput("\u001b");
+  const back = [...panel.render(80)].join("\n");
+  assert.equal(back.includes("Transcript:"), false, back);
+  assert.ok(back.includes("Preview: w1"), back);
+  assert.deepEqual(doneCalls, []);
+  panel.dispose();
+});
+
+test("a transcript opens on the newest message and a scroll key keeps the view still", async () => {
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w1")],
+    transcripts: Array.from({ length: 20 }, (_, index) => `m${index + 1}`),
+  });
+  const deferred = deferredTui();
+  const tui = { ...deferred.tui, terminal: { rows: 8 } };
+  const panel = new SwarmPanel(fake.source, { compact: false, tui, intervalMs: 2_000_000 });
+  await panel.refresh();
+
+  const opened = deferred.next();
+  panel.handleInput("\r");
+  await opened;
+  const bottom = [...panel.render(80)];
+  assert.ok(
+    bottom.some((line) => line.trim().startsWith("user: m20")),
+    bottom.join("\n"),
+  );
+  assert.ok(
+    bottom.some((line) => line.includes("lines ")),
+    bottom.join("\n"),
+  );
+
+  // Up stops the transcript from chasing the newest message and moves the window one line up.
+  panel.handleInput("\u001b[A");
+  const moved = [...panel.render(80)];
+  assert.notDeepEqual(moved, bottom);
+  assert.equal(
+    moved.some((line) => line.trim().startsWith("user: m20")),
+    false,
+    moved.join("\n"),
+  );
+  assert.ok(
+    moved.some((line) => line.trim().startsWith("user: m19")),
+    moved.join("\n"),
+  );
+  for (let line = 0; line < 40; line += 1) panel.handleInput("\u001b[A");
+  const top = [...panel.render(80)];
+  assert.ok(
+    top.some((line) => line.trim().startsWith("user: m1")),
+    top.join("\n"),
+  );
+  assert.equal(
+    top.some((line) => line.includes("m20")),
+    false,
+    top.join("\n"),
+  );
+  panel.dispose();
+});
+
+test("enter on a member with no session file says so instead of opening an empty view", async () => {
+  const fake = await fakeSource({ members: [member("coordinator"), member("w2")] });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+  });
+  await panel.refresh();
+
+  panel.handleInput("\r");
+  const lines = [...panel.render(80)];
+  assert.ok(
+    lines.some((line) => line.includes("no transcript for w2")),
+    lines.join("\n"),
+  );
+  assert.equal(
+    lines.some((line) => line.includes("Transcript:")),
+    false,
     lines.join("\n"),
   );
   panel.dispose();

@@ -42,18 +42,24 @@ Write this once the workers are added, and rewrite it when you add workers, move
 
 | Field | Type | Meaning |
 |---|---|---|
-| `goal.title` | string | The swarm's goal, 4 to 8 words, shown under the title. |
-| `goal.line` | string | One line under it, at most 12 words. |
+| `goal.title` | string | The swarm's goal, 4 to 8 words, printed after `Goal:`. |
+| `goal.line` | string | At most 12 words, printed after the title on the same line. |
 | `tasks` | object | One summary per worker name: that worker's piece in a few words. |
 | `threads` | array | One entry per group of work the swarm delivers, 1 to 6, never one per agent. |
 | `threads[].id` | string | The entry's stable name. |
-| `threads[].title` | string | The short heading the overlay prints first. |
+| `threads[].title` | string | The short heading the overlay prints. |
 | `threads[].goal` | string | What the group delivers; printed after its title. |
 | `threads[].tasks` | array | The worker names the group covers. |
 
-The overlay prints `Goal: <goal.title>` and then `  <goal.line>`, and one `Outcome: <threads[].title> — <threads[].goal>` heading per entry in the file's order. A worker appears under the `threads` entry whose `tasks` list names it, and every other member appears under `Unassigned`. A worker's summary from `tasks` is appended to its row, and a name the roster does not hold is ignored. Extra fields are ignored; an entry without `id` and a non-empty `goal` is skipped, and a missing `title` falls back to its `id`.
+The overlay prints one header line, `Swarm: <title> · <n> working · <n> waiting · #<seq>`, then the goal on one line as `Goal: <goal.title> — <goal.line>` (just `Goal: <goal.title>` when `goal.line` is empty). Each entry in `threads` gets one `Outcome: <threads[].title> — <threads[].goal>` heading, in the file's order.
 
-If `plan.json` is missing, unreadable, or malformed JSON, or its `goal`, `tasks`, or `threads` has the wrong type, the overlay falls back to a flat roster table of every member with its role and state. An absent key defaults instead: no goal line, an empty `tasks` object, or no entries. A `goal` object without a title states no goal. A plan written in the previous `goal` string + `tasks` array form is malformed and draws the flat roster, so rewrite it in this form. Fix the file and reopen `/swarm`; the overview refreshes itself while open, so a rewritten plan appears without restarting Pi.
+A worker appears under the `threads` entry whose `tasks` list names it, and every other member appears under `Unassigned`. A member is one row: a `▶` cursor on the selected one, its state mark (`▶️` working, `⏸️` waiting, `🛑` stopped, `❌` killed, `⚪` spawning), its name, its state, and the summary from `tasks` when the file has one. The row carries no model or role, so `swarm(status)` stays the place to read those. A name the roster does not hold is ignored.
+
+Below the roster the overlay prints the last six board posts, one line each (`#<seq> <member>: <text>`), keeping up to two `Screenshot:` lines of a post as their own indented lines. Then comes a three-line `Preview: <member>` of the selected worker's transcript. A swarm with no posts or no transcript simply omits those blocks.
+
+Extra fields are ignored; an entry without `id` and a non-empty `goal` is skipped, and a missing `title` falls back to its `id`.
+
+If `plan.json` is missing, unreadable, or malformed JSON, or its `goal`, `tasks`, or `threads` has the wrong type, the overlay falls back to a flat roster listing every member with its name and state. An absent key defaults instead: no goal line, an empty `tasks` object, or no entries. A `goal` object without a title states no goal. A plan written in the previous `goal` string + `tasks` array form is malformed and draws the flat roster, so rewrite it in this form. Fix the file and reopen `/swarm`; the overview refreshes itself while open, so a rewritten plan appears without restarting Pi.
 
 ## `Screenshot:` lines
 

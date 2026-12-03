@@ -30,6 +30,7 @@
     "test": "node --test --test-isolation=none \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "format:check": "biome check .",
-    "format": "biome check --write ."
+    "format": "biome check --write .",
+    "preview": "pi -e ./scripts/preview-extension.ts"
   }
 }

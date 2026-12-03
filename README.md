@@ -43,8 +43,19 @@ Inside an interactive Pi session:
 alt+s             # Open the same overlay while a swarm is active
 ```
 
-In the overlay, `up`/`down` move the selection, `k` asks to kill the selected worker (`y` confirms,
-any other key cancels), `r` refreshes, and `escape` closes it.
+In the overlay, `up`/`down` move the selection, `enter` opens the selected worker's whole transcript,
+`k` asks to kill the selected worker (`y` confirms, any other key cancels), `r` refreshes,
+`PgUp`/`PgDn` scroll, and `escape` closes it. In the transcript view, `up`/`down` move one line,
+`PgUp`/`PgDn` one page, and `escape` returns to the overview. The overlay fills the terminal, and its
+footer row names these keys until a notice or kill question replaces it.
+
+The overlay is one compact page: a header with the title, live counts and newest `#seq`; the goal on
+one line; the roster grouped by the plan's outcome `threads`, one row per member with a state mark
+(`▶️` working, `⏸️` waiting, `🛑` stopped, `❌` killed, `⚪` spawning) and a `▸` cursor on the selected
+one; the last six board posts, one line each; and a three-line preview of the selected worker's
+transcript. Headings, the selected row, and each state mark are painted with the host theme, so the
+page reads with depth without spending a row on borders. The compact widget above the editor draws
+only the summary line, and the footer status carries the newest board post instead of repeating it.
 
 Board tools (`post_message`, `read_board`, `swarm_wait`) stay inactive in normal Pi sessions and activate automatically when a swarm starts.
 
@@ -67,6 +78,20 @@ Every option has a working default, so nothing has to be configured. A host or a
 - `watchdog.intervalMs` — the stall watchdog's tick interval; a positive integer, default `60000`.
 
 The file is read at each session start, so `/reload` picks up an edit. A value the SDK passes explicitly wins over the file field by field, and the SDK-only seams (the model runtime, the session factory, the watchdog's timer) never come from a file. An unknown key, a value of the wrong type, or malformed JSON is reported in the TUI and only that setting keeps its default; a missing file is not an error.
+
+## Preview the overlay
+
+`scripts/preview-extension.ts` mounts the real overlay over fake data, so the layout can be checked
+without spending a token:
+
+```sh
+npm run preview          # pi -e ./scripts/preview-extension.ts
+/swarm-preview
+```
+
+`up`/`down` select, `enter` opens a worker's transcript, `esc` walks back and then closes, and one
+fake board post arrives every few seconds so the refresh path runs too. The script reads `src/`, so
+an edit shows up on the next run without a build, and it ships with neither `dist/` nor the tarball.
 
 ## Architecture & Development
 
