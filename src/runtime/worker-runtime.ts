@@ -127,12 +127,32 @@ const wakeText = (post: BoardPost): string =>
   `#${post.seq} ${post.member} in ${post.channel}: ${post.text}`;
 
 /**
- * The role block appended to every worker session's system prompt: the name the board tools post
- * as, and the one rule that keeps a worker's turn from ending silently.
+ * The member facts a worker's role block states. A helper has to know who spawned it to report back,
+ * and every worker has to know the channels it can see and the tree it may edit, none of which its
+ * tools reveal.
  */
-export function workerSystemPrompt(name: string): string {
+export interface WorkerPromptContext {
+  name: string;
+  role: MemberRole;
+  channels: readonly string[];
+  spawner: string | null;
+  workspace: { mode: WorkspaceMode; path: string };
+}
+
+/**
+ * The role block appended to every worker session's system prompt: the name the board tools post
+ * as, the role it acts in, who spawned it, the channels it is subscribed to, its workspace, and the
+ * one rule that keeps a worker's turn from ending silently.
+ */
+export function workerSystemPrompt(context: WorkerPromptContext): string {
+  const { name, role, workspace } = context;
+  // A member added without channels is on the default channel, which is where its posts land.
+  const channels = (context.channels.length === 0 ? [MAIN_CHANNEL] : context.channels).join(", ");
   return `<swarm_worker>
-You are "${name}", a worker in a pi-swarm. Your board tools act as "${name}".
+You are "${name}", a ${role} in a pi-swarm. Your board tools act as "${name}".
+Your spawner is "${context.spawner ?? "unknown"}"; report completion and blockers to it with post_message.
+You are subscribed to channels: ${channels}.
+Your workspace is "${workspace.mode}" at ${workspace.path}.
 Call swarm_wait to park until a post mentions you instead of ending a turn that has no work left;
 a wake arrives as a board post. Use post_message and read_board to coordinate with the swarm.
 </swarm_worker>`;
@@ -329,10 +349,16 @@ export class WorkerRuntime {
     let session: AgentSession;
     try {
       session = await this.#createWorkerSession(
-        input.name,
         workspaceRecord.path,
         model,
         this.#sessionManager(workspaceRecord.path, input.forkFrom),
+        {
+          name: input.name,
+          role: input.role,
+          channels: input.channels,
+          spawner: input.caller,
+          workspace: { mode: workspaceRecord.mode, path: workspaceRecord.path },
+        },
       );
     } catch (error) {
       await this.workspace.cleanup(input.name, workspaceRecord);
@@ -501,10 +527,16 @@ export class WorkerRuntime {
       const model = this.#resolveModel(member.model);
       const cwd = member.workspaceRecord?.path ?? this.options.coordinatorCwd;
       const session = await this.#createWorkerSession(
-        name,
         cwd,
         model,
         SessionManager.open(member.sessionFile, this.sessionDir, cwd),
+        {
+          name,
+          role: member.role,
+          channels: member.channels,
+          spawner: member.spawner,
+          workspace: { mode: member.workspaceRecord?.mode ?? "inherit", path: cwd },
+        },
       );
       const live: LiveWorker = {
         session,
@@ -614,10 +646,10 @@ export class WorkerRuntime {
   }
 
   async #createWorkerSession(
-    name: string,
     cwd: string,
     model: NonNullable<ReturnType<ModelRuntime["getModel"]>>,
     sessionManager: SessionManager,
+    worker: WorkerPromptContext,
   ): Promise<AgentSession> {
     const settingsManager = SettingsManager.create(cwd, this.agentDir);
     const resourceLoader = new DefaultResourceLoader({
@@ -625,7 +657,7 @@ export class WorkerRuntime {
       agentDir: this.agentDir,
       settingsManager,
       noExtensions: this.options.workerExtensions === "none",
-      appendSystemPromptOverride: (base) => [...base, workerSystemPrompt(name)],
+      appendSystemPromptOverride: (base) => [...base, workerSystemPrompt(worker)],
     });
     const options: CreateAgentSessionOptions = {
       cwd,
@@ -638,13 +670,13 @@ export class WorkerRuntime {
       resourceLoader,
       sessionManager,
       settingsManager,
-      customTools: this.options.customTools?.(name) ?? [],
+      customTools: this.options.customTools?.(worker.name) ?? [],
     };
     // Loading the loader and creating the session are what re-enters this package in a worker's
     // own cwd; both run inside the guard so the package's factory can short-circuit there.
     const result = await runInWorkerSpawnContext(async () => {
       await resourceLoader.reload();
-      return this.createSession({ name, options });
+      return this.createSession({ name: worker.name, options });
     });
     return result.session;
   }
