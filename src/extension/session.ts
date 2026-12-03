@@ -43,7 +43,7 @@ export interface SwarmSessionOptions {
   scopedModels: () => readonly ModelRef[];
   /** The coordinator's current model ref, persisted on its roster row. */
   coordinatorModel: string | null;
-  /** The live workers one swarm may hold at once; the orchestrator's default applies when omitted. */
+  /** The live workers one swarm may hold at once; the runtime's default applies when omitted. */
   maxLiveWorkers?: number;
   /** The host's own model switch; `false` when the ref has no configured credentials. */
   setCoordinatorModel: (ref: string) => Promise<boolean>;
@@ -275,6 +275,7 @@ export class SwarmSession {
       ...(options.workerExtensions === undefined
         ? {}
         : { workerExtensions: options.workerExtensions }),
+      ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
       customTools: (name) => {
         if (orchestrator === undefined || runtime === undefined) {
           throw new Error("the worker tools were built before the orchestrator existed");
