@@ -172,12 +172,22 @@ const createContext = (
   return { ctx, uiCalls };
 };
 
+export interface ExtensionHarnessOptions {
+  /**
+   * Awaited before every worker session the harness creates, so a test can hold one creation open
+   * and land an effect inside it, such as a mention posted while a revival's reopen runs.
+   */
+  beforeCreateSession?: (request: SessionRequest) => Promise<void> | void;
+}
+
 /**
  * One extension host on a temp agent directory: the fake `ExtensionAPI` and context Pi would
  * supply, the real `ModelRuntime` over the faux provider, and the real `createAgentSession`, whose
  * sessions this records so a test can drive and inspect a worker's turn.
  */
-export async function createExtensionHarness(): Promise<ExtensionHarness> {
+export async function createExtensionHarness(
+  harnessOptions: ExtensionHarnessOptions = {},
+): Promise<ExtensionHarness> {
   const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-extension-"));
   const agentDir = path.join(base, "agent");
   const repo = path.join(base, "repo");
@@ -202,6 +212,7 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
   const sessionId = "s1";
 
   const createSession = async (request: SessionRequest): Promise<CreateAgentSessionResult> => {
+    await harnessOptions.beforeCreateSession?.(request);
     const result = await createAgentSession(request.options);
     const session = result.session;
     const name = request.name;
