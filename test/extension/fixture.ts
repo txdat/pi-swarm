@@ -83,6 +83,16 @@ interface HostState {
   sessionFile: string | undefined;
 }
 
+export interface ExtensionHarnessOptions {
+  /**
+   * Awaited inside the harness's `createSession` before it calls `createAgentSession`, so a test can
+   * read a state that exists only inside a spawn window. The instance a test reads through is
+   * created inside `start()`, so the hook reaches it through a binding the test assigns after
+   * `start()` resolves: it fires only for worker sessions created after that assignment.
+   */
+  beforeSession?: (request: SessionRequest) => Promise<void> | void;
+}
+
 export interface ExtensionHarness {
   base: string;
   agentDir: string;
@@ -177,7 +187,9 @@ const createContext = (
  * supply, the real `ModelRuntime` over the faux provider, and the real `createAgentSession`, whose
  * sessions this records so a test can drive and inspect a worker's turn.
  */
-export async function createExtensionHarness(): Promise<ExtensionHarness> {
+export async function createExtensionHarness(
+  harnessOptions: ExtensionHarnessOptions = {},
+): Promise<ExtensionHarness> {
   const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-extension-"));
   const agentDir = path.join(base, "agent");
   const repo = path.join(base, "repo");
@@ -202,6 +214,9 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
   const sessionId = "s1";
 
   const createSession = async (request: SessionRequest): Promise<CreateAgentSessionResult> => {
+    // The hook runs while the roster row still reads `spawning`: the session it is about to create
+    // is what moves that row to `working`, so a test sees the spawn window only here.
+    await harnessOptions.beforeSession?.(request);
     const result = await createAgentSession(request.options);
     const session = result.session;
     const name = request.name;
