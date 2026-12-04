@@ -135,7 +135,7 @@ const openBoard = async (
   swarmDir: string,
   members: () => readonly ReturnType<typeof boardMember>[],
   onWake: (member: string, posts: BoardPost[]) => void,
-  onPost: (post: BoardPost) => readonly string[] | undefined,
+  onPost: (post: BoardPost, deliversTo: string | undefined) => readonly string[] | undefined,
 ): Promise<BoardStore> => {
   const open = () => BoardStore.open({ swarmDir, members, onWake, onPost });
   try {
@@ -266,9 +266,16 @@ export class SwarmSession {
         if (runtime === undefined) return;
         void runtime.wake(member, posts);
       },
-      (post) => {
+      (post, deliversTo) => {
         changed();
         watchdog?.observe(post);
+        // A post its own caller hands to a member is already delivered there: the spawn dispatches
+        // its brief itself while the row still reads `spawning`. Recording that hand-over before
+        // any route below runs is what keeps the observer from reporting the brief as undelivered
+        // and from handing it to the same member a second time.
+        if (deliversTo !== undefined) {
+          delivered.set(deliversTo, Math.max(deliveredFor(deliversTo), post.seq));
+        }
         // One visibility expression for every member, as the board's own rule reads: `main` always
         // reaches a member, a monitor reaches every channel, and any other member reaches the
         // channels it was given.

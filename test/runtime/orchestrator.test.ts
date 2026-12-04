@@ -264,6 +264,7 @@ test("the session's scope narrows the models list without narrowing what a spawn
             repoRoot: null,
           },
           briefSeq: spawns.length,
+          briefWarnings: [],
         };
       },
     } as unknown as WorkerRuntime;

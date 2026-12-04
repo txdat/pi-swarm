@@ -1,0 +1,48 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { createSpawnHarness } from "./spawn-fixture.ts";
+
+const MODEL = "faux/faux-1";
+
+test("a batch add reports each brief's own receipt warnings beside its seq", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage("first done"),
+    fauxAssistantMessage("takeover done"),
+    fauxAssistantMessage("other done"),
+  ]);
+  await harness.orchestrator.add("coordinator", {
+    name: "w1",
+    brief: "work",
+    model: MODEL,
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await harness.orchestrator.kill("coordinator", "w1");
+
+  const added = await harness.orchestrator.add("coordinator", {
+    name: "pair",
+    tasks: ["take over from @w1 please and loop in @ghost", "just work"],
+    model: MODEL,
+    workspace: "inherit",
+  });
+
+  assert.deepEqual(
+    added.members.map((member) => ({
+      name: member.name,
+      briefSeq: member.briefSeq,
+      briefWarnings: member.briefWarnings,
+    })),
+    [
+      {
+        name: "pair-1",
+        briefSeq: 2,
+        briefWarnings: ["killed mention @w1", "unknown mention @ghost"],
+      },
+      { name: "pair-2", briefSeq: 3, briefWarnings: [] },
+    ],
+  );
+});
