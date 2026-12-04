@@ -1,7 +1,8 @@
 import { rename } from "node:fs/promises";
 import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { type BoardPost, BoardStore, type MemberState } from "../board/board-store.ts";
+import { type BoardPost, BoardStore } from "../board/board-store.ts";
+import { LIVE_WORKER_STATES } from "../runtime/live-workers.ts";
 import { SwarmOrchestrator } from "../runtime/orchestrator.ts";
 import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
@@ -17,9 +18,12 @@ const MAIN_CHANNEL = "main";
 const SWARM_DIR = "swarm";
 const SAFE_ID = /[^A-Za-z0-9_-]/g;
 
-/** Whether a post names `member`, the board's own `@name` or `@all` rule. */
+/**
+ * Whether a post names `member`, the board's own `@name` or `@all` rule, minus the post's author:
+ * a member is never its own addressee, so its own post never reaches it.
+ */
 const mentions = (post: BoardPost, member: string): boolean =>
-  post.mentions.includes(member) || post.mentions.includes("all");
+  post.member !== member && (post.mentions.includes(member) || post.mentions.includes("all"));
 
 /**
  * The board's channel rule, restated where the post observer applies it: a monitor sees every
@@ -78,10 +82,15 @@ const detail = (error: unknown): string => (error instanceof Error ? error.messa
 export const swarmDirFor = (agentDir: string, sessionId: string): string =>
   path.join(agentDir, SWARM_DIR, sessionId.replace(SAFE_ID, "_"));
 
+/**
+ * The board's view of one roster member. The state is the roster's own, untranslated, so a row
+ * reports the same state `swarm({ action: "status" })` reports for that member at that moment,
+ * `spawning` included; no member state is derived here.
+ */
 const boardMember = (member: RosterMember) => ({
   name: member.name,
   role: member.role,
-  state: (member.state === "spawning" ? "working" : member.state) as MemberState,
+  state: member.state,
   model: member.model,
   channels: [...member.channels],
 });
@@ -220,9 +229,11 @@ export class SwarmSession {
 
     // A worker that was live when Pi ended has no session now. Mark it stopped before the board and
     // the runtime read the roster, so a mention is what revives it, never a stale `working` row.
+    // The states healed are the ones that hold a worker slot: no session backs a row at open, so a
+    // `spawning` row left by a crash is as live as a `working` one and must free its slot too.
     for (const member of roster.members()) {
       if (member.role === COORDINATOR) continue;
-      if (member.state !== "working" && member.state !== "waiting") continue;
+      if (!LIVE_WORKER_STATES.has(member.state)) continue;
       await roster.update(member.name, { state: "stopped" });
     }
 
@@ -270,6 +281,7 @@ export class SwarmSession {
         // channels it was given.
         for (const member of roster.members()) {
           if (post.seq <= deliveredFor(member.name)) continue;
+          // A post never reaches the member that wrote it, on this route as on the board's own.
           if (!mentions(post, member.name)) continue;
           if (!visibleTo(member, post.channel)) continue;
           if (member.name !== COORDINATOR) {
@@ -288,22 +300,35 @@ export class SwarmSession {
         }
         // A directed mention nothing took is reported on this post's receipt instead of looking
         // successful. These are the mentions no route above could reach: an explicit `@<name>` on
-        // a channel that member cannot see, which is the one such case the observer can still
-        // observe. `@all` reports nobody, because a channel is the intended reach of a broadcast,
-        // and the board keeps its own `unknown mention` and `killed mention` warnings, so no name
-        // is reported twice. Nothing is reported before the runtime exists, when no member can
-        // take a post yet.
+        // a channel that member cannot see, or one posted while the member's row still reads
+        // `spawning`, which is the interval `spawn` holds it in between adding the row and
+        // dispatching the brief. `@all` reports nobody, because a channel is the intended reach of
+        // a broadcast, and the board keeps its own `unknown mention` and `killed mention`
+        // warnings, so no name is reported twice. Nothing is reported before the runtime exists,
+        // when no member can take a post yet.
         if (runtime === undefined) return undefined;
         const warnings: string[] = [];
         for (const name of post.mentions) {
           if (name === "all") continue;
+          // At or below the watermark this member already took the post, on either route.
           if (post.seq <= deliveredFor(name)) continue;
           const member = roster.get(name);
           if (member === undefined || member.state === "killed") continue;
-          if (visibleTo(member, post.channel)) continue;
-          warnings.push(
-            `mention @${name} not delivered: the post is on channel "${post.channel}", which @${name} does not see`,
-          );
+          if (!visibleTo(member, post.channel)) {
+            warnings.push(
+              `mention @${name} not delivered: the post is on channel "${post.channel}", which @${name} does not see`,
+            );
+            continue;
+          }
+          // A row that still reads `spawning` has no route: the observer skips it, and the spawn's
+          // own dispatch carries only the brief, never a concurrent mention that shares the window.
+          // The brief itself is recorded as that member's delivery before this loop runs — the spawn
+          // hands it to the member it is spawning — so only a concurrent mention warns here.
+          if (member.state === "spawning") {
+            warnings.push(
+              `mention @${name} not delivered: @${name} is still spawning and cannot take a post yet`,
+            );
+          }
         }
         return warnings.length === 0 ? undefined : warnings;
       },

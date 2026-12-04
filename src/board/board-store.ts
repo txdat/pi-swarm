@@ -1,7 +1,12 @@
 import { open as openFile, readFile } from "node:fs/promises";
 import path from "node:path";
 
-export type MemberState = "working" | "waiting" | "stopped" | "killed";
+/**
+ * The states a board row reports: the roster's own set, so the board's table and
+ * `swarm({ action: "status" })`'s cannot disagree about a member. `killed` stays in the union but
+ * never in a row, because both tables omit that state from their rows and only count it.
+ */
+export type MemberState = "spawning" | "working" | "waiting" | "stopped" | "killed";
 
 export type MemberRole = "coordinator" | "worker" | "monitor";
 
@@ -100,7 +105,140 @@ export class BoardWriteError extends Error {
 
 const MAIN_CHANNEL = "main";
 const DEFAULT_LIMIT = 20;
-const MENTION = /(?<![A-Za-z0-9_-])@([a-z0-9][a-z0-9_-]*)/g;
+
+/**
+ * A mention opens a word: it starts the text or follows whitespace. A token preceded by anything
+ * else — a quotation mark, a parenthesis, a bracket, a comma, a backslash, or the closing backtick
+ * of a code span — is not an address. No character is removed before this match, so the word start
+ * is the one the author wrote.
+ */
+const MENTION = /(?:^|(?<=\s))@([a-z0-9][a-z0-9_-]*)/g;
+
+/** The opening line of a fenced code block; the run's length is the length that must close it. */
+const FENCE = /^[ \t]*(`{3,}|~{3,})/;
+
+/** A half-open `[start, end)` range of indices into a post's raw text. */
+type QuotedRun = readonly [start: number, end: number];
+
+/** The index just past the next run of exactly `length` backticks inside `[from, to)`. */
+function closingBackticks(
+  text: string,
+  from: number,
+  to: number,
+  length: number,
+): number | undefined {
+  let index = from;
+  while (index < to) {
+    if (text[index] !== "`") {
+      index += 1;
+      continue;
+    }
+    let run = 1;
+    while (index + run < to && text[index + run] === "`") run += 1;
+    if (run === length) return index + run;
+    index += run;
+  }
+  return undefined;
+}
+
+/**
+ * The post's quoted runs as half-open index ranges into the raw text: a fenced code block, an
+ * inline code span, a double-quoted string, and a blockquote line. Nothing is removed from the
+ * text and no offset moves, so the word-start rule reads exactly what the author wrote and a run
+ * can never manufacture a word start the author did not write.
+ */
+function quotedRuns(text: string): QuotedRun[] {
+  // A fenced block and a blockquote line are line-shaped, so they are collected first and the
+  // spans and strings below are read only outside them.
+  const lineRuns: QuotedRun[] = [];
+  let fence: { char: string; length: number; start: number } | undefined;
+  let offset = 0;
+
+  for (const line of text.split("\n")) {
+    const start = offset;
+    const end = start + line.length;
+    // The line's newline belongs to no run: it keeps the next line's own word start available.
+    offset = end + 1;
+    const opening = FENCE.exec(line);
+
+    if (fence !== undefined) {
+      if (opening !== null && opening[1][0] === fence.char && opening[1].length >= fence.length) {
+        lineRuns.push([fence.start, end]);
+        fence = undefined;
+      }
+      continue;
+    }
+    if (opening !== null) {
+      fence = { char: opening[1][0], length: opening[1].length, start };
+      continue;
+    }
+    if (line.trimStart().startsWith(">")) lineRuns.push([start, end]);
+  }
+  // A fence the post never closes runs to the end, so its content can never address from inside.
+  if (fence !== undefined) lineRuns.push([fence.start, text.length]);
+
+  const plain: QuotedRun[] = [];
+  let cursor = 0;
+  for (const [start, end] of lineRuns) {
+    if (start > cursor) plain.push([cursor, start]);
+    cursor = Math.max(cursor, end);
+  }
+  if (cursor < text.length) plain.push([cursor, text.length]);
+
+  const runs: QuotedRun[] = [];
+  for (const [from, to] of plain) {
+    let index = from;
+    while (index < to) {
+      const char = text[index];
+      if (char === "`") {
+        let length = 1;
+        while (index + length < to && text[index + length] === "`") length += 1;
+        const spanEnd = closingBackticks(text, index + length, to, length);
+        // An unmatched run is literal text: it opens no span and quotes nothing.
+        if (spanEnd === undefined) {
+          index += length;
+          continue;
+        }
+        runs.push([index, spanEnd]);
+        index = spanEnd;
+        continue;
+      }
+      if (char === '"') {
+        const newline = text.indexOf("\n", index);
+        const lineEnd = newline === -1 || newline >= to ? to : newline;
+        const close = text.indexOf('"', index + 1);
+        // An unpaired quote runs to the end of its own line and never past it.
+        const end = close === -1 || close >= lineEnd ? lineEnd : close + 1;
+        runs.push([index, end]);
+        index = end;
+        continue;
+      }
+      index += 1;
+    }
+  }
+
+  return [...lineRuns, ...runs];
+}
+
+/**
+ * The names a post addresses: the `@<name>` matches the word-start pattern finds outside every
+ * quoted run. A run only drops the matches inside it, so a token right after a closing backtick or
+ * a closing quote stays inert while a token the author starts a word with still addresses. No
+ * spelling addresses from inside a run: `\@name` is how a post shows such a token on purpose
+ * without addressing it, and a post that must reach a member it also quotes writes the address
+ * outside the run. A member therefore addresses another beside a code block or a quote, never
+ * inside it.
+ */
+function addressedNames(text: string): string[] {
+  const runs = quotedRuns(text);
+  const names = new Set<string>();
+  for (const match of text.matchAll(MENTION)) {
+    const index = match.index ?? 0;
+    if (runs.some(([start, end]) => index >= start && index < end)) continue;
+    names.add(match[1]);
+  }
+  return [...names];
+}
 
 interface ParkSubscription {
   since: number;
@@ -154,7 +292,9 @@ export class BoardStore {
   }
 
   async postMessage(input: PostInput): Promise<PostReceipt> {
-    const mentions = [...new Set([...input.text.matchAll(MENTION)].map((match) => match[1]))];
+    // A post's mentions are the addresses its author made: never a quoted token, never one that does
+    // not open a word, and never the posting member itself, which is no one's addressee.
+    const mentions = addressedNames(input.text).filter((name) => name !== input.member);
     const channel = input.channel ?? MAIN_CHANNEL;
     const appended = this.#queue.then(() =>
       this.#append({
@@ -411,6 +551,9 @@ export class BoardStore {
   }
 
   #mentions(name: string, post: BoardPost): boolean {
+    // A broadcast never wakes the member that wrote it. `all` stays in the recorded mention set,
+    // because that is what every other parked member matches, so the author is excluded here.
+    if (name === post.member) return false;
     return post.mentions.includes(name) || post.mentions.includes("all");
   }
 }
