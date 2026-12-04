@@ -10,6 +10,32 @@ heading.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
+### Fixed
+
+- **A mention now reaches a live member that holds no park:** a worker that ended its turn without
+  calling `swarm_wait` stayed `waiting` with no park subscription, so a later `@name` mention reached
+  nobody while its receipt looked successful. The session's post observer now hands a post to every
+  live member it names through `WorkerRuntime.wake`, the path a parked member already used: an idle
+  worker starts a turn with the post, a member mid-turn receives it once its turn settles, and a
+  monitor that ended its tick is reachable again — each exactly once, since the board's park dispatch
+  and the observer share one per-member delivered-`seq` mark. A delivered post is recorded as that
+  member's own read, so `read_board({ status: true })` and `swarm(status)` no longer leave a
+  coordinator polling `lastPostSeq` to tell whether the mention was taken.
+- **Receipts no longer look successful for a mention that reached nobody:** a directed `@name`
+  mention on a channel the member cannot see now returns a warning naming the member and the
+  channel. A mention inside a member's spawn window, and a `stopped` member whose revival fails,
+  stay silent in the receipt and are recorded as follow-ups.
+
+### Changed
+
+- **Architecture document (CT-1):** `post_message` and `read_board` now state the hand-over, its
+  once-only relation to the park dispatch, and that a worker's or monitor's hand-over counts as its
+  read; Delivery & Failure Semantics states the new receipt warning and the failed-turn carve-out;
+  `DC-4` owns the post observer with its verification route; CT-4's flow and CT-1's sequence diagram
+  show the observer leg and both warning paths.
+
 ## [0.2.0] - 2026-12-03
 
 ### Changed
