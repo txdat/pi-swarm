@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
+import { readBoardFile, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 import {
   createExtensionHarness,
   type ExtensionHarness,
@@ -217,9 +217,15 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
   // the board has already consumed w1's park but its roster row still reads `stopped`.
   let release: () => void = () => undefined;
   let hold: Promise<void> | undefined;
+  let entered: () => void = () => undefined;
+  const enteredP = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
   const harness = await createExtensionHarness({
     beforeCreateSession: async () => {
-      if (hold !== undefined) await hold;
+      if (hold === undefined) return;
+      entered();
+      await hold;
     },
   });
   t.after(harness.cleanup);
@@ -241,16 +247,28 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
     release = resolve;
   });
   harness.respond([fauxAssistantMessage("back on it"), fauxAssistantMessage("second part done")]);
-  const reviving = await post(second, "@w1 resume the plan");
-  assert.deepEqual(reviving.warnings, []);
-  assert.equal(reviving.seq, 2);
+  // The receipt of each post waits for the reopen it was handed to, so neither is awaited before
+  // the window that holds the reopen open is released.
+  const revivingP = post(second, "@w1 resume the plan");
+  await enteredP;
   // The revival is still in flight: no session exists and the park its mention consumed is gone.
   assert.equal(harness.sessionsFor("w1").length, 1);
-  const inside = await post(second, "@w1 and then the second part");
-  assert.deepEqual(inside.warnings, []);
-  assert.equal(inside.seq, 3);
+  const insideP = post(second, "@w1 and then the second part");
+  // The second append has to reach the board inside the window, where the re-armed park hands it
+  // to this same reopen; its durable line is that proof.
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.seq === 3),
+    "the post that lands inside the revival window",
+  );
 
   release();
+  const reviving = await revivingP;
+  const inside = await insideP;
+  assert.deepEqual(reviving.warnings, []);
+  assert.equal(reviving.seq, 2);
+  assert.deepEqual(inside.warnings, []);
+  assert.equal(inside.seq, 3);
   await waitFor(
     () => harness.sessionsFor("w1").length,
     (count) => count === 2,
@@ -466,4 +484,67 @@ test("a mention the post's channel cannot reach is reported instead of looking s
   const row = await boardRow(instance, "w1");
   assert.equal(row.readSeq, 0);
   assert.equal(row.parkedOn, null);
+});
+
+test("a mention posted while a failed revival runs is reported instead of dropped", async (t) => {
+  // The same window, but the reopen throws once it is let through: both mentions were handed to a
+  // revival that could not deliver them, so both receipts must say so instead of looking delivered.
+  let fail = false;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered: () => void = () => undefined;
+  const enteredP = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const harness = await createExtensionHarness({
+    beforeCreateSession: async (request) => {
+      if (!fail || request.name !== "w1") return;
+      entered();
+      await gate;
+      throw new Error("simulated reopen failure");
+    },
+  });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const first = await harness.start();
+  await first.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "work",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await first.emit("session_shutdown", { reason: "quit" });
+  const second = await harness.start({ sessionId: harness.sessionId });
+  assert.equal((await boardRow(second, "w1")).state, "stopped");
+
+  fail = true;
+  const triggerP = post(second, "@w1 resume the plan");
+  await enteredP;
+  const insideP = post(second, "@w1 and then the second part");
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.seq === 3),
+    "the post that lands inside the failed revival window",
+  );
+  release();
+  const trigger = await triggerP;
+  const inside = await insideP;
+
+  // Every post the reopen was handed carries the failure on its own receipt, and no post takes a
+  // turn: the member stayed stopped and only its original brief was ever prompted.
+  for (const receipt of [trigger, inside]) {
+    assert.ok(
+      receipt.warnings.some((warning) => warning.includes("@w1") && /reviv|stopped/i.test(warning)),
+      `the receipt must report the failed revival, got ${JSON.stringify(receipt.warnings)}`,
+    );
+  }
+  assert.deepEqual(promptsFor(harness, "w1"), ["work"]);
+  await waitFor(
+    () => boardRow(second, "w1"),
+    (row) => row.state === "stopped",
+    "w1 to remain stopped after the failed revival",
+  );
 });
