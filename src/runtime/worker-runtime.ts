@@ -102,10 +102,18 @@ interface LiveWorker {
   disposed: boolean;
 }
 
-/** One reopen of a `stopped` member, which the receipt of the post that triggered it waits on. */
+/**
+ * One reopen of a `stopped` member. The receipt of every post handed to the reopen waits on it, so
+ * a failure is reported on each post the reopen was given, not only the one that started it.
+ */
 interface Revival {
-  /** The seq of the post whose mention started this reopen: no other post may claim its warning. */
+  /** The seq of the post whose mention started this reopen. */
   trigger: number;
+  /**
+   * Every seq this reopen was handed, including a mention that arrived while it ran: that post was
+   * not delivered either, so a failed reopen must report it instead of leaving its receipt clean.
+   */
+  witnesses: Set<number>;
   /** Resolves with the warning of a failed revival, or `null` once the member is live again. */
   outcome: Promise<string | null>;
   /** Settled, so a later mention starts a fresh reopen instead of sharing this one. */
@@ -442,9 +450,9 @@ export class WorkerRuntime {
   async wake(member: string, posts: readonly BoardPost[]): Promise<void> {
     if (this.#closed) return;
     const live = this.#live.get(member);
-    // A revival is attributed to the newest post of the wake, the one whose receipt is still open: a
-    // post a re-armed park hands over carries a receipt that returned long before it.
-    if (live === undefined || live.disposed) await this.#revive(member, posts.at(-1)?.seq ?? 0);
+    // The reopen is handed every post of this wake, so a failure is reported on each receipt that
+    // is still open and no mention that shared the reopen is left looking delivered.
+    if (live === undefined || live.disposed) await this.#revive(member, posts);
     const target = this.#live.get(member);
     if (target === undefined || target.disposed) {
       // The board drops a waiter before this handler runs, so a stopped member would never hear the
@@ -478,20 +486,27 @@ export class WorkerRuntime {
    * A member that cannot be reopened stays stopped and the member responsible for it is told, so a
    * mention never disappears silently; its board subscription is re-armed so a later mention retries
    * the revival instead of finding nobody subscribed. Concurrent mentions share the one reopen.
-   * Returns the warning of a failed reopen to the mention that started it, and `null` to a mention
-   * that only shared it: a warning stays on the post that caused it.
+   * Returns the warning of a failed reopen to every mention the reopen was handed, including one
+   * that arrived while it ran: a post that reopen could not deliver is reported, never silent.
    */
-  async #revive(name: string, trigger: number): Promise<string | null> {
+  async #revive(name: string, posts: readonly BoardPost[]): Promise<string | null> {
     if (this.#closed) return null;
+    const handed = posts.map((post) => post.seq);
     const last = this.#revivals.get(name);
     if (last !== undefined && !last.done) {
+      for (const seq of handed) last.witnesses.add(seq);
       await last.outcome;
       return null;
     }
     const member = this.roster.get(name);
     if (member === undefined || member.state !== "stopped") return null;
 
-    const revival: Revival = { trigger, outcome: this.#reopen(name, member), done: false };
+    const revival: Revival = {
+      trigger: posts.at(-1)?.seq ?? 0,
+      witnesses: new Set(handed),
+      outcome: this.#reopen(name, member),
+      done: false,
+    };
     this.#revivals.set(name, revival);
     try {
       return await revival.outcome;
@@ -501,12 +516,15 @@ export class WorkerRuntime {
   }
 
   /**
-   * The warnings of the revivals `seq` triggered, each awaited at most for its own reopen. A revival
-   * outlives the post that started it, so its outcome is collected here instead of being returned
-   * through the board's synchronous wake.
+   * The warnings of the revivals `seq` was handed to, each awaited at most for its own reopen. A
+   * revival outlives the post that started it, so its outcome is collected here instead of being
+   * returned through the board's synchronous wake; a mention that landed while it ran is a witness,
+   * so a failed reopen reports on that post too.
    */
   async #revivalWarnings(seq: number): Promise<string[]> {
-    const triggered = [...this.#revivals.values()].filter((revival) => revival.trigger === seq);
+    const triggered = [...this.#revivals.values()].filter(
+      (revival) => revival.trigger === seq || revival.witnesses.has(seq),
+    );
     const warnings: string[] = [];
     for (const revival of triggered) {
       const warning = await revival.outcome;
