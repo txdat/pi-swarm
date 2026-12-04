@@ -1,7 +1,12 @@
 import { open as openFile, readFile } from "node:fs/promises";
 import path from "node:path";
 
-export type MemberState = "working" | "waiting" | "stopped" | "killed";
+/**
+ * The states a board row reports: the roster's own set, so the board's table and
+ * `swarm({ action: "status" })`'s cannot disagree about a member. `killed` stays in the union but
+ * never in a row, because both tables omit that state from their rows and only count it.
+ */
+export type MemberState = "spawning" | "working" | "waiting" | "stopped" | "killed";
 
 export type MemberRole = "coordinator" | "worker" | "monitor";
 

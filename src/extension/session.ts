@@ -1,7 +1,7 @@
 import { rename } from "node:fs/promises";
 import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { type BoardPost, BoardStore, type MemberState } from "../board/board-store.ts";
+import { type BoardPost, BoardStore } from "../board/board-store.ts";
 import { SwarmOrchestrator } from "../runtime/orchestrator.ts";
 import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
@@ -78,10 +78,15 @@ const detail = (error: unknown): string => (error instanceof Error ? error.messa
 export const swarmDirFor = (agentDir: string, sessionId: string): string =>
   path.join(agentDir, SWARM_DIR, sessionId.replace(SAFE_ID, "_"));
 
+/**
+ * The board's view of one roster member. The state is the roster's own, untranslated, so a row
+ * reports the same state `swarm({ action: "status" })` reports for that member at that moment,
+ * `spawning` included; no member state is derived here.
+ */
 const boardMember = (member: RosterMember) => ({
   name: member.name,
   role: member.role,
-  state: (member.state === "spawning" ? "working" : member.state) as MemberState,
+  state: member.state,
   model: member.model,
   channels: [...member.channels],
 });
