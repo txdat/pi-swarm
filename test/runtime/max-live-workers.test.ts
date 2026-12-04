@@ -58,6 +58,7 @@ async function openCapSwarm(maxLiveWorkers?: number): Promise<CapSwarm> {
           repoRoot: null,
         },
         briefSeq: spawns.length,
+        briefWarnings: [],
       };
     },
   } as unknown as WorkerRuntime;
