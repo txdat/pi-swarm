@@ -82,6 +82,13 @@ export interface SpawnedWorker {
    * reading the board back.
    */
   briefSeq: number;
+  /**
+   * The warnings the brief's own `post_message` receipt carried, verbatim and in the receipt's
+   * order: the board's unresolved mentions first, then whatever its post observer appended. A post
+   * is already durable when its warnings exist, so the receipt is the only route that reports them;
+   * naming them `briefWarnings` keeps them apart from a warning about the spawn itself.
+   */
+  briefWarnings: string[];
 }
 
 export interface KilledWorker {
@@ -345,6 +352,7 @@ export class WorkerRuntime {
       sessionFile: session.sessionFile ?? null,
       workspaceRecord,
       briefSeq: receipt.seq,
+      briefWarnings: [...receipt.warnings],
     };
   }
 
