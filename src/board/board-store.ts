@@ -53,6 +53,12 @@ export interface PostInput {
   member: string;
   text: string;
   channel?: string;
+  /**
+   * A member this post is handed to by the caller that writes it, so no park takes it and no route
+   * reports it as undelivered. The spawn's brief is the one such post: the spawn dispatches it to
+   * the member's session itself while the member's row still reads `spawning`.
+   */
+  deliversTo?: string;
 }
 
 export interface ReadBoardInput {
@@ -78,9 +84,11 @@ export interface BoardStoreOptions {
    * One call per durable append, after the member wakes for that post are dispatched. A throw is
    * reported as a warning on the receipt: the post is already durable, so an observer can never
    * turn it into a failed post. A returned list is appended to the receipt's warnings, so an
-   * observer can report a post it could not route as that post's own receipt says so.
+   * observer can report a post it could not route as that post's own receipt says so. `deliversTo`
+   * is the member the poster handed the post to, when it named one, so the observer records that
+   * hand-over before it decides whether any route still has to take the post.
    */
-  onPost?: (post: BoardPost) => readonly string[] | undefined;
+  onPost?: (post: BoardPost, deliversTo: string | undefined) => readonly string[] | undefined;
 }
 
 export class BoardWriteError extends Error {
@@ -114,7 +122,9 @@ export class BoardStore {
   private readonly boardFile: string;
   private readonly members: () => readonly BoardMember[];
   private readonly onWake: ((member: string, posts: BoardPost[]) => void) | undefined;
-  private readonly onPost: ((post: BoardPost) => readonly string[] | undefined) | undefined;
+  private readonly onPost:
+    | ((post: BoardPost, deliversTo: string | undefined) => readonly string[] | undefined)
+    | undefined;
 
   #posts: BoardPost[] = [];
   #nextSeq = 1;
@@ -147,7 +157,13 @@ export class BoardStore {
     const mentions = [...new Set([...input.text.matchAll(MENTION)].map((match) => match[1]))];
     const channel = input.channel ?? MAIN_CHANNEL;
     const appended = this.#queue.then(() =>
-      this.#append({ member: input.member, text: input.text, channel, mentions }),
+      this.#append({
+        member: input.member,
+        text: input.text,
+        channel,
+        mentions,
+        ...(input.deliversTo === undefined ? {} : { deliversTo: input.deliversTo }),
+      }),
     );
     this.#queue = appended.then(
       () => undefined,
@@ -260,6 +276,8 @@ export class BoardStore {
     text: string;
     channel: string;
     mentions: string[];
+    /** The member the caller hands this post to, which is then no delivery route's to take. */
+    deliversTo?: string;
   }): Promise<PostReceipt> {
     // The seq is assigned only after the line is flushed to disk, so a failed append consumes no
     // seq and wakes nobody, and no waiter can observe a post that is not yet durable.
@@ -279,13 +297,13 @@ export class BoardStore {
     this.#lastPostTs.set(post.member, post.ts);
 
     const warnings = this.#unresolvedMentions(post.mentions);
-    this.#dispatch(post, warnings);
+    this.#dispatch(post, warnings, draft.deliversTo);
     // Observers run after the member wakes for the same post, so a member woken by it is already
     // busy when an observer asks for a turn, and never after a post that is not on disk. An
     // observer reports a post it could not route by returning warnings, which join the board's own
     // and are never a reason to fail a post that is already durable.
     try {
-      const reported = this.onPost?.(post);
+      const reported = this.onPost?.(post, draft.deliversTo);
       if (reported !== undefined) warnings.push(...reported);
     } catch (error) {
       warnings.push(`post observer failed: ${detail(error)}`);
@@ -324,8 +342,10 @@ export class BoardStore {
     return warnings;
   }
 
-  #dispatch(post: BoardPost, warnings: string[]): void {
+  #dispatch(post: BoardPost, warnings: string[], deliversTo?: string): void {
     for (const [name, subscription] of [...this.#waits]) {
+      // The poster's own hand-over is the delivery of this post to that member: no park takes it.
+      if (name === deliversTo) continue;
       if (post.seq <= subscription.since) continue;
       if (!this.#visibleTo(name, post.channel)) continue;
       if (subscription.mentionsOnly && !this.#mentions(name, post)) continue;

@@ -33,12 +33,9 @@ test("the swarm(add) tool result carries the brief's warnings", async (t) => {
 
   assert.equal(added.members[0]?.name, "w2");
   assert.equal(added.members[0]?.briefSeq, 2);
-  assert.deepEqual(
-    (added.members[0]?.briefWarnings ?? []).filter((warning) =>
-      warning.startsWith("killed mention"),
-    ),
-    ["killed mention @w1"],
-  );
+  // The brief is handed to w2 by the spawn itself, so its own mention is never reported as
+  // undelivered; only the mention of the killed member is a warning that has to reach the caller.
+  assert.deepEqual(added.members[0]?.briefWarnings, ["killed mention @w1"]);
   assert.deepEqual(
     (harness.prompts.get("w2") ?? []).map((entry) => entry.text),
     ["take over from @w1 please"],

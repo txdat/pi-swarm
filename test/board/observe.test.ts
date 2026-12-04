@@ -44,6 +44,34 @@ test("a post notifies its observer once, after the post is durable", async (t) =
   );
 });
 
+test("a post its caller hands to a member is not dispatched, and the observer learns the target", async (t) => {
+  const fixture = await createBoardFixture({ members: [coordinator(), member("w1")] });
+  t.after(fixture.cleanup);
+  const observed: [number, string | undefined][] = [];
+  const store = await fixture.open({
+    onPost: (post, deliversTo) => {
+      observed.push([post.seq, deliversTo]);
+    },
+  });
+  t.after(() => store.close());
+
+  store.wait({ member: "w1", since: 0 });
+  const receipt = await store.postMessage({
+    member: "coordinator",
+    text: "@w1 the brief",
+    deliversTo: "w1",
+  });
+
+  // The caller owns this delivery, so the member's park is neither consumed nor woken.
+  assert.deepEqual(fixture.wakes, []);
+  assert.deepEqual(observed, [[1, "w1"]]);
+  assert.deepEqual(store.wait({ member: "w1", since: receipt.seq }), {
+    status: "parked",
+    since: receipt.seq,
+    mentionsOnly: true,
+  });
+});
+
 test("an observer that throws leaves the post durable and reports a warning", async (t) => {
   const swarmDir = await mkdtemp(path.join(tmpdir(), "pi-swarm-observe-"));
   t.after(() => rm(swarmDir, { recursive: true, force: true }));

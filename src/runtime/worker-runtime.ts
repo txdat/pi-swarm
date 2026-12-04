@@ -331,6 +331,9 @@ export class WorkerRuntime {
       member: input.caller,
       text: `@${input.name} ${input.brief}`.trimEnd(),
       channel,
+      // The spawn's own `#dispatch` below is the brief's delivery, so the post observer must record
+      // that hand-over instead of reporting the mention as one no route took.
+      deliversTo: input.name,
     });
     await this.roster
       .update(input.caller, { lastPostSeq: receipt.seq } satisfies RosterPatch)
