@@ -1,0 +1,393 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
+import {
+  createExtensionHarness,
+  type ExtensionHarness,
+  type ExtensionInstance,
+  toolResult,
+} from "./fixture.ts";
+
+interface RosterRow {
+  name: string;
+  state: string;
+  role: string;
+  parkedOn: number | null;
+  readSeq: number;
+  channels: string[];
+}
+
+interface Receipt {
+  seq: number;
+  mentions: string[];
+  warnings: string[];
+}
+
+/** The prompts one member's sessions were dispatched, in dispatch order. */
+const promptsFor = (harness: ExtensionHarness, name: string): string[] =>
+  (harness.prompts.get(name) ?? []).map((entry) => entry.text);
+
+/** One member's status row, as `read_board({ status: true })` reports it. */
+const boardRow = async (instance: ExtensionInstance, name: string): Promise<RosterRow> => {
+  const view = toolResult<{ kind: "roster"; members: RosterRow[]; killedCount: number }>(
+    await instance.call("read_board", { status: true }),
+  );
+  const row = view.members.find((entry) => entry.name === name);
+  if (row === undefined) throw new Error(`no roster row for "${name}"`);
+  return row;
+};
+
+/** How many times `needle` appears across a transcript's texts of one role. */
+const countIn = (texts: readonly string[], needle: string): number =>
+  texts.reduce((total, text) => total + text.split(needle).length - 1, 0);
+
+const idleRow = (instance: ExtensionInstance, name: string): Promise<RosterRow> =>
+  waitFor(
+    () => boardRow(instance, name),
+    (row) => row.state === "waiting" && row.parkedOn === null,
+    `the idle row of "${name}"`,
+  );
+
+const post = async (
+  instance: ExtensionInstance,
+  text: string,
+  channel?: string,
+): Promise<Receipt> =>
+  toolResult<Receipt>(
+    await instance.call("post_message", channel === undefined ? { text } : { text, channel }),
+  );
+
+test("a mention wakes a live worker that ended its turn without parking", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("first job done")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "do the first job",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+
+  const idle = await idleRow(instance, "w1");
+  assert.equal(idle.readSeq, 0);
+  assert.deepEqual(promptsFor(harness, "w1"), ["do the first job"]);
+
+  harness.respond([fauxAssistantMessage("second job done")]);
+  const receipt = await post(instance, "@w1 do the second job");
+
+  assert.deepEqual(receipt.warnings, []);
+  await waitFor(
+    () => promptsFor(harness, "w1").length,
+    (count) => count === 2,
+    "the wake prompt of the idle worker",
+  );
+  assert.deepEqual(promptsFor(harness, "w1"), [
+    "do the first job",
+    "#2 coordinator in main: @w1 do the second job",
+  ]);
+  await harness.sessionFor("w1").waitForIdle();
+
+  const session = harness.sessionFor("w1");
+  assert.equal(countIn(transcriptText(session, "user"), "do the second job"), 1);
+  const taken = await waitFor(
+    () => boardRow(instance, "w1"),
+    (row) => row.state === "waiting" && row.readSeq >= 2,
+    "the delivered row of the woken worker",
+  );
+  assert.equal(taken.parkedOn, null);
+});
+
+test("a parked worker is woken exactly once by a mention and the post counts as read", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
+    fauxAssistantMessage("parked"),
+  ]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "wait for work",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+
+  const parked = await waitFor(
+    () => boardRow(instance, "w1"),
+    (row) => row.state === "waiting" && row.parkedOn !== null,
+    "the park of the waiting worker",
+  );
+  assert.ok(parked.parkedOn !== null);
+  assert.equal(promptsFor(harness, "w1").length, 1);
+
+  harness.respond([fauxAssistantMessage("continued")]);
+  const receipt = await post(instance, "@w1 continue after the park");
+
+  assert.deepEqual(receipt.warnings, []);
+  await waitFor(
+    () => promptsFor(harness, "w1").length,
+    (count) => count === 2,
+    "the single wake of the parked worker",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+  // The turn the wake started settles back to `waiting` with nothing queued, so a hand-over the
+  // board's dispatch already made cannot still be sitting in `pending` for a second prompt.
+  await waitFor(
+    () => boardRow(instance, "w1"),
+    (entry) => entry.state === "waiting",
+    "the settle of the woken worker",
+  );
+  assert.equal(promptsFor(harness, "w1").length, 2);
+
+  const row = await waitFor(
+    () => boardRow(instance, "w1"),
+    (entry) => entry.readSeq >= 2 && entry.parkedOn === null,
+    "the delivered row of the parked worker",
+  );
+  assert.ok(row.readSeq >= 2);
+});
+
+test("a mention posted while the worker is mid-turn is taken at once and delivered once at settle", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start();
+  let midTurn: { state: string; readSeq: number } | undefined;
+  harness.respond([
+    async () => {
+      const receipt = await post(instance, "@w1 a note while you work");
+      assert.deepEqual(receipt.warnings, []);
+      assert.equal(receipt.seq, 2);
+      // The brief's turn has not settled, so this row is the one moment that tells a delivery
+      // recorded at hand-over from one recorded only when the prompt is issued.
+      const row = await boardRow(instance, "w1");
+      midTurn = { state: row.state, readSeq: row.readSeq };
+      return fauxAssistantMessage("brief done");
+    },
+    fauxAssistantMessage("note taken"),
+  ]);
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "do the first job",
+    model: harness.modelRef,
+  });
+  const seen = await waitFor(
+    () => midTurn,
+    (value) => value !== undefined,
+    "the post landing while the brief's turn runs",
+  );
+  assert.equal(seen?.state, "working");
+  assert.ok(
+    (seen?.readSeq ?? 0) >= 2,
+    `the mid-turn row must already report the post as taken, got readSeq ${seen?.readSeq}`,
+  );
+  await harness.sessionFor("w1").waitForIdle();
+
+  await waitFor(
+    () => promptsFor(harness, "w1").length,
+    (count) => count === 2,
+    "the settled delivery of the mid-turn post",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+
+  assert.deepEqual(promptsFor(harness, "w1"), [
+    "do the first job",
+    "#2 coordinator in main: @w1 a note while you work",
+  ]);
+  const session = harness.sessionFor("w1");
+  assert.equal(countIn(transcriptText(session, "user"), "a note while you work"), 1);
+  const row = await waitFor(
+    () => boardRow(instance, "w1"),
+    (entry) => entry.state === "waiting" && entry.readSeq >= 2,
+    "the delivered row after the settle",
+  );
+  assert.deepEqual(promptsFor(harness, "w1"), [
+    "do the first job",
+    "#2 coordinator in main: @w1 a note while you work",
+  ]);
+  assert.equal(row.parkedOn, null);
+});
+
+test("an @all post wakes each live member that can see its channel, once", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("first done"), fauxAssistantMessage("second done")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "first",
+    model: harness.modelRef,
+  });
+  await instance.call("swarm", {
+    action: "add",
+    name: "w2",
+    brief: "second",
+    channels: ["main", "side"],
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await harness.sessionFor("w2").waitForIdle();
+
+  const first = await idleRow(instance, "w1");
+  const second = await idleRow(instance, "w2");
+  assert.equal(first.readSeq, 0);
+  assert.equal(second.readSeq, 0);
+  assert.deepEqual(promptsFor(harness, "w1"), ["first"]);
+  assert.deepEqual(promptsFor(harness, "w2"), ["second"]);
+
+  harness.respond([fauxAssistantMessage("looked")]);
+  const receipt = await post(instance, "@all take a look", "side");
+
+  assert.deepEqual(receipt.warnings, []);
+  await waitFor(
+    () => promptsFor(harness, "w2").length,
+    (count) => count === 2,
+    "the broadcast prompt of the visible member",
+  );
+  assert.deepEqual(promptsFor(harness, "w1"), ["first"]);
+  assert.deepEqual(promptsFor(harness, "w2"), [
+    "second",
+    "#3 coordinator in side: @all take a look",
+  ]);
+  await harness.sessionFor("w2").waitForIdle();
+
+  const woken = await waitFor(
+    () => boardRow(instance, "w2"),
+    (row) => row.readSeq >= 3,
+    "the delivered row of the visible member",
+  );
+  assert.ok(woken.readSeq >= 3);
+  assert.equal((await boardRow(instance, "w1")).readSeq, 0);
+});
+
+test("a mention of a killed member still warns and wakes the live member beside it", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("first done"), fauxAssistantMessage("second done")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "first",
+    model: harness.modelRef,
+  });
+  await instance.call("swarm", {
+    action: "add",
+    name: "w2",
+    brief: "second",
+    model: harness.modelRef,
+  });
+  await instance.call("swarm", { action: "kill", name: "w2" });
+  await harness.sessionFor("w1").waitForIdle();
+
+  const idle = await idleRow(instance, "w1");
+  assert.equal(promptsFor(harness, "w2").length, 1);
+
+  harness.respond([fauxAssistantMessage("continued")]);
+  const receipt = await post(instance, "@w1 @w2 please continue");
+
+  assert.deepEqual(receipt.warnings, ["killed mention @w2"]);
+  await waitFor(
+    () => promptsFor(harness, "w1").length,
+    (count) => count === 2,
+    "the wake of the live member beside the killed one",
+  );
+  assert.deepEqual(promptsFor(harness, "w1"), [
+    "first",
+    "#3 coordinator in main: @w1 @w2 please continue",
+  ]);
+  assert.equal(promptsFor(harness, "w2").length, 1);
+  await harness.sessionFor("w1").waitForIdle();
+
+  const row = await waitFor(
+    () => boardRow(instance, "w1"),
+    (entry) => entry.readSeq >= 3,
+    "the delivered row beside the killed member",
+  );
+  assert.ok(row.readSeq >= 3);
+  const view = toolResult<{ kind: "roster"; members: RosterRow[]; killedCount: number }>(
+    await instance.call("read_board", { status: true }),
+  );
+  assert.equal(view.killedCount, 1);
+  assert.equal(
+    view.members.some((entry) => entry.name === "w2"),
+    false,
+  );
+  assert.equal(idle.readSeq, 0);
+});
+
+test("a mention wakes a monitor that ended its tick without parking", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("tick done")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "mon",
+    brief: "watch the swarm",
+    role: "monitor",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("mon").waitForIdle();
+
+  const idle = await idleRow(instance, "mon");
+  assert.equal(idle.readSeq, 0);
+  assert.deepEqual(promptsFor(harness, "mon"), ["watch the swarm"]);
+
+  harness.respond([fauxAssistantMessage("watching")]);
+  const receipt = await post(instance, "@mon resume the watch");
+
+  assert.deepEqual(receipt.warnings, []);
+  await waitFor(
+    () => promptsFor(harness, "mon").length,
+    (count) => count === 2,
+    "the wake prompt of the idle monitor",
+  );
+  assert.deepEqual(promptsFor(harness, "mon"), [
+    "watch the swarm",
+    "#2 coordinator in main: @mon resume the watch",
+  ]);
+  await harness.sessionFor("mon").waitForIdle();
+
+  const row = await waitFor(
+    () => boardRow(instance, "mon"),
+    (entry) => entry.state === "waiting" && entry.readSeq >= 2,
+    "the delivered row of the woken monitor",
+  );
+  assert.equal(row.parkedOn, null);
+  assert.equal(promptsFor(harness, "mon").length, 2);
+});
+
+test("a mention the post's channel cannot reach is reported instead of looking successful", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("first job done")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "do the first job",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+
+  const idle = await idleRow(instance, "w1");
+  assert.equal(idle.readSeq, 0);
+  assert.deepEqual(promptsFor(harness, "w1"), ["do the first job"]);
+
+  const receipt = await post(instance, "@w1 secret", "side");
+
+  assert.deepEqual(receipt.warnings, [
+    'mention @w1 not delivered: the post is on channel "side", which @w1 does not see',
+  ]);
+  assert.equal(receipt.seq, 2);
+  assert.deepEqual(promptsFor(harness, "w1"), ["do the first job"]);
+  const row = await boardRow(instance, "w1");
+  assert.equal(row.readSeq, 0);
+  assert.equal(row.parkedOn, null);
+});

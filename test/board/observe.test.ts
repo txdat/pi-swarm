@@ -17,14 +17,15 @@ test("a post notifies its observer once, after the post is durable", async (t) =
     onDisk: number[];
   }[] = [];
   const store = await fixture.open({
-    onPost: (post) =>
+    onPost: (post) => {
       observed.push({
         seq: post.seq,
         member: post.member,
         channel: post.channel,
         text: post.text,
         onDisk: readLinesSync(fixture.boardFile).map((line) => line.seq),
-      }),
+      });
+    },
   });
   t.after(() => store.close());
 

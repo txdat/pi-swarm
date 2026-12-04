@@ -77,9 +77,10 @@ export interface BoardStoreOptions {
   /**
    * One call per durable append, after the member wakes for that post are dispatched. A throw is
    * reported as a warning on the receipt: the post is already durable, so an observer can never
-   * turn it into a failed post.
+   * turn it into a failed post. A returned list is appended to the receipt's warnings, so an
+   * observer can report a post it could not route as that post's own receipt says so.
    */
-  onPost?: (post: BoardPost) => void;
+  onPost?: (post: BoardPost) => readonly string[] | undefined;
 }
 
 export class BoardWriteError extends Error {
@@ -113,7 +114,7 @@ export class BoardStore {
   private readonly boardFile: string;
   private readonly members: () => readonly BoardMember[];
   private readonly onWake: ((member: string, posts: BoardPost[]) => void) | undefined;
-  private readonly onPost: ((post: BoardPost) => void) | undefined;
+  private readonly onPost: ((post: BoardPost) => readonly string[] | undefined) | undefined;
 
   #posts: BoardPost[] = [];
   #nextSeq = 1;
@@ -280,9 +281,12 @@ export class BoardStore {
     const warnings = this.#unresolvedMentions(post.mentions);
     this.#dispatch(post, warnings);
     // Observers run after the member wakes for the same post, so a member woken by it is already
-    // busy when an observer asks for a turn, and never after a post that is not on disk.
+    // busy when an observer asks for a turn, and never after a post that is not on disk. An
+    // observer reports a post it could not route by returning warnings, which join the board's own
+    // and are never a reason to fail a post that is already durable.
     try {
-      this.onPost?.(post);
+      const reported = this.onPost?.(post);
+      if (reported !== undefined) warnings.push(...reported);
     } catch (error) {
       warnings.push(`post observer failed: ${detail(error)}`);
     }
