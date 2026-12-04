@@ -98,6 +98,12 @@ test("a mention that lands inside a member's spawn window is reported, not silen
   );
   // Either way the brief keeps its single delivery and is never queued behind the mention.
   assert.equal(promptsFor(harness, "w3").filter((text) => text === "start the new job").length, 1);
-  const w3 = (await rows(instance)).find((row) => row.name === "w3");
+  // The settle that writes `waiting` is a fire-and-forget roster update, so it lands just after the
+  // SDK reports the session idle; the read polls the way the rest of the extension tests do.
+  const w3 = await waitFor(
+    async () => (await rows(instance)).find((row) => row.name === "w3"),
+    (row) => row?.state === "waiting",
+    "w3 to read waiting",
+  );
   assert.equal(w3?.state, "waiting");
 });
