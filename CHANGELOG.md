@@ -10,6 +10,8 @@ heading.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
 ### Changed
 
 - **The `/swarm` roster row now carries each member's model:** the row reads `cursor · state mark ·
