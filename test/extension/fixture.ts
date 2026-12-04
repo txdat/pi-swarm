@@ -86,9 +86,10 @@ interface HostState {
 export interface ExtensionHarnessOptions {
   /**
    * Awaited inside the harness's `createSession` before it calls `createAgentSession`, so a test can
-   * read a state that exists only inside a spawn window. The instance a test reads through is
-   * created inside `start()`, so the hook reaches it through a binding the test assigns after
-   * `start()` resolves: it fires only for worker sessions created after that assignment.
+   * hold one creation open or read a state that exists only inside it, such as a spawn window. The
+   * instance a test reads through is created inside `start()`, so the hook reaches it through a
+   * binding the test assigns after `start()` resolves: it fires only for worker sessions created
+   * after that assignment.
    */
   beforeSession?: (request: SessionRequest) => Promise<void> | void;
 }
