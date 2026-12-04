@@ -132,13 +132,13 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
 
   const board = await BoardStore.open({
     swarmDir,
-    // The board's member view predates the roster's `spawning` state; a tentative row reads as
-    // `working` until its session exists, which is the truth the board needs for its warnings.
+    // The board reports the roster state as it is, `spawning` included, so its table and
+    // `swarm({ action: "status" })`'s cannot disagree about a member.
     members: () =>
       roster.members().map((member) => ({
         name: member.name,
         role: member.role,
-        state: member.state === "spawning" ? "working" : member.state,
+        state: member.state,
         model: member.model,
         channels: [...member.channels],
       })),

@@ -32,7 +32,7 @@ const rows = async (instance: ExtensionInstance): Promise<RosterRow[]> => {
   return view.members;
 };
 
-/** The roster's own state, which `read_board` does not report: it maps `spawning` to `working`. */
+/** The roster's own state as `swarm({ action: "status" })` reports it. */
 const statusRow = async (
   instance: ExtensionInstance,
   name: string,
@@ -44,17 +44,13 @@ const statusRow = async (
 };
 
 test("a mention that lands inside a member's spawn window is reported, not silently accepted", async (t) => {
-  const harness = await createExtensionHarness();
-  t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("holding"), fauxAssistantMessage("new job taken")]);
-
   // The post lands while the new worker's session is being created, which is the interval in which
   // `spawn` has added the roster row (`spawning`) but has not made it `working`: the brief is posted
   // inside it, so a concurrent mention has no route and its receipt is the only place it can report.
   let concurrent: Receipt | undefined;
   let stateInWindow: string | undefined;
   let instance: ExtensionInstance | undefined;
-  const started = await harness.start({
+  const harness = await createExtensionHarness({
     beforeSession: async (request) => {
       if (concurrent !== undefined || request.name !== "w3" || instance === undefined) return;
       stateInWindow = (await statusRow(instance, "w3"))?.state;
@@ -63,6 +59,10 @@ test("a mention that lands inside a member's spawn window is reported, not silen
       );
     },
   });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("holding"), fauxAssistantMessage("new job taken")]);
+
+  const started = await harness.start();
   instance = started;
 
   await instance.call("swarm", {
