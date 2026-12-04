@@ -112,6 +112,11 @@ export interface ExtensionHarness {
     watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
     /** The live-worker cap the host configures; omitted keeps the extension's default. */
     maxLiveWorkers?: number;
+    /**
+     * Runs inside every session creation, which for a spawn is the interval where the member's
+     * roster row still reads `spawning`; a test uses it to land a post in that window.
+     */
+    beforeSession?: (request: SessionRequest) => void | Promise<void>;
   }) => Promise<ExtensionInstance>;
   sessionsFor: (name: string) => AgentSession[];
   sessionFor: (name: string) => AgentSession;
@@ -201,7 +206,10 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
   const instances: ExtensionInstance[] = [];
   const sessionId = "s1";
 
+  let beforeSession: ((request: SessionRequest) => void | Promise<void>) | undefined;
+
   const createSession = async (request: SessionRequest): Promise<CreateAgentSessionResult> => {
+    await beforeSession?.(request);
     const result = await createAgentSession(request.options);
     const session = result.session;
     const name = request.name;
@@ -235,8 +243,10 @@ export async function createExtensionHarness(): Promise<ExtensionHarness> {
       scopedModels?: readonly Model<string>[];
       watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
       maxLiveWorkers?: number;
+      beforeSession?: (request: SessionRequest) => void | Promise<void>;
     } = {},
   ): Promise<ExtensionInstance> => {
+    beforeSession = startOptions.beforeSession;
     const pi: FakePi = {
       active: ["read"],
       tools: new Map(),
