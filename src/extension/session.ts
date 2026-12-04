@@ -2,6 +2,7 @@ import { rename } from "node:fs/promises";
 import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore } from "../board/board-store.ts";
+import { LIVE_WORKER_STATES } from "../runtime/live-workers.ts";
 import { SwarmOrchestrator } from "../runtime/orchestrator.ts";
 import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
@@ -228,9 +229,11 @@ export class SwarmSession {
 
     // A worker that was live when Pi ended has no session now. Mark it stopped before the board and
     // the runtime read the roster, so a mention is what revives it, never a stale `working` row.
+    // The states healed are the ones that hold a worker slot: no session backs a row at open, so a
+    // `spawning` row left by a crash is as live as a `working` one and must free its slot too.
     for (const member of roster.members()) {
       if (member.role === COORDINATOR) continue;
-      if (member.state !== "working" && member.state !== "waiting") continue;
+      if (!LIVE_WORKER_STATES.has(member.state)) continue;
       await roster.update(member.name, { state: "stopped" });
     }
 
