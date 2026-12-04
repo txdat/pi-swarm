@@ -281,22 +281,33 @@ export class SwarmSession {
         }
         // A directed mention nothing took is reported on this post's receipt instead of looking
         // successful. These are the mentions no route above could reach: an explicit `@<name>` on
-        // a channel that member cannot see, which is the one such case the observer can still
-        // observe. `@all` reports nobody, because a channel is the intended reach of a broadcast,
-        // and the board keeps its own `unknown mention` and `killed mention` warnings, so no name
-        // is reported twice. Nothing is reported before the runtime exists, when no member can
-        // take a post yet.
+        // a channel that member cannot see, or one posted while the member's row still reads
+        // `spawning`, which is the interval `spawn` holds it in between adding the row and
+        // dispatching the brief. `@all` reports nobody, because a channel is the intended reach of
+        // a broadcast, and the board keeps its own `unknown mention` and `killed mention`
+        // warnings, so no name is reported twice. Nothing is reported before the runtime exists,
+        // when no member can take a post yet.
         if (runtime === undefined) return undefined;
         const warnings: string[] = [];
         for (const name of post.mentions) {
           if (name === "all") continue;
+          // At or below the watermark this member already took the post, on either route.
           if (post.seq <= deliveredFor(name)) continue;
           const member = roster.get(name);
           if (member === undefined || member.state === "killed") continue;
-          if (visibleTo(member, post.channel)) continue;
-          warnings.push(
-            `mention @${name} not delivered: the post is on channel "${post.channel}", which @${name} does not see`,
-          );
+          if (!visibleTo(member, post.channel)) {
+            warnings.push(
+              `mention @${name} not delivered: the post is on channel "${post.channel}", which @${name} does not see`,
+            );
+            continue;
+          }
+          // A row that still reads `spawning` has no route: the observer skips it, and the spawn's
+          // own dispatch carries only the brief, never a concurrent mention that shares the window.
+          if (member.state === "spawning") {
+            warnings.push(
+              `mention @${name} not delivered: @${name} is still spawning and cannot take a post yet`,
+            );
+          }
         }
         return warnings.length === 0 ? undefined : warnings;
       },
