@@ -17,9 +17,12 @@ const MAIN_CHANNEL = "main";
 const SWARM_DIR = "swarm";
 const SAFE_ID = /[^A-Za-z0-9_-]/g;
 
-/** Whether a post names `member`, the board's own `@name` or `@all` rule. */
+/**
+ * Whether a post names `member`, the board's own `@name` or `@all` rule, minus the post's author:
+ * a member is never its own addressee, so its own post never reaches it.
+ */
 const mentions = (post: BoardPost, member: string): boolean =>
-  post.mentions.includes(member) || post.mentions.includes("all");
+  post.member !== member && (post.mentions.includes(member) || post.mentions.includes("all"));
 
 /**
  * The board's channel rule, restated where the post observer applies it: a monitor sees every
@@ -263,6 +266,7 @@ export class SwarmSession {
         // channels it was given.
         for (const member of roster.members()) {
           if (post.seq <= deliveredFor(member.name)) continue;
+          // A post never reaches the member that wrote it, on this route as on the board's own.
           if (!mentions(post, member.name)) continue;
           if (!visibleTo(member, post.channel)) continue;
           if (member.name !== COORDINATOR) {
