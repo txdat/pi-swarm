@@ -10,6 +10,17 @@ heading.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
+### Changed
+
+- **The `/swarm` roster row now carries each member's model:** the row reads `cursor · state mark ·
+  name · model · state`, then the plan's summary, so a worker's model is visible in the pane instead
+  of only through `swarm(status)`. The model column takes the widest ref and shows `-` for a member
+  the host never reported one for. A ref past 34 columns is elided in its middle (`head…tail`), not
+  at its tail: a ref's provider leads it while the version, date, or variant that distinguishes two
+  sibling models trails it, so a tail cut would print the same text for both.
+
 ## [0.2.1] - 2026-12-04
 
 ### Fixed

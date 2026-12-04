@@ -51,9 +51,9 @@ footer row names these keys until a notice or kill question replaces it.
 
 The overlay is one compact page: a header with the title, live counts and newest `#seq`; the goal on
 one line; the roster grouped by the plan's outcome `threads`, one row per member with a state mark
-(`▶️` working, `⏸️` waiting, `🛑` stopped, `❌` killed, `⚪` spawning) and a `▸` cursor on the selected
-one; the last six board posts, one line each; and a three-line preview of the selected worker's
-transcript. Headings, the selected row, and each state mark are painted with the host theme, so the
+(`▶️` working, `⏸️` waiting, `🛑` stopped, `❌` killed, `⚪` spawning), its model, and a `▸` cursor on
+the selected one; the last six board posts, one line each; and a three-line preview of the selected
+worker's transcript. Headings, the selected row, and each state mark are painted with the host theme, so the
 page reads with depth without spending a row on borders. The compact widget above the editor draws
 only the summary line, and the footer status carries the newest board post instead of repeating it.
 

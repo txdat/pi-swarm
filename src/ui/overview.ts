@@ -96,10 +96,36 @@ const STATE_WIDTH = 9;
 const nameColumn = (members: readonly RosterMember[]): number =>
   members.reduce((width, member) => Math.min(16, Math.max(width, member.name.length)), 0);
 
+/** A model ref's column, capped so one long ref leaves the state column and summary in place. */
+const MODEL_WIDTH = 34;
+/** A member the host never reported a model for keeps the column rather than shifting the row. */
+const NO_MODEL = "-";
+
+/** The longest model ref decides the column; a ref over the cap is elided in its middle. */
+const modelColumn = (members: readonly RosterMember[]): number =>
+  members.reduce(
+    (width, member) => Math.min(MODEL_WIDTH, Math.max(width, (member.model ?? NO_MODEL).length)),
+    0,
+  );
+
 /**
- * One member is one row: the cursor, its state mark, its name, and its state in fixed columns, then
- * the plan's summary for it. Names are ASCII and states are fixed words, so the columns line up;
- * the mark is the only wide glyph and it holds a column of its own.
+ * A ref that fits is padded to the column. A longer one keeps a third of its budget from the head
+ * and the rest from its tail, because a ref's provider leads it while the version, date, or variant
+ * that tells two sibling models apart trails it, so cutting only the tail would print the same text
+ * for both. The `…` marks the cut either way.
+ */
+const fittedModel = (member: RosterMember, width: number): string => {
+  const ref = member.model ?? NO_MODEL;
+  if (ref.length <= width) return ref.padEnd(width);
+  const head = Math.floor(Math.max(0, width - 1) / 3);
+  const tail = Math.max(0, width - 1 - head);
+  return `${ref.slice(0, head)}…${ref.slice(ref.length - tail)}`;
+};
+
+/**
+ * One member is one row: the cursor, its state mark, its name, its model, and its state in fixed
+ * columns, then the plan's summary for it. Names are ASCII and states are fixed words, so the
+ * columns line up; the mark is the only wide glyph and it holds a column of its own.
  *
  * Only the selected row is bold and only its cursor is painted, so the eye lands on the row the keys
  * act on without a highlighted block that would repaint the whole line.
@@ -108,6 +134,7 @@ const memberLine = (
   member: RosterMember,
   selected: string | null,
   nameWidth: number,
+  modelWidth: number,
   paint: Paint,
   summary?: string,
 ): string => {
@@ -115,8 +142,9 @@ const memberLine = (
   const cursor = isSelected ? paint.bold(paint.fg("accent", POINTER)) : " ";
   const mark = paint.fg(STATE_TOKEN[member.state], STATE_MARK[member.state]);
   const name = paint.bold(member.name.padEnd(nameWidth));
+  const model = paint.fg("dim", fittedModel(member, modelWidth));
   const state = paint.fg("muted", member.state.padEnd(STATE_WIDTH));
-  const head = `${cursor} ${mark} ${name} ${state}`;
+  const head = `${cursor} ${mark} ${name} ${model} ${state}`;
   return summary === undefined ? head.trimEnd() : `${head}${summary}`;
 };
 
@@ -229,6 +257,7 @@ export const renderOverview = (
   }
 
   const nameWidth = nameColumn(snapshot.members);
+  const modelWidth = modelColumn(snapshot.members);
   if (plan !== null && plan.threads.length > 0) {
     const { groups, unassigned } = outcomeGroups(snapshot.members, plan);
     for (const group of groups) {
@@ -237,7 +266,14 @@ export const renderOverview = (
       );
       for (const member of group.members) {
         lines.push(
-          memberLine(member, snapshot.selected, nameWidth, paint, summaryOf(plan, member.name)),
+          memberLine(
+            member,
+            snapshot.selected,
+            nameWidth,
+            modelWidth,
+            paint,
+            summaryOf(plan, member.name),
+          ),
         );
       }
     }
@@ -245,14 +281,21 @@ export const renderOverview = (
       lines.push(paint.fg("muted", "Unassigned"));
       for (const member of unassigned) {
         lines.push(
-          memberLine(member, snapshot.selected, nameWidth, paint, summaryOf(plan, member.name)),
+          memberLine(
+            member,
+            snapshot.selected,
+            nameWidth,
+            modelWidth,
+            paint,
+            summaryOf(plan, member.name),
+          ),
         );
       }
     }
   } else {
     lines.push(paint.fg("muted", "Roster"));
     for (const member of snapshot.members) {
-      lines.push(memberLine(member, snapshot.selected, nameWidth, paint));
+      lines.push(memberLine(member, snapshot.selected, nameWidth, modelWidth, paint));
     }
   }
 

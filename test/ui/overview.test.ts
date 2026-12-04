@@ -108,7 +108,7 @@ test("the selected member carries a cursor and every other member keeps the inde
   assert.ok(lineWith(grouped, "Unassigned").includes("Unassigned"));
 });
 
-test("a member's row is one line with its state in a column before the plan's summary", () => {
+test("a member's row is one line with its model then state in columns before the plan's summary", () => {
   const plan = {
     goal: null,
     tasks: { w1: "Render the overlay" },
@@ -117,15 +117,69 @@ test("a member's row is one line with its state in a column before the plan's su
   const members = [rosterMember("w1"), rosterMember("w2", { state: "working" })];
   const lines = renderOverview({ ...snapshot([]), members, plan, selected: "w1" });
 
-  assert.ok(lines.includes(`  ${STATE_MARK.working} w2 working`), lines.join("\n"));
+  assert.ok(lines.includes(`  ${STATE_MARK.working} w2 faux/faux-1 working`), lines.join("\n"));
   const first = lineWith(lines, "w1");
   assert.ok(
-    first.startsWith(`${POINTER} ${STATE_MARK.waiting} w1 waiting  Render the overlay`),
+    first.startsWith(`${POINTER} ${STATE_MARK.waiting} w1 faux/faux-1 waiting  Render the overlay`),
     first,
   );
-  // The model ref and the role are not part of the compact row; `swarm(status)` reports them.
-  assert.equal(first.includes("faux/faux-1"), false, first);
+  // The role is not part of the compact row; `swarm(status)` reports it.
   assert.equal(first.includes("worker"), false, first);
+});
+
+test("every member's model sits in one column, elided only past the cap", () => {
+  const ref = "opencode-go/deepseek-v4.1-flash";
+  const members = [
+    rosterMember("w1", { model: ref }),
+    rosterMember("w2", { model: "x/1" }),
+    rosterMember("w3", { model: null }),
+  ];
+  const lines = renderOverview({ ...snapshot([]), members });
+
+  // The widest ref sets the column, and a member with no model keeps its place in it.
+  assert.deepEqual(lines.slice(2), [
+    `  ${STATE_MARK.waiting} w1 ${ref} waiting`,
+    `  ${STATE_MARK.waiting} w2 ${"x/1".padEnd(ref.length)} waiting`,
+    `  ${STATE_MARK.waiting} w3 ${"-".padEnd(ref.length)} waiting`,
+  ]);
+
+  // A long name widens its own column only; the model column keeps every row's state aligned.
+  const wide = renderOverview({
+    ...snapshot([]),
+    members: [...members, rosterMember("long-name-worker", { model: "x/1" })],
+  });
+  const rows = wide.slice(2);
+  assert.deepEqual(new Set(rows.map((line) => line.indexOf("waiting"))).size, 1, wide.join("\n"));
+  assert.ok(
+    rows.includes(`  ${STATE_MARK.waiting} ${"w2".padEnd(16)} ${"x/1".padEnd(ref.length)} waiting`),
+    wide.join("\n"),
+  );
+
+  // A ref past the cap is elided in its middle, so the state column and summary still hold and the
+  // head and tail that name the model survive.
+  const capped = renderOverview({
+    ...snapshot([]),
+    members: [rosterMember("w1", { model: `p/${"m".repeat(40)}` })],
+  });
+  assert.deepEqual(capped.slice(2), [
+    `  ${STATE_MARK.waiting} w1 p/mmmmmmmmm…${"m".repeat(22)} waiting`,
+  ]);
+});
+
+test("two long refs that differ only past the cap still render as different models", () => {
+  const shared = "opencode-go/deepseek-v4.1-flash-2026";
+  const lines = renderOverview({
+    ...snapshot([]),
+    members: [
+      rosterMember("w1", { model: `${shared}0101` }),
+      rosterMember("w2", { model: `${shared}0202` }),
+    ],
+  });
+  const row = (name: string): string => lineWith(lines, ` ${name} `);
+
+  assert.equal(row("w1"), `  ${STATE_MARK.waiting} w1 opencode-go…ek-v4.1-flash-20260101 waiting`);
+  assert.equal(row("w2"), `  ${STATE_MARK.waiting} w2 opencode-go…ek-v4.1-flash-20260202 waiting`);
+  assert.notEqual(row("w1"), row("w2"));
 });
 
 test("the overlay caps the feed and keeps a screenshot line clickable", () => {
