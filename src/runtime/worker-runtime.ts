@@ -450,24 +450,29 @@ export class WorkerRuntime {
   async wake(member: string, posts: readonly BoardPost[]): Promise<void> {
     if (this.#closed) return;
     const live = this.#live.get(member);
+    const reviving = live === undefined || live.disposed;
+    // The board consumed this member's park to hand over these posts, and the post observer skips a
+    // `stopped` row, so a post written while the reopen below runs would reach nobody. Re-arming the
+    // park at the last post handed, before the reopen's first await, keeps a park on the member for
+    // that whole window: a post landing in it is dispatched to this handler and queued once the
+    // session is back. The park is the one hand-over, exactly as it is on any other wake.
+    const holdsPark = reviving && this.roster.get(member)?.state === "stopped";
+    const armed = holdsPark ? this.#armPark(member, posts) : false;
     // The reopen is handed every post of this wake, so a failure is reported on each receipt that
     // is still open and no mention that shared the reopen is left looking delivered.
-    if (live === undefined || live.disposed) await this.#revive(member, posts);
+    if (reviving) await this.#revive(member, posts);
     const target = this.#live.get(member);
     if (target === undefined || target.disposed) {
       // The board drops a waiter before this handler runs, so a stopped member would never hear the
       // next mention if nothing re-armed it. The posts it could not take are dropped with it; the
-      // notice the failed revival posts, and the warning on the receipt of the post that triggered
-      // it, are what tell its spawner, and only a fresh mention retries.
-      if (this.roster.get(member)?.state === "stopped") {
-        const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
-        const armed = this.board.wait({ member, since, mentionsOnly: true });
-        // A mention that landed while the revival was running is unread at `since`; hand it over so
-        // the member hears it instead of the board leaving the member with no subscription.
-        if (armed.status === "unread") void this.wake(member, armed.posts);
-      }
+      // notice the failed revival posts, and the warning on the receipt of every post the reopen
+      // was handed, are what tell its spawner, and only a fresh mention retries.
+      if (this.roster.get(member)?.state === "stopped") this.#armPark(member, posts);
       return;
     }
+    // A live member is the post observer's to reach again, so the park armed for a revival window is
+    // dropped: a row must not report a member the swarm can prompt as still parked.
+    if (armed) this.board.unregisterWait(member);
     target.pending.push(...posts);
     // A post handed over is taken, not only one the member read itself: recording the hand-over as
     // this member's read moves the board's position and the roster's mirror as the post is queued,
@@ -713,6 +718,23 @@ export class WorkerRuntime {
     } finally {
       live.dispatching = false;
     }
+  }
+
+  /**
+   * Park `member` at the newest post handed to it and hand over anything newer it is unread on, so a
+   * mention that landed while it had no session is not lost. Returns whether the park was armed: an
+   * unread mention that is handed over leaves no park behind for the caller to clear.
+   */
+  #armPark(member: string, posts: readonly BoardPost[]): boolean {
+    const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
+    const armed = this.board.wait({ member, since, mentionsOnly: true });
+    if (armed.status === "unread") {
+      // A mention that landed while the revival was running is unread at `since`; hand it over so the
+      // member hears it instead of the board leaving the member with no subscription.
+      void this.wake(member, armed.posts);
+      return false;
+    }
+    return true;
   }
 
   async #flushWakes(name: string): Promise<void> {
