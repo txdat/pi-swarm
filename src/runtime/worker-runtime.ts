@@ -650,6 +650,10 @@ export class WorkerRuntime {
   async #flushWakes(name: string): Promise<void> {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed) return;
+    // A recovery is aborting this session, so a turn started now would land in the session being
+    // failed and end with it. The post stays queued and the recovery's own flush prompts it once
+    // the abort has finished.
+    if (live.failing) return;
     if (live.dispatching || live.session.isStreaming) return;
     if (live.pending.length === 0) return;
     const posts = live.pending.splice(0, live.pending.length);
@@ -704,6 +708,15 @@ export class WorkerRuntime {
     } finally {
       live.failing = false;
     }
+    // Every recovery ends `waiting` with the posts it was handed already recorded as read, and the
+    // flush belongs here rather than at a trigger: the two entry points differ — a failed settle,
+    // and a prompt that never started, where no settle follows to flush at — while what owes the
+    // prompt is the recovery itself. Running after the abort and after `failing` is cleared is what
+    // makes it safe: a post handed over mid-abort was refused by `#flushWakes` and is still queued
+    // here, so it is prompted once, after the failed turn, instead of into it. A disposed or
+    // streaming session and an empty queue are refused, and `#flushWakes` splices `pending` before
+    // it prompts, so a failure of the flushed turn hands the next recovery nothing and cannot loop.
+    await this.#flushWakes(name);
   }
 
   /**

@@ -100,6 +100,38 @@ test("a mention wakes a live worker that ended its turn without parking", async 
   assert.equal(taken.parkedOn, null);
 });
 
+test("the post observer does not hand a post back to the member that wrote it", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "work",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  assert.deepEqual(instance.pi.sent, []);
+
+  const receipt = await post(instance, "@coordinator @all stand down");
+
+  assert.deepEqual(receipt.mentions, ["all"]);
+  assert.deepEqual(receipt.warnings, []);
+  assert.deepEqual(instance.pi.sent, []);
+  await waitFor(
+    () => promptsFor(harness, "w1").length,
+    (count) => count === 2,
+    "the wake prompt of the idle worker",
+  );
+  assert.deepEqual(promptsFor(harness, "w1"), [
+    "work",
+    "#2 coordinator in main: @coordinator @all stand down",
+  ]);
+  await harness.sessionFor("w1").waitForIdle();
+  assert.equal(promptsFor(harness, "w1").length, 2);
+});
+
 test("a parked worker is woken exactly once by a mention and the post counts as read", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
