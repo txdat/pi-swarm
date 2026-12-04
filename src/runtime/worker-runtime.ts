@@ -102,6 +102,16 @@ interface LiveWorker {
   disposed: boolean;
 }
 
+/** One reopen of a `stopped` member, which the receipt of the post that triggered it waits on. */
+interface Revival {
+  /** The seq of the post whose mention started this reopen: no other post may claim its warning. */
+  trigger: number;
+  /** Resolves with the warning of a failed revival, or `null` once the member is live again. */
+  outcome: Promise<string | null>;
+  /** Settled, so a later mention starts a fresh reopen instead of sharing this one. */
+  done: boolean;
+}
+
 interface StartedSignal {
   promise: Promise<void>;
   resolve: () => void;
@@ -137,8 +147,13 @@ export class WorkerRuntime {
   /** The settings every worker session this runtime opens shares. */
   private readonly sessions: WorkerSessionConfig;
   #live = new Map<string, LiveWorker>();
-  /** One reopen per stopped member, so two mentions that arrive together share one session. */
-  #reviving = new Map<string, Promise<void>>();
+  /**
+   * The last revival of each member. An unsettled one is shared by every mention that arrives while
+   * it runs, so two mentions that arrive together open one session; a settled one is kept only for
+   * the receipt of the post that triggered it to collect its warning, and the next mention of that
+   * member replaces it.
+   */
+  #revivals = new Map<string, Revival>();
   /** Reopens that passed the cap check but have not yet written their `working` row. */
   #reserved = new Set<string>();
   /** Set by `shutdown`; no wake, revive, or spawn may start a session after teardown began. */
@@ -219,6 +234,12 @@ export class WorkerRuntime {
       text,
       ...(channel === undefined ? {} : { channel }),
     });
+    // A revival a mention starts runs after its post is durable, so the board's synchronous wake
+    // cannot carry the outcome, and the reopen is awaited here instead: this receipt is the one
+    // caller that waits for the reopen its own seq triggered, and no other post's receipt waits
+    // with it.
+    const warnings = await this.#revivalWarnings(receipt.seq);
+    receipt.warnings.push(...warnings);
     await this.roster
       .update(caller, { lastPostSeq: receipt.seq } satisfies RosterPatch)
       .catch(() => undefined);
@@ -421,12 +442,15 @@ export class WorkerRuntime {
   async wake(member: string, posts: readonly BoardPost[]): Promise<void> {
     if (this.#closed) return;
     const live = this.#live.get(member);
-    if (live === undefined || live.disposed) await this.#revive(member);
+    // A revival is attributed to the newest post of the wake, the one whose receipt is still open: a
+    // post a re-armed park hands over carries a receipt that returned long before it.
+    if (live === undefined || live.disposed) await this.#revive(member, posts.at(-1)?.seq ?? 0);
     const target = this.#live.get(member);
     if (target === undefined || target.disposed) {
       // The board drops a waiter before this handler runs, so a stopped member would never hear the
       // next mention if nothing re-armed it. The posts it could not take are dropped with it; the
-      // notice the failed revival posts is what tells its spawner, and only a fresh mention retries.
+      // notice the failed revival posts, and the warning on the receipt of the post that triggered
+      // it, are what tell its spawner, and only a fresh mention retries.
       if (this.roster.get(member)?.state === "stopped") {
         const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
         const armed = this.board.wait({ member, since, mentionsOnly: true });
@@ -454,27 +478,45 @@ export class WorkerRuntime {
    * A member that cannot be reopened stays stopped and the member responsible for it is told, so a
    * mention never disappears silently; its board subscription is re-armed so a later mention retries
    * the revival instead of finding nobody subscribed. Concurrent mentions share the one reopen.
+   * Returns the warning of a failed reopen to the mention that started it, and `null` to a mention
+   * that only shared it: a warning stays on the post that caused it.
    */
-  async #revive(name: string): Promise<void> {
-    if (this.#closed) return;
-    const inFlight = this.#reviving.get(name);
-    if (inFlight !== undefined) {
-      await inFlight;
-      return;
+  async #revive(name: string, trigger: number): Promise<string | null> {
+    if (this.#closed) return null;
+    const last = this.#revivals.get(name);
+    if (last !== undefined && !last.done) {
+      await last.outcome;
+      return null;
     }
     const member = this.roster.get(name);
-    if (member === undefined || member.state !== "stopped") return;
+    if (member === undefined || member.state !== "stopped") return null;
 
-    const run = this.#reopen(name, member);
-    this.#reviving.set(name, run);
+    const revival: Revival = { trigger, outcome: this.#reopen(name, member), done: false };
+    this.#revivals.set(name, revival);
     try {
-      await run;
+      return await revival.outcome;
     } finally {
-      this.#reviving.delete(name);
+      revival.done = true;
     }
   }
 
-  async #reopen(name: string, member: RosterMember): Promise<void> {
+  /**
+   * The warnings of the revivals `seq` triggered, each awaited at most for its own reopen. A revival
+   * outlives the post that started it, so its outcome is collected here instead of being returned
+   * through the board's synchronous wake.
+   */
+  async #revivalWarnings(seq: number): Promise<string[]> {
+    const triggered = [...this.#revivals.values()].filter((revival) => revival.trigger === seq);
+    const warnings: string[] = [];
+    for (const revival of triggered) {
+      const warning = await revival.outcome;
+      if (warning !== null) warnings.push(warning);
+    }
+    return warnings;
+  }
+
+  /** Reopen one member's session; returns the receipt warning of a failure, or `null` on success. */
+  async #reopen(name: string, member: RosterMember): Promise<string | null> {
     try {
       if (member.sessionFile === null) {
         throw new SwarmError(`member "${name}" has no session file to reopen`);
@@ -487,11 +529,9 @@ export class WorkerRuntime {
       const limit = this.options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
       const liveNow = liveWorkerCount(this.roster.members()) + this.#reserved.size;
       if (liveNow >= limit) {
-        await this.#report(
-          name,
-          `worker "${name}" was not revived: ${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
-        );
-        return;
+        const reason = `${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`;
+        await this.#report(name, `worker "${name}" was not revived: ${reason}`);
+        return `@${name} was not revived and is still stopped: ${reason}`;
       }
       const cwd = member.workspaceRecord?.path ?? this.options.coordinatorCwd;
       // The reservation outlives session creation: the roster row is what every other capacity
@@ -540,11 +580,11 @@ export class WorkerRuntime {
       } finally {
         this.#reserved.delete(name);
       }
+      return null;
     } catch (error) {
-      await this.#report(
-        name,
-        `worker "${name}" could not be revived and is still stopped: ${detail(error)}`,
-      );
+      const reason = `could not be revived and is still stopped: ${detail(error)}`;
+      await this.#report(name, `worker "${name}" ${reason}`);
+      return `@${name} ${reason}`;
     }
   }
 
