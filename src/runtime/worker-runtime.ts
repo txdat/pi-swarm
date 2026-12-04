@@ -515,7 +515,11 @@ export class WorkerRuntime {
     return warnings;
   }
 
-  /** Reopen one member's session; returns the receipt warning of a failure, or `null` on success. */
+  /**
+   * Reopen one member's session; returns the receipt warning of a failure, or `null` on success. It
+   * never rejects: the mention that triggered it holds a committed seq, so a receipt awaiting the
+   * reopen must not turn this failure into a failed post.
+   */
   async #reopen(name: string, member: RosterMember): Promise<string | null> {
     try {
       if (member.sessionFile === null) {
@@ -530,8 +534,11 @@ export class WorkerRuntime {
       const liveNow = liveWorkerCount(this.roster.members()) + this.#reserved.size;
       if (liveNow >= limit) {
         const reason = `${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`;
-        await this.#report(name, `worker "${name}" was not revived: ${reason}`);
-        return `@${name} was not revived and is still stopped: ${reason}`;
+        return this.#announceFailedRevival(
+          name,
+          `worker "${name}" was not revived: ${reason}`,
+          `@${name} was not revived and is still stopped: ${reason}`,
+        );
       }
       const cwd = member.workspaceRecord?.path ?? this.options.coordinatorCwd;
       // The reservation outlives session creation: the roster row is what every other capacity
@@ -583,8 +590,22 @@ export class WorkerRuntime {
       return null;
     } catch (error) {
       const reason = `could not be revived and is still stopped: ${detail(error)}`;
-      await this.#report(name, `worker "${name}" ${reason}`);
-      return `@${name} ${reason}`;
+      return this.#announceFailedRevival(name, `worker "${name}" ${reason}`, `@${name} ${reason}`);
+    }
+  }
+
+  /**
+   * Announce a failed revival on the board and return the warning its receipt carries. The notice is
+   * best effort: it appends a second board post after the mention that triggered the revival is
+   * already durable, so a notice that cannot be written is reported in the warning instead of
+   * failing the receipt for that mention.
+   */
+  async #announceFailedRevival(name: string, notice: string, warning: string): Promise<string> {
+    try {
+      await this.#report(name, notice);
+      return warning;
+    } catch (error) {
+      return `${warning}; the board notice could not be posted: ${detail(error)}`;
     }
   }
 
