@@ -303,6 +303,8 @@ export class SwarmSession {
           }
           // A row that still reads `spawning` has no route: the observer skips it, and the spawn's
           // own dispatch carries only the brief, never a concurrent mention that shares the window.
+          // The brief itself is recorded as that member's delivery before this loop runs — the spawn
+          // hands it to the member it is spawning — so only a concurrent mention warns here.
           if (member.state === "spawning") {
             warnings.push(
               `mention @${name} not delivered: @${name} is still spawning and cannot take a post yet`,
