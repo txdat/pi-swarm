@@ -164,7 +164,7 @@ test("a reload restores the board, the roster, and the stopped transitions", asy
   await spawn(first, harness.modelRef);
   await harness.sessionFor("w1").waitForIdle();
   await first.call("swarm", { action: "title", title: "T" });
-  await first.emit("session_shutdown", { reason: "quit" });
+  await first.emit("session_shutdown", { reason: "reload" });
 
   const second = await harness.start({ sessionId: harness.sessionId });
 
@@ -191,7 +191,7 @@ test("a mention after a reload revives a stopped worker with its history", async
   await spawn(first, harness.modelRef);
   await harness.sessionFor("w1").waitForIdle();
   const firstSession = harness.sessionFor("w1");
-  await first.emit("session_shutdown", { reason: "quit" });
+  await first.emit("session_shutdown", { reason: "reload" });
   const second = await harness.start({ sessionId: harness.sessionId });
 
   harness.respond([fauxAssistantMessage("back on it")]);
@@ -346,7 +346,7 @@ test("a hung abort is force-disposed within the deadline", async (t) => {
   };
 
   const startedAt = performance.now();
-  await instance.emit("session_shutdown", { reason: "quit" });
+  await instance.emit("session_shutdown", { reason: "reload" });
   const elapsed = performance.now() - startedAt;
 
   assert.ok(elapsed < 2000, `shutdown took ${elapsed} ms`);
@@ -372,7 +372,7 @@ test("headless mode makes no UI calls while tools stay operational", async (t) =
     await instance.call("post_message", { text: "hello" }),
   );
   const posts = toolResult<{ posts: { seq: number }[] }>(await instance.call("read_board", {}));
-  await instance.emit("session_shutdown", { reason: "quit" });
+  await instance.emit("session_shutdown", { reason: "reload" });
 
   assert.equal(receipt.seq, 2);
   assert.deepEqual(receipt.warnings, []);

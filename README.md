@@ -9,7 +9,7 @@ A standalone [Pi](https://pi.dev) package adapting Antigravity's (`agy`) native 
 - **Idle Memory Release (`idleTimeoutMs`):** A worker that stays idle can be suspended to free its live-worker slot, keeping its conversation on disk for the next `@mention` to revive.
 - **Workspace Isolation (`inherit` / `share` / `branch`):** Run workers in the parent directory, a detached Git worktree (`share`), or an isolated local Git clone (`branch`), with containment-checked cleanup on `kill`.
 - **Conversation Forking (`fork`):** Branch a new worker from the coordinator's or another member's persisted session via `SessionManager.forkFrom`.
-- **Reload Durability:** Board posts and roster persist across Pi restarts; previously live workers transition to `stopped` and revive automatically on the next `@mention`.
+- **Reload Durability:** A reload, switch, or fork of this process keeps the board and roster, and previously live workers transition to `stopped` and revive automatically on the next `@mention`; a clean quit prunes the session's managed workspaces and then removes its session directory, so the next Pi start begins a new swarm.
 - **TUI Overview & Stall Monitor:** `/swarm` slash command, compact live widget, interactive overlay grouping workers by `plan.json` outcome `threads` (`skills/swarm-pane/SKILL.md`), and a dormant/resume stall watchdog (`skills/swarm-monitor/SKILL.md`).
 
 ## Requirements

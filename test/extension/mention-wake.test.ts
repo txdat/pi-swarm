@@ -270,7 +270,7 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
     model: harness.modelRef,
   });
   await harness.sessionFor("w1").waitForIdle();
-  await first.emit("session_shutdown", { reason: "quit" });
+  await first.emit("session_shutdown", { reason: "reload" });
   const second = await harness.start({ sessionId: harness.sessionId });
   assert.equal((await boardRow(second, "w1")).state, "stopped");
   assert.equal(promptsFor(harness, "w1").length, 1);
@@ -594,7 +594,7 @@ test("a mention posted while a failed revival runs is reported instead of droppe
     model: harness.modelRef,
   });
   await harness.sessionFor("w1").waitForIdle();
-  await first.emit("session_shutdown", { reason: "quit" });
+  await first.emit("session_shutdown", { reason: "reload" });
   const second = await harness.start({ sessionId: harness.sessionId });
   assert.equal((await boardRow(second, "w1")).state, "stopped");
 
