@@ -427,21 +427,28 @@ export const createSwarmExtension = (
     }
   });
 
-  const close = async (ctx: ExtensionContext): Promise<void> => {
+  const close = async (ctx: ExtensionContext, discard: boolean): Promise<void> => {
     if (closed) return;
     closed = true;
     active = false;
     guidancePending = false;
     const bound = session;
     session = undefined;
-    if (bound !== undefined) await bound.close();
+    if (bound !== undefined) {
+      await bound.close();
+      // The state goes last, and only for a quit: `close` has already shut the board handle, and
+      // every other reason is a reload or a switch whose next `session_start` reads it back.
+      if (discard) await bound.discard();
+    }
     clearTui(ctx);
   };
 
   // Pi tears the session runtime down after either event, so both run the same idempotent close;
-  // the second call does nothing, which keeps a switch from aborting a worker twice.
-  pi.on("session_before_switch", async (_event, ctx) => close(ctx));
-  pi.on("session_shutdown", async (_event, ctx) => close(ctx));
+  // the second call does nothing, which keeps a switch from aborting a worker twice. Only a quit
+  // removes the state, because it is the one reason that means the process is ending: a reload,
+  // `new`, `resume`, and `fork` all leave a `session_start` in this process to read it.
+  pi.on("session_before_switch", async (_event, ctx) => close(ctx, false));
+  pi.on("session_shutdown", async (event, ctx) => close(ctx, event.reason === "quit"));
 
   return {
     current: () => session,

@@ -191,7 +191,7 @@ test("a retry that cannot remove the workspace leaves it pending for the next op
   );
   assert.ok(first.activeTools().includes("read_board"));
 
-  await first.emit("session_shutdown", { reason: "quit" });
+  await first.emit("session_shutdown", { reason: "reload" });
   await git(harness.repo, ["worktree", "unlock", share.path]);
   await harness.start();
 
