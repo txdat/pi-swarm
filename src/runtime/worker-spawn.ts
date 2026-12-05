@@ -79,8 +79,21 @@ async function startSpawn(
       forkFrom: input.forkFrom,
     });
   } catch (error) {
-    await workspace.cleanup(input.name, workspaceRecord);
-    await roster.remove(input.name).catch(() => undefined);
+    const cleaned = await workspace.cleanup(input.name, workspaceRecord);
+    // A workspace this rollback could not remove is still registered in its parent repository, and
+    // this row is the only record of that registration: the spawn keeps it as a killed member with
+    // its cleanup outstanding, the pair `kill` writes, so a quit or the open-time retry can still
+    // prune it. A removal that finished leaves nothing to name, so the row goes as it always has.
+    if (cleaned.status === "cleanup_pending") {
+      await roster
+        .update(input.name, {
+          state: "killed",
+          workspaceRecord: { ...workspaceRecord, cleanupPending: true },
+        })
+        .catch(() => undefined);
+    } else {
+      await roster.remove(input.name).catch(() => undefined);
+    }
     throw new SwarmError(
       `worker "${input.name}" could not start a session: ${detail(error)}`,
       error,
