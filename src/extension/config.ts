@@ -1,5 +1,7 @@
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
+import type { WorkerExtensions } from "../runtime/worker-session.ts";
 
 /** The file a user may write under the agent directory to configure pi-swarm. */
 export const USER_CONFIG_FILE = "pi-swarm.json";
@@ -7,7 +9,7 @@ export const USER_CONFIG_FILE = "pi-swarm.json";
 /** The user-facing settings a host may pass explicitly or a user may write in the file. */
 export interface UserSettings {
   maxLiveWorkers?: number;
-  workerExtensions?: "load" | "none";
+  workerExtensions?: WorkerExtensions;
   shutdownTimeoutMs?: number;
   watchdog?: { intervalMs?: number };
 }
@@ -15,7 +17,7 @@ export interface UserSettings {
 /** The flat settings the extension runs with, after the file and the host's own values merge. */
 export interface ResolvedSettings {
   maxLiveWorkers?: number;
-  workerExtensions?: "load" | "none";
+  workerExtensions?: WorkerExtensions;
   shutdownTimeoutMs?: number;
   watchdogIntervalMs?: number;
 }
@@ -46,6 +48,41 @@ const unknownKey = (key: string): string => `${USER_CONFIG_FILE}: ignoring "${ke
 
 const wrongType = (key: string, expected: string): string =>
   `${USER_CONFIG_FILE}: ignoring "${key}": expected ${expected}`;
+
+/** The `workerExtensions` value the parser does not take, as one message for the whole value. */
+const WORKER_EXTENSIONS_EXPECTED = '"load", "none", or an array of non-empty extension paths';
+
+/**
+ * One surface's `workerExtensions` value as a resolved setting: a keyword as written, an allowlist
+ * as its usable entries, or `undefined` when the value is unusable.
+ *
+ * One rule covers both surfaces the setting enters — the user's file and a host's explicit value —
+ * so every resolved allowlist holds non-empty strings with `~` already expanded, and no reader of
+ * the resolved settings sees a path it cannot stat. An entry that is not a non-empty string
+ * rejects the whole value rather than trimming the allowlist: the user asked for these extensions,
+ * and loading the rest silently would run a worker with extensions they did not list.
+ */
+const allowlistEntries = (value: unknown): string[] | undefined => {
+  if (!Array.isArray(value)) return undefined;
+  const entries: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") return undefined;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) return undefined;
+    // Only a leading `~` is expanded, and an expanded path no longer starts with one, so the
+    // expansion is idempotent for a value the parser already normalized.
+    entries.push(
+      trimmed === "~" || trimmed.startsWith("~/")
+        ? path.join(homedir(), trimmed.slice(1))
+        : trimmed,
+    );
+  }
+  return entries;
+};
+
+/** A `workerExtensions` value normalized to what the loader can use, keyword included. */
+const workerExtensionsValue = (value: unknown): WorkerExtensions | undefined =>
+  typeof value === "string" ? (value as WorkerExtensions) : allowlistEntries(value);
 
 /** One value the file sets, or the warning that keeps it out of the settings. */
 const positiveInteger = (
@@ -79,7 +116,10 @@ const parseSettings = (document: Record<string, unknown>, warnings: string[]): U
   if (extensions === "load" || extensions === "none") {
     workerExtensions = extensions;
   } else if (extensions !== undefined) {
-    warnings.push(wrongType("workerExtensions", '"load" or "none"'));
+    workerExtensions = allowlistEntries(extensions);
+    if (workerExtensions === undefined) {
+      warnings.push(wrongType("workerExtensions", WORKER_EXTENSIONS_EXPECTED));
+    }
   }
 
   let intervalMs: number | undefined;
@@ -146,7 +186,8 @@ export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSett
  */
 export const resolveSettings = (explicit: UserSettings, file: UserSettings): ResolvedSettings => {
   const maxLiveWorkers = explicit.maxLiveWorkers ?? file.maxLiveWorkers;
-  const workerExtensions = explicit.workerExtensions ?? file.workerExtensions;
+  const workerExtensions =
+    workerExtensionsValue(explicit.workerExtensions) ?? file.workerExtensions;
   const shutdownTimeoutMs = explicit.shutdownTimeoutMs ?? file.shutdownTimeoutMs;
   const watchdogIntervalMs = explicit.watchdog?.intervalMs ?? file.watchdog?.intervalMs;
   return {
