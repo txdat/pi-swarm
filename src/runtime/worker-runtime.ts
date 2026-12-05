@@ -25,6 +25,7 @@ import { SwarmError } from "./errors.ts";
 import { DEFAULT_MAX_LIVE_WORKERS, liveWorkerCount } from "./live-workers.ts";
 import type { RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import {
+  type BaseResourceLoaderFactory,
   reopenWorkerSession,
   type SessionFactory,
   startWorkerSession,
@@ -64,6 +65,11 @@ export interface WorkerRuntimeOptions {
   idleTimeoutMs?: number;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
+  /**
+   * Builds one base loader; the default is the real `DefaultResourceLoader`. A test replaces it to
+   * count what one swarm's discovery costs.
+   */
+  createBaseLoader?: BaseResourceLoaderFactory;
 }
 
 /**
@@ -246,6 +252,7 @@ export class WorkerRuntime {
       workerExtensions: options.workerExtensions,
       customTools: options.customTools,
       createSession: options.createSession,
+      createBaseLoader: options.createBaseLoader,
     };
   }
 

@@ -7,6 +7,7 @@ import {
   createAgentSession,
   DefaultResourceLoader,
   type ModelRuntime,
+  type ResourceLoader,
   SessionManager,
   SettingsManager,
   type ToolDefinition,
@@ -127,6 +128,98 @@ export const workerExtensionLoaderOptions = (
   return { noExtensions: true, additionalExtensionPaths: [...workerExtensions] };
 };
 
+/** Everything one base loader is built from: the key it discovers for, and how it loads extensions. */
+export interface BaseResourceLoaderInput {
+  cwd: string;
+  agentDir: string;
+  settingsManager: SettingsManager;
+  extensionOptions: WorkerExtensionLoaderOptions;
+}
+
+/**
+ * Builds one base loader: the object that scans the disk for a `(cwd, agentDir)`. It is a seam so a
+ * test can count the loads and reloads one swarm costs, and the default is the real loader.
+ */
+export type BaseResourceLoaderFactory = (input: BaseResourceLoaderInput) => ResourceLoader;
+
+/** The base loader every worker session defaults to: the SDK's own `DefaultResourceLoader`. */
+export const defaultBaseResourceLoader: BaseResourceLoaderFactory = (input) =>
+  new DefaultResourceLoader({
+    cwd: input.cwd,
+    agentDir: input.agentDir,
+    settingsManager: input.settingsManager,
+    ...input.extensionOptions,
+  });
+
+/**
+ * One worker's view of a base loader. Every discovery result — extensions, skills, prompts, themes,
+ * context files, the base system prompt — comes from the loader it wraps, and only the role block a
+ * worker states about itself is its own, so two workers can share one disk scan without either
+ * one's name reaching the other's prompt.
+ *
+ * `reload()` and `extendResources()` are delegated, which is safe for a shared base because these
+ * workers load no extensions: `extendResources` is only reached through an extension's
+ * `resources_discover` handler (`extendResourcesFromExtensions` in the SDK's `agent-session`), and
+ * with the extension list empty there is no handler to emit one. A session's own `reload()` still
+ * reaches the shared base, which is what makes a worker-initiated reload re-read the disk for the
+ * key rather than serve a stale scan.
+ */
+class WorkerResourceLoader implements ResourceLoader {
+  readonly #base: ResourceLoader;
+  /** The role block this worker appends to the shared base prompt. */
+  readonly #role: string;
+
+  constructor(base: ResourceLoader, role: string) {
+    this.#base = base;
+    this.#role = role;
+  }
+
+  getExtensions(): ReturnType<ResourceLoader["getExtensions"]> {
+    return this.#base.getExtensions();
+  }
+
+  getSkills(): ReturnType<ResourceLoader["getSkills"]> {
+    return this.#base.getSkills();
+  }
+
+  getPrompts(): ReturnType<ResourceLoader["getPrompts"]> {
+    return this.#base.getPrompts();
+  }
+
+  getThemes(): ReturnType<ResourceLoader["getThemes"]> {
+    return this.#base.getThemes();
+  }
+
+  getAgentsFiles(): ReturnType<ResourceLoader["getAgentsFiles"]> {
+    return this.#base.getAgentsFiles();
+  }
+
+  getSystemPrompt(): string | undefined {
+    return this.#base.getSystemPrompt();
+  }
+
+  getSystemPromptSource(): ReturnType<ResourceLoader["getSystemPromptSource"]> {
+    return this.#base.getSystemPromptSource();
+  }
+
+  /** The shared base entries, then this worker's own role block. */
+  getAppendSystemPrompt(): string[] {
+    return [...this.#base.getAppendSystemPrompt(), this.#role];
+  }
+
+  getAppendSystemPromptSources(): ReturnType<ResourceLoader["getAppendSystemPromptSources"]> {
+    return this.#base.getAppendSystemPromptSources();
+  }
+
+  extendResources(paths: Parameters<ResourceLoader["extendResources"]>[0]): void {
+    this.#base.extendResources(paths);
+  }
+
+  reload(options?: Parameters<ResourceLoader["reload"]>[0]): Promise<void> {
+    return this.#base.reload(options);
+  }
+}
+
 /** The runtime-wide settings every worker session this swarm opens shares. */
 export interface WorkerSessionConfig {
   agentDir: string;
@@ -143,6 +236,8 @@ export interface WorkerSessionConfig {
   customTools?: WorkerToolFactory;
   /** Creates the session; the default calls the real `createAgentSession`. */
   createSession?: SessionFactory;
+  /** Builds one base loader; the default is the real `DefaultResourceLoader`. */
+  createBaseLoader?: BaseResourceLoaderFactory;
 }
 
 export interface StartWorkerSessionInput {
@@ -172,34 +267,56 @@ const sessionManagerFor = (sessionDir: string, input: StartWorkerSessionInput): 
   return forked;
 };
 
+/**
+ * The loader one worker session runs on. The base loader scans the disk and the wrapper adds the
+ * worker's own role block, so the two can be decided separately.
+ */
+const resourceLoaderFor = async (
+  config: WorkerSessionConfig,
+  input: { cwd: string; worker: WorkerPromptContext },
+  settingsManager: SettingsManager,
+  extensionOptions: WorkerExtensionLoaderOptions,
+): Promise<ResourceLoader> => {
+  const create = config.createBaseLoader ?? defaultBaseResourceLoader;
+  const base = create({
+    cwd: input.cwd,
+    agentDir: config.agentDir,
+    settingsManager,
+    extensionOptions,
+  });
+  await base.reload();
+  return new WorkerResourceLoader(base, workerSystemPrompt(input.worker));
+};
+
 const createWorkerSession = async (
   config: WorkerSessionConfig,
   input: { cwd: string; model: WorkerModel; worker: WorkerPromptContext },
   sessionManager: SessionManager,
 ): Promise<AgentSession> => {
+  // The settings stay per worker even when the discovery result behind it is shared: the loader a
+  // worker wraps may hold another worker's `SettingsManager`, and each session reads its own.
   const settingsManager = SettingsManager.create(input.cwd, config.agentDir);
-  const resourceLoader = new DefaultResourceLoader({
-    cwd: input.cwd,
-    agentDir: config.agentDir,
-    settingsManager,
-    ...workerExtensionLoaderOptions(config.workerExtensions),
-    appendSystemPromptOverride: (base) => [...base, workerSystemPrompt(input.worker)],
-  });
-  const options: CreateAgentSessionOptions = {
-    cwd: input.cwd,
-    agentDir: config.agentDir,
-    model: input.model,
-    ...(config.thinkingLevel === undefined ? {} : { thinkingLevel: config.thinkingLevel }),
-    modelRuntime: config.modelRuntime,
-    resourceLoader,
-    sessionManager,
-    settingsManager,
-    customTools: config.customTools?.(input.worker.name) ?? [],
-  };
+  const extensionOptions = workerExtensionLoaderOptions(config.workerExtensions);
   // Loading the loader and creating the session are what re-enters this package in a worker's own
   // cwd; both run inside the guard so the package's factory can short-circuit there.
   const result = await runInWorkerSpawnContext(async () => {
-    await resourceLoader.reload();
+    const resourceLoader = await resourceLoaderFor(
+      config,
+      input,
+      settingsManager,
+      extensionOptions,
+    );
+    const options: CreateAgentSessionOptions = {
+      cwd: input.cwd,
+      agentDir: config.agentDir,
+      model: input.model,
+      ...(config.thinkingLevel === undefined ? {} : { thinkingLevel: config.thinkingLevel }),
+      modelRuntime: config.modelRuntime,
+      resourceLoader,
+      sessionManager,
+      settingsManager,
+      customTools: config.customTools?.(input.worker.name) ?? [],
+    };
     const create = config.createSession ?? ((request) => createAgentSession(request.options));
     return create({ name: input.worker.name, options });
   });
