@@ -4,9 +4,20 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../board/board-store.ts";
 import type { RosterMember } from "../runtime/roster.ts";
+import type { LiveTranscript } from "../runtime/worker-runtime.ts";
 import { POINTER, STATE_MARK, STATE_TOKEN } from "./marks.ts";
 import type { PlanView } from "./plan.ts";
 import { type Paint, PLAIN } from "./style.ts";
+
+/**
+ * Where one member's transcript comes from: its live session, whose entries the runtime already
+ * holds in memory, or the session file a stopped member left behind. A live source carries no path,
+ * so a live member's file cannot be opened at all rather than merely not being opened by
+ * convention; `kind` also gives the two cache-key shapes an unambiguous prefix.
+ */
+export type SwarmTranscript =
+  | { kind: "live"; entries: LiveTranscript }
+  | { kind: "file"; file: string };
 
 /** Everything the panel reads from one swarm; the extension builds it over its bound session. */
 export interface SwarmPanelSource {
@@ -15,7 +26,11 @@ export interface SwarmPanelSource {
   posts(limit: number): readonly BoardPost[];
   /** The `<swarmDir>/plan.json` view; read only where the overview draws it. */
   plan(): Promise<PlanView | null>;
+  /** The `plan.json` the cached plan is keyed on; `plan()` stays the reader. */
+  planFile: string;
   transcriptFile(member: string): string | undefined;
+  /** Where one member's transcript comes from, or `undefined` when it has none. */
+  transcript(member: string): SwarmTranscript | undefined;
   /**
    * One call per board post and committed roster write. `SwarmPanel` refreshes on each call and
    * unsubscribes by invoking the returned function, so a disposed panel is never redrawn.
@@ -337,6 +352,31 @@ const messageText = (content: unknown): string | undefined => {
     .map((part) => part.text);
   const text = flatText(parts.join(" "));
   return text === "" ? undefined : text;
+};
+
+/**
+ * The cache key of one session file: its path with the `mtimeMs:size` that says whether it moved. A
+ * path that cannot be stat'ed keeps a key of its own, so a missing file is not re-read every tick
+ * and one that appears is still read.
+ */
+export const fileKey = async (file: string): Promise<string> => {
+  throw new Error(`fileKey is not implemented yet: ${file}`);
+};
+
+/** The cache key of one transcript: the live session and its entry count, or the file's own key. */
+export const transcriptKey = async (transcript: SwarmTranscript): Promise<string> => {
+  throw new Error(`transcriptKey is not implemented yet: ${transcript.kind}`);
+};
+
+/** The newest `limit` messages of one transcript, oldest first, as `role: text`. */
+export const transcriptLines = async (
+  transcript: SwarmTranscript,
+  limit: number,
+  flat: boolean,
+): Promise<string[]> => {
+  throw new Error(
+    `transcriptLines is not implemented yet: ${transcript.kind} ${limit} ${String(flat)}`,
+  );
 };
 
 /**

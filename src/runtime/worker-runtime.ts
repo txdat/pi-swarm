@@ -5,6 +5,7 @@ import {
   type AgentSessionEvent,
   getAgentDir,
   ModelRuntime,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type {
   BoardPost,
@@ -57,6 +58,17 @@ export interface WorkerRuntimeOptions {
   maxLiveWorkers?: number;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
+}
+
+/**
+ * The read-only session members the `/swarm` panel keys and draws one live transcript by. It is
+ * deliberately not the `AgentSession`: the panel may read a conversation, never prompt, dispose, or
+ * append to it.
+ */
+export interface LiveTranscript {
+  getSessionId(): string;
+  getEntryCount(): number;
+  getEntries(): SessionEntry[];
 }
 
 export interface SpawnWorkerInput {
@@ -230,6 +242,14 @@ export class WorkerRuntime {
   isLive(name: string): boolean {
     const live = this.#live.get(name);
     return live !== undefined && !live.disposed;
+  }
+
+  /**
+   * A live member's conversation as it already sits in memory, or `undefined` once it is no longer
+   * live; the panel reads a live transcript from here instead of opening the session file.
+   */
+  liveTranscript(name: string): LiveTranscript | undefined {
+    throw new Error(`liveTranscript is not implemented yet: ${name}`);
   }
 
   /**

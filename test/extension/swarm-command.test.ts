@@ -647,3 +647,54 @@ test("k in the overlay kills the selected worker after a confirmation", async (t
   );
   assert.equal(status.killedCount, 1, JSON.stringify(status));
 });
+
+test("the overlay draws a live worker from memory and a stopped member from its file", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const w2File = await sessionFileWith(harness.repo, path.join(harness.base, "w2"), ["other"]);
+  await writeRoster(harness.swarmDir, "Demo", [
+    coordinator({ model: harness.modelRef }),
+    member("w2", { state: "stopped", sessionFile: w2File }),
+  ]);
+  const instance = await harness.start({ mode: "tui" });
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  await spawn(instance, harness.modelRef, "w1");
+  await harness.sessionFor("w1").waitForIdle();
+  // The roster order is the spawned row's, so the overlay opens on `w2` and the test selects `w1`.
+  const liveFile = harness.sessionFor("w1").sessionManager.getSessionFile();
+  if (liveFile === undefined) throw new Error("the spawned worker has no session file");
+  const stale = await sessionFileWith(harness.repo, path.join(harness.base, "stale"), [
+    "stale file text",
+  ]);
+  await writeFile(liveFile, await readFile(stale, "utf8"));
+
+  await instance.command("swarm");
+  await instance.command("swarm");
+  const call = instance.uiCalls.custom.at(-1);
+  if (call === undefined) throw new Error("no overlay was opened");
+  const factory = call[0] as (
+    tui: TUI,
+    theme: unknown,
+    keybindings: unknown,
+    done: (result: undefined) => void,
+  ) => SwarmPanel;
+  const panel = factory(fakeTui(), undefined, {}, () => undefined);
+  t.after(() => panel.dispose());
+  panel.selectMember("w1");
+  await panel.refresh();
+
+  const first = [...panel.render(100)].join("\n");
+  assert.ok(first.includes("Preview: w1"), first);
+  assert.ok(first.includes("user: work"), first);
+  assert.ok(first.includes("assistant: acknowledged"), first);
+  // The live member's own file holds other bytes; a live draw never opens it.
+  assert.equal(first.includes("stale file text"), false, first);
+  assert.equal(first.includes("other"), false, first);
+
+  panel.selectMember("w2");
+  await panel.refresh();
+  const second = [...panel.render(100)].join("\n");
+  assert.ok(second.includes("Preview: w2"), second);
+  assert.ok(second.includes("user: other"), second);
+  assert.equal(second.includes("assistant: acknowledged"), false, second);
+});
