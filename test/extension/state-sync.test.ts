@@ -93,20 +93,22 @@ test("drawing the widget leaves the coordinator's readSeq to its own reads", asy
   await panel.refresh();
   await panel.refresh();
 
-  // Seq 4 is on a channel the coordinator cannot see, so the panel's newest visible post is seq 3
-  // and the coordinator has still read nothing. The newest post's line goes to the footer status,
-  // so the widget drawing it cannot move the coordinator's own read cursor.
+  // Seq 4 is on a channel the coordinator was never assigned but now reads, so it is the newest
+  // post the panel and the coordinator's own view both hold, while the coordinator has still read
+  // nothing. The newest post's line goes to the footer status, so the widget drawing it cannot move
+  // the coordinator's own read cursor.
   assert.equal((await boardRow(instance, "coordinator")).readSeq, 0);
   const lines = panel.render(80);
   assert.equal(lines.length, 1, lines.join("\n"));
-  assert.ok(lines[0]?.endsWith("#3"), `summary line: ${lines[0]}`);
+  assert.ok(lines[0]?.endsWith("#4"), `summary line: ${lines[0]}`);
+  assert.deepEqual(instance.uiCalls.setStatus.at(-1), ["swarm", "#4 w1: four"]);
 
   const posts = toolResult<{ posts: { seq: number }[] }>(await instance.call("read_board", {}));
   assert.deepEqual(
     posts.posts.map((post) => post.seq),
-    [1, 2, 3],
+    [1, 2, 3, 4],
   );
-  assert.equal((await boardRow(instance, "coordinator")).readSeq, 3);
+  assert.equal((await boardRow(instance, "coordinator")).readSeq, 4);
   panel.dispose();
 });
 
@@ -130,10 +132,10 @@ test("restoring a swarm parks each member at its visible head without moving its
   const coordinatorRow = await boardRow(instance, "coordinator");
   const workerRow = await boardRow(instance, "w1");
 
-  // Neither member is a monitor, so seq 3 on "side" is invisible to both and seq 2 is the head.
-  // The board's read position still stands at 0: a restore that parked through a read would have
-  // moved it to the head instead.
-  assert.equal(coordinatorRow.parkedOn, 2);
+  // The coordinator reads every channel, so seq 3 on "side" is the head it parks on; the worker was
+  // given "main" alone and parks at seq 2. The board's read position still stands at 0 for both: a
+  // restore that parked through a read would have moved it to the head instead.
+  assert.equal(coordinatorRow.parkedOn, 3);
   assert.equal(workerRow.parkedOn, 2);
   assert.equal(coordinatorRow.readSeq, 0);
   assert.equal(workerRow.readSeq, 0);

@@ -27,11 +27,15 @@ const mentions = (post: BoardPost, member: string): boolean =>
   post.member !== member && (post.mentions.includes(member) || post.mentions.includes("all"));
 
 /**
- * The board's channel rule, restated where the post observer applies it: a monitor sees every
- * channel, `main` reaches every member, and any other member sees the channels it was given.
+ * The board's channel rule, restated where the post observer applies it: a monitor and the
+ * coordinator see every channel, `main` reaches every member, and any other member sees the
+ * channels it was given.
  */
 const visibleTo = (member: RosterMember, channel: string): boolean =>
-  member.role === "monitor" || channel === MAIN_CHANNEL || member.channels.includes(channel);
+  member.role === "monitor" ||
+  member.role === "coordinator" ||
+  channel === MAIN_CHANNEL ||
+  member.channels.includes(channel);
 
 export interface ModelRef {
   provider: string;
@@ -283,8 +287,8 @@ export class SwarmSession {
           delivered.set(deliversTo, Math.max(deliveredFor(deliversTo), post.seq));
         }
         // One visibility expression for every member, as the board's own rule reads: `main` always
-        // reaches a member, a monitor reaches every channel, and any other member reaches the
-        // channels it was given.
+        // reaches a member, a monitor and the coordinator reach every channel, and any other member
+        // reaches the channels it was given.
         for (const member of roster.members()) {
           if (post.seq <= deliveredFor(member.name)) continue;
           // A post never reaches the member that wrote it, on this route as on the board's own.

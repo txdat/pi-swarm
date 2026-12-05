@@ -67,10 +67,47 @@ test("channel visibility decides what a reader reads", async (t) => {
   await store.postMessage({ member: "coordinator", text: "c", channel: "ops" });
 
   assert.deepEqual(postSeqs(store.readBoard({ member: "dev", seqs: [1, 2, 3] })), [1, 2]);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", seqs: [1, 2, 3] })), [1]);
+  assert.deepEqual(
+    postSeqs(store.readBoard({ member: "coordinator", seqs: [1, 2, 3] })),
+    [1, 2, 3],
+  );
   assert.deepEqual(postSeqs(store.readBoard({ member: "mon", seqs: [1, 2, 3] })), [1, 2, 3]);
   assert.deepEqual(postSeqs(store.readBoard({ member: "dev", channel: "ops" })), []);
   assert.deepEqual(postSeqs(store.readBoard({ member: "dev", since: 0 })), [1, 2]);
+});
+
+test("the coordinator reads every channel as a monitor does", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator({ channels: ["main"] }),
+      member("dev", { channels: ["main", "dev"] }),
+      member("mon", { role: "monitor", channels: ["main"] }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  await store.postMessage({ member: "coordinator", text: "a" });
+  await store.postMessage({ member: "coordinator", text: "b", channel: "dev" });
+  await store.postMessage({ member: "coordinator", text: "c", channel: "ops" });
+
+  // A read-only view of the coordinator's own row, so every assertion below can tell that the read
+  // it follows moved the counter to the post it read and no further.
+  const coordinatorReadSeq = (): number | undefined =>
+    rosterRow(store.readBoard({ member: "coordinator", status: true }), "coordinator")?.readSeq;
+
+  assert.deepEqual(
+    postSeqs(store.readBoard({ member: "coordinator", seqs: [1, 2, 3] })),
+    [1, 2, 3],
+  );
+  assert.equal(coordinatorReadSeq(), 3);
+  assert.deepEqual(
+    store.recentPosts("coordinator", 2).map((post) => post.seq),
+    [2, 3],
+  );
+  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", channel: "ops" })), [3]);
+  assert.equal(coordinatorReadSeq(), 3);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "dev", seqs: [1, 2, 3] })), [1, 2]);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "mon", seqs: [1, 2, 3] })), [1, 2, 3]);
 });
 
 test("readSeq follows the highest returned post and never rewinds", async (t) => {

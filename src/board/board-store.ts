@@ -680,9 +680,16 @@ export class BoardStore {
     return posts.reverse();
   }
 
+  /**
+   * Whether `name` may see a post on `channel`. Two roles reach every channel: the monitor, which
+   * watches the whole swarm, and the coordinator, which sees every channel as the monitor does, the
+   * way `agy`'s coordinator watches all of them. The role decides this and not the member's
+   * `channels`, which only records what a spawn asked for and is what the status tables display, so
+   * a coordinator is never limited to the channels its roster row names.
+   */
   #visibleTo(name: string, channel: string): boolean {
     const target = this.#member(name);
-    if (target?.role === "monitor") return true;
+    if (target?.role === "monitor" || target?.role === "coordinator") return true;
     if (channel === MAIN_CHANNEL) return true;
     return target?.channels.includes(channel) ?? false;
   }

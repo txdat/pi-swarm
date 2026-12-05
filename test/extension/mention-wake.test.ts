@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { readBoardFile, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
+import { readBoardFile, toolResults, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 import {
   createExtensionHarness,
   type ExtensionHarness,
@@ -516,6 +516,52 @@ test("a mention the post's channel cannot reach is reported instead of looking s
   const row = await boardRow(instance, "w1");
   assert.equal(row.readSeq, 0);
   assert.equal(row.parkedOn, null);
+});
+
+test("a mention of the coordinator on a worker's own channel wakes it without a warning", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([
+      fauxToolCall("post_message", { text: "@coordinator please check", channel: "backend" }),
+    ]),
+    fauxAssistantMessage("posted"),
+  ]);
+  const instance = await harness.start();
+  await instance.call("swarm_wait", { since: 0 });
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "watch backend",
+    channels: ["main", "backend"],
+    model: harness.modelRef,
+  });
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the coordinator wake",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+
+  // The brief is seq 1 on "main" and the worker's own post is seq 2 on the channel it was given,
+  // which the coordinator was never assigned: it reaches the coordinator by role, not by a channel.
+  const [wake] = instance.pi.sent;
+  assert.equal(wake.message.customType, "swarm_wake");
+  assert.equal(wake.message.content, "#2 w1 in backend: @coordinator please check");
+  const posts = (wake.message.details as { posts: Record<string, unknown>[] }).posts;
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].seq, 2);
+  assert.equal(posts[0].member, "w1");
+  assert.equal(posts[0].channel, "backend");
+
+  const receipts = toolResults(harness.sessionFor("w1"))
+    .map((result) => JSON.parse(result.text) as Receipt)
+    .filter((receipt) => typeof receipt.seq === "number");
+  assert.deepEqual(receipts, [{ seq: 2, mentions: ["coordinator"], warnings: [] }]);
+
+  // The park's hand-over and the observer's route must not both take the one post.
+  assert.equal(instance.pi.sent.length, 1);
 });
 
 test("a mention posted while a failed revival runs is reported instead of dropped", async (t) => {
