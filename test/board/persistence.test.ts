@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod } from "node:fs/promises";
+import { chmod, writeFile } from "node:fs/promises";
 import { test } from "node:test";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import { type BoardStore, BoardWriteError } from "../../src/board/board-store.ts";
@@ -141,6 +141,77 @@ test("a reopened store reports each member's newest post in the status table", a
   // The reload continues the durable sequence, so restoring the counters costs no seq.
   assert.equal((await reopened.postMessage({ member: "bob", text: "four" })).seq, 4);
   assert.equal((await readLines(fx.boardFile)).length, 4);
+});
+
+/** A hand-written durable line, as a board this store did not write would carry it. */
+const durableLine = (seq: number, text: string): string =>
+  JSON.stringify({
+    seq,
+    ts: "2025-01-01T00:00:00.000Z",
+    member: "coordinator",
+    channel: "main",
+    text,
+    mentions: [],
+  });
+
+const isSeqOrderError = (error: unknown, line: number): boolean => {
+  assert.ok(error instanceof Error, `expected an Error, got ${String(error)}`);
+  assert.match(error.message, /board\.jsonl/);
+  assert.match(error.message, new RegExp(`line ${line}\\b`));
+  assert.match(error.message, /ascend/i);
+  return true;
+};
+
+test("a board whose seqs are out of order rejects open, naming the file and the line", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  await writeFile(
+    fx.boardFile,
+    `${[durableLine(3, "c"), durableLine(1, "a"), durableLine(2, "b")].join("\n")}\n`,
+  );
+
+  await assert.rejects(fx.open(), (error: unknown) => isSeqOrderError(error, 2));
+});
+
+test("a board with a duplicate seq rejects open, naming the file and the line", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  await writeFile(
+    fx.boardFile,
+    `${[durableLine(1, "a"), durableLine(2, "b"), durableLine(2, "c")].join("\n")}\n`,
+  );
+
+  await assert.rejects(fx.open(), (error: unknown) => isSeqOrderError(error, 3));
+});
+
+test("a board whose seqs ascend still opens and reads exactly as before", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  await writeFile(
+    fx.boardFile,
+    `${[durableLine(1, "a"), durableLine(2, "b"), durableLine(3, "c")].join("\n")}\n`,
+  );
+
+  const store = await fx.open();
+  const read = store.readBoard({ member: "coordinator" });
+  assert.equal(read.kind, "posts");
+  assert.deepEqual(read.kind === "posts" ? read.posts.map((post) => [post.seq, post.text]) : [], [
+    [1, "a"],
+    [2, "b"],
+    [3, "c"],
+  ]);
+  const since = store.readBoard({ member: "coordinator", since: 1 });
+  assert.deepEqual(since.kind === "posts" ? since.posts.map((post) => post.seq) : [], [2, 3]);
+  const status = store.readBoard({ member: "coordinator", status: true });
+  assert.equal(
+    status.kind === "roster"
+      ? status.members.find((row) => row.name === "coordinator")?.lastPostSeq
+      : undefined,
+    3,
+  );
+
+  // The reload continues the durable sequence, as it does for a board the store wrote itself.
+  assert.equal((await store.postMessage({ member: "coordinator", text: "d" })).seq, 4);
 });
 
 test("a reopened store keeps readSeq at 0 and still delivers the posts it restored", async (t) => {
