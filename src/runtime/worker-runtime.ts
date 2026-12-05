@@ -56,6 +56,12 @@ export interface WorkerRuntimeOptions {
   thinkingLevel?: ThinkingLevel;
   /** The live workers one swarm may hold at once, including a revival; defaults to 8. */
   maxLiveWorkers?: number;
+  /**
+   * How long a worker may stay `waiting` before its session is disposed and the member is moved to
+   * `stopped`, freeing its live-worker slot while its conversation stays on disk for the mention
+   * that revives it. In milliseconds; `0` or absent never suspends a worker, which is the default.
+   */
+  idleTimeoutMs?: number;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
 }
@@ -139,6 +145,14 @@ interface LiveWorker {
   dispatching: boolean;
   failing: boolean;
   disposed: boolean;
+  /**
+   * How many turns this session has been handed. A suspension captures it before writing its own
+   * transition, so a value that moved means a turn started in the window — including one that also
+   * settled there, which by then no busy predicate can still see.
+   */
+  turns: number;
+  /** The pending idle-suspension deadline, or `undefined` when none is armed. */
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /**
@@ -180,6 +194,13 @@ const started = (): StartedSignal => {
 /** The text a wake dispatches, so the worker knows which post woke it without reading the board. */
 const wakeText = (post: BoardPost): string =>
   `#${post.seq} ${post.member} in ${post.channel}: ${post.text}`;
+
+/**
+ * Whether a live member is in the middle of work, so a suspension must leave it alone: a turn it is
+ * dispatching or streaming, a failed turn it is recovering, or a board wake it still has to take.
+ */
+const isBusy = (live: LiveWorker): boolean =>
+  live.dispatching || live.failing || live.session.isStreaming || live.pending.length > 0;
 
 /**
  * The live sessions behind roster members: it spawns a worker through the real Pi SDK, dispatches
@@ -414,6 +435,8 @@ export class WorkerRuntime {
       dispatching: false,
       failing: false,
       disposed: false,
+      turns: 0,
+      timer: undefined,
     };
     live.unsubscribe = this.#observe(input.name, session);
     this.#live.set(input.name, live);
@@ -522,6 +545,9 @@ export class WorkerRuntime {
     this.board.unregisterWait(name);
     const live = this.#live.get(name);
     if (live !== undefined) {
+      // The deadline a settled turn armed is cancelled before the session goes, so no suspension
+      // can fire against a member that is already torn down.
+      this.#clearIdleTimeout(live);
       live.disposed = true;
       live.unsubscribe();
       this.#live.delete(name);
@@ -718,6 +744,8 @@ export class WorkerRuntime {
           dispatching: false,
           failing: false,
           disposed: false,
+          turns: 0,
+          timer: undefined,
         };
         this.#live.set(name, live);
         try {
@@ -762,6 +790,7 @@ export class WorkerRuntime {
 
   async dispose(): Promise<void> {
     for (const [name, live] of [...this.#live]) {
+      this.#clearIdleTimeout(live);
       live.disposed = true;
       live.unsubscribe();
       this.#live.delete(name);
@@ -817,6 +846,7 @@ export class WorkerRuntime {
     this.#live.clear();
     const aborts: Promise<void>[] = [];
     for (const worker of live) {
+      this.#clearIdleTimeout(worker);
       worker.disposed = true;
       worker.unsubscribe();
       aborts.push(
@@ -882,6 +912,11 @@ export class WorkerRuntime {
   async #dispatch(name: string, text: string): Promise<void> {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed) return;
+    // Every turn starts here — a brief, a wake, a revival, a model switch — so cancelling the idle
+    // deadline here is what keeps a pending suspension from disposing a member that just took work,
+    // and the counter is what the suspension reads if that turn also settles inside its window.
+    this.#clearIdleTimeout(live);
+    live.turns += 1;
     live.dispatching = true;
     await this.#markWorking(name);
     const signal = started();
@@ -908,6 +943,18 @@ export class WorkerRuntime {
    */
   #armPark(member: string, posts: readonly BoardPost[]): boolean {
     const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
+    return this.#armParkAt(member, since);
+  }
+
+  /**
+   * Arm a mentions park at `since` and hand over anything newer the member is unread on, so a post
+   * that landed while it had no subscription is not lost. Returns whether the park was armed: an
+   * unread post that is handed over leaves no park behind for the caller to clear. Both callers arm
+   * the same park — a member that just settled, and one a suspension found holding none — so there
+   * is no mode to pass: a park the member made for itself never reaches this helper, which is what
+   * keeps its own point and mode.
+   */
+  #armParkAt(member: string, since: number): boolean {
     const armed = this.board.wait({ member, since, mentionsOnly: true });
     if (armed.status === "unread") {
       // A mention that landed while the revival was running is unread at `since`; hand it over so the
@@ -916,6 +963,26 @@ export class WorkerRuntime {
       return false;
     }
     return true;
+  }
+
+  /**
+   * The point a member's current park sits at, or `null` when the board holds none for it. The
+   * board's own roster view is the one place a park's point lives, so a suspension reads it rather
+   * than keeping a second copy that could disagree.
+   */
+  #parkedAt(name: string): number | null {
+    const status = this.board.readBoard({ member: name, status: true });
+    if (status.kind !== "roster") return null;
+    const row = status.members.find((member) => member.name === name);
+    return row?.parkedOn ?? null;
+  }
+
+  /** The seq of the last post a member may see, where a member that holds no park re-parks. */
+  #visibleHead(name: string): number {
+    // Reading here must not look like a read by the member: the newest visible post comes from
+    // `recentPosts`, which moves no read position, the same expression a restore parks at.
+    const recent = this.board.recentPosts(name, 1);
+    return recent.at(-1)?.seq ?? 0;
   }
 
   async #flushWakes(name: string): Promise<void> {
@@ -929,6 +996,109 @@ export class WorkerRuntime {
     if (live.pending.length === 0) return;
     const posts = live.pending.splice(0, live.pending.length);
     await this.#dispatch(name, posts.map(wakeText).join("\n"));
+  }
+
+  /**
+   * Arm a settled worker's idle deadline. Nothing is armed for a host that configured no timeout or
+   * `0`, so an unset setting keeps today's behavior exactly: a `waiting` worker stays live until the
+   * swarm ends. The deadline is `unref`'d, the rule the watchdog's interval already follows, so a
+   * pending suspension never keeps Pi's process alive.
+   */
+  #armIdleTimeout(name: string): void {
+    const timeoutMs = this.options.idleTimeoutMs;
+    if (timeoutMs === undefined || timeoutMs <= 0) return;
+    const live = this.#live.get(name);
+    if (live === undefined || live.disposed) return;
+    // A member that is not idle in this exact sense must never be armed for disposal: a turn it is
+    // dispatching or streaming, a failed turn it is recovering, and a board wake it still has to
+    // take would go with the session.
+    if (isBusy(live)) return;
+    this.#clearIdleTimeout(live);
+    const timer = setTimeout(() => {
+      // A suspension that fails must not become an unhandled rejection on a timer with no caller.
+      void this.#suspendIdle(name).catch(() => undefined);
+    }, timeoutMs);
+    timer.unref();
+    live.timer = timer;
+  }
+
+  /** Cancel a member's pending idle deadline, on every path that starts work or tears it down. */
+  #clearIdleTimeout(live: LiveWorker): void {
+    if (live.timer === undefined) return;
+    clearTimeout(live.timer);
+    live.timer = undefined;
+  }
+
+  /**
+   * Suspend one idle `waiting` worker: write the `stopped` row that frees its live-worker slot, then
+   * dispose the session whose conversation that row's session file keeps. The order is what makes a
+   * mention that lands during the transition reach the session it was meant for: the park is armed
+   * first, while the row still reads `waiting`, so a post written in the window is handed to the
+   * live session instead of being dropped, and the re-verification below then finds the member busy
+   * and suspends nothing. A member that cannot be reopened is never suspended, because that would
+   * turn a live idle worker into one every later mention could only warn about.
+   */
+  async #suspendIdle(name: string): Promise<void> {
+    if (this.#closed) return;
+    const live = this.#live.get(name);
+    if (live === undefined || live.disposed) return;
+    const member = this.roster.get(name);
+    // Only a `waiting` worker is suspended. A monitor is driven by the watchdog's tick, which reaches
+    // only a live session, so a suspended one would end stall monitoring with no signal; the
+    // coordinator is the host's own session and never enters `#live` at all.
+    if (member === undefined || member.role !== "worker" || member.state !== "waiting") return;
+    if (isBusy(live)) return;
+    // The live session's own file first, so the row names the conversation this session wrote.
+    const sessionFile = live.session.sessionFile ?? member.sessionFile;
+    if (sessionFile === undefined || sessionFile === null) return;
+
+    const turns = live.turns;
+    // A park first, and the point it leaves armed second: the board is the only route into a
+    // `stopped` member, so arming after the write would leave a window in which a mention is neither
+    // an observer target nor a park's. A park the member made for itself is left exactly as it is,
+    // mode and point, so an explicit `mentions_only: false` wait keeps its reach.
+    if (this.#parkedAt(name) === null) this.#armParkAt(name, this.#visibleHead(name));
+    const parkedOn = this.#parkedAt(name) ?? this.#visibleHead(name);
+    await this.roster.update(name, { state: "stopped", parkedOn, sessionFile });
+
+    // The two write orders are indistinguishable from here, so the row alone cannot answer whether
+    // the member took work. The re-verification reads the same busy set, plus the turn counter and
+    // the row, and only a member that is still this suspension's idle one is disposed.
+    const current = this.#live.get(name);
+    if (this.#closed || current !== live) return;
+    const row = this.roster.get(name);
+    if (isBusy(live) || live.turns !== turns || row?.state !== "stopped") {
+      // A turn started inside the window — or a wake it still holds, or a recovery it is in — so the
+      // member is live and the row must not read `stopped` over it: the post observer skips that row
+      // and the member would be unreachable until a reload. Repair the row to what the live member
+      // is and record the park point this leaves armed, so the roster and the board agree and a
+      // restore re-parks where the member already is. Nothing else is written.
+      const state: RosterState = isBusy(live) ? "working" : "waiting";
+      if (this.#parkedAt(name) === null) this.#armParkAt(name, this.#visibleHead(name));
+      await this.roster.update(name, {
+        state,
+        parkedOn: this.#parkedAt(name) ?? this.#visibleHead(name),
+      });
+      return;
+    }
+
+    live.disposed = true;
+    live.unsubscribe();
+    this.#clearIdleTimeout(live);
+    this.#live.delete(name);
+    // A mention that lands between this removal and the abort's resolution finds no live entry, so
+    // it revives the member and opens a second session on the same file while this one is still
+    // aborting. The aborting session is idle by then, so no wrong result follows: what the old
+    // session may still append after the new one's snapshot is left for the next reopen to show, and
+    // closing that window would need the disposal to hold the section against a revival.
+    await live.session.abort().catch(() => undefined);
+    // The removal above is the claim: every other owner — `kill`, `dispose`, `shutdown`, another
+    // suspension — reaches a session only through `#live`, and this entry left that map in the same
+    // synchronous block that marked it disposed, so no other owner can reach this session now and
+    // this call is its only one. Re-reading `#closed` here would leak instead of protect: a teardown
+    // that began during this abort already dropped the entry from its own snapshot, so a `#closed`
+    // branch would skip the one dispose that can still run.
+    live.session.dispose();
   }
 
   async #onEvent(name: string, event: AgentSessionEvent): Promise<void> {
@@ -963,6 +1133,9 @@ export class WorkerRuntime {
     // must not overwrite that turn's `working` with `waiting`: the worker is busy again.
     if (live.dispatching || live.session.isStreaming) return;
     await this.roster.update(name, { state: "waiting" });
+    // The row is the idle state this deadline is measured from; a member that took work again in
+    // the meantime is refused by the arm's own re-check.
+    this.#armIdleTimeout(name);
   }
 
   /** Return a failed worker to `waiting` and tell the member responsible for it. */
@@ -988,6 +1161,9 @@ export class WorkerRuntime {
     // streaming session and an empty queue are refused, and `#flushWakes` splices `pending` before
     // it prompts, so a failure of the flushed turn hands the next recovery nothing and cannot loop.
     await this.#flushWakes(name);
+    // A recovered member is idle again once its queued wakes are prompted, so this is where its idle
+    // deadline is measured from; the arm refuses a member the flush left streaming or holding more.
+    this.#armIdleTimeout(name);
   }
 
   /**

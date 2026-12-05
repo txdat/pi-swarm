@@ -57,6 +57,11 @@ export interface SwarmSessionOptions {
   coordinatorModel: string | null;
   /** The live workers one swarm may hold at once; the runtime's default applies when omitted. */
   maxLiveWorkers?: number;
+  /**
+   * How long a worker may stay `waiting` before its session is disposed and it is suspended; in
+   * milliseconds, where `0` or an absent value never suspends one.
+   */
+  idleTimeoutMs?: number;
   /** The host's own model switch; `false` when the ref has no configured credentials. */
   setCoordinatorModel: (ref: string) => Promise<boolean>;
   modelRuntime?: ModelRuntime;
@@ -351,6 +356,7 @@ export class SwarmSession {
         ? {}
         : { workerExtensions: options.workerExtensions }),
       ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
+      ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
       customTools: (name) => {
         if (orchestrator === undefined || runtime === undefined) {
           throw new Error("the worker tools were built before the orchestrator existed");

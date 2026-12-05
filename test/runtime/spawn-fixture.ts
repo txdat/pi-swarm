@@ -48,6 +48,8 @@ export interface SpawnHarnessOptions {
    * stand at that moment, so a test can count and inspect the writes one action costs.
    */
   recordCommits?: boolean;
+  /** How long a worker may stay `waiting` before it is suspended; omitted never suspends. */
+  idleTimeoutMs?: number;
 }
 
 /** One durable roster commit, as a test measures it. */
@@ -226,6 +228,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     sessionDir,
     workerExtensions: options.workerExtensions ?? "none",
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
+    ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
     customTools: (name) => {
       if (orchestrator === undefined) throw new Error("the orchestrator is not ready");
       return createWorkerTools({ caller: name, orchestrator, runtime: runtime as WorkerRuntime });
