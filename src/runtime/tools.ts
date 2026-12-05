@@ -156,7 +156,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "read_board",
     label: "Read Board",
     description:
-      "Read board posts visible to the calling member, or the roster table with status: true.",
+      "Read board posts visible to the calling member: the 10 newest visible posts when `since` is omitted, otherwise the oldest up to `limit` (default 10) visible posts after `since`, or exactly the posts `seqs` names; with status: true, the roster table instead. Pass `since` as the last `#seq` you saw, and do not read a post a wake already showed you: the wake line `#<seq> <member> in <channel>: <text>` already carries it.",
     parameters: readParameters,
     execute: async (_toolCallId, params) =>
       result(
