@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { SwarmError } from "../../src/runtime/errors.ts";
@@ -74,6 +74,54 @@ test("a failed write keeps the previous file and leaves no temporary file", asyn
 
     await store.setTitle("Second");
     assert.equal((await readRoster(fixture.rosterFile)).title, "Second");
+  } finally {
+    await chmod(fixture.swarmDir, 0o700).catch(() => undefined);
+    await fixture.cleanup();
+  }
+});
+
+test("a write recreates a removed swarm directory and a failed temporary open keeps the previous roster", async (t) => {
+  const fixture = await createSwarmFixture();
+  try {
+    const store = await RosterStore.open({
+      swarmDir: fixture.swarmDir,
+      coordinatorModel: "anthropic/claude-sonnet-4",
+    });
+    await store.setTitle("A");
+
+    await rm(fixture.swarmDir, { recursive: true, force: true });
+    await store.setTitle("B");
+    assert.deepEqual(await readdir(fixture.swarmDir), ["roster.json"]);
+    assert.equal((await readRoster(fixture.rosterFile)).title, "B");
+    assert.equal((await RosterStore.open({ swarmDir: fixture.swarmDir })).title, "B");
+
+    await t.test("an unwritable directory rejects at the temporary file's open", async (t) => {
+      if (process.getuid?.() === 0) {
+        t.skip("root ignores directory permissions");
+        return;
+      }
+      await chmod(fixture.swarmDir, 0o500);
+      try {
+        await assert.rejects(store.setTitle("C"), (error: unknown) => {
+          assert.ok(error instanceof SwarmError, `setTitle threw ${String(error)}`);
+          assert.match(error.message, /^roster write failed at /);
+          assert.ok(
+            error.message.includes(fixture.rosterFile),
+            `message names ${fixture.rosterFile}: ${error.message}`,
+          );
+          assert.equal((error.cause as NodeJS.ErrnoException).code, "EACCES");
+          return true;
+        });
+      } finally {
+        await chmod(fixture.swarmDir, 0o700);
+      }
+
+      assert.equal((await readRoster(fixture.rosterFile)).title, "B");
+      assert.deepEqual(
+        (await readdir(fixture.swarmDir)).filter((entry) => entry.endsWith(".tmp")),
+        [],
+      );
+    });
   } finally {
     await chmod(fixture.swarmDir, 0o700).catch(() => undefined);
     await fixture.cleanup();
