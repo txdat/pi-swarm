@@ -423,28 +423,33 @@ const wholeLines = (text: string, atFileStart: boolean): string => {
  * then the whole lines it holds, parsed by the same parser the session writer's format already has.
  * A window holding fewer than `limit` messages doubles, so one message longer than a window still
  * draws whole; the read stops at `limit` messages or at the file's first byte, so a file holding
- * fewer answers exactly its own messages. A file that cannot be opened answers none, because a
- * missing session file must draw an empty transcript instead of rejecting the refresh.
+ * fewer answers exactly its own messages.
+ *
+ * Every failure of that bounded read — a file that is gone, a path that opens and then refuses to be
+ * read, an I/O error, a close that fails — answers none, because it draws an empty transcript where
+ * a rejection would end the tick: the panel's own `#schedule` discards a rejected refresh, and an
+ * unhandled rejection there ends the host process. The handle is closed on the way out either way.
  */
 const fileTail = async (file: string, limit: number, flat: boolean): Promise<string[]> => {
-  let handle: FileHandle;
+  let handle: FileHandle | undefined;
   try {
-    handle = await open(file, "r");
-  } catch {
-    return [];
-  }
-  try {
-    const { size } = await handle.stat();
+    const opened = await open(file, "r");
+    handle = opened;
+    const { size } = await opened.stat();
     for (let window = TAIL_WINDOW; ; window *= 2) {
       const start = Math.max(0, size - window);
       const buffer = Buffer.alloc(size - start);
-      if (buffer.length > 0) await handle.read(buffer, 0, buffer.length, start);
+      if (buffer.length > 0) await opened.read(buffer, 0, buffer.length, start);
       const entries = parseSessionEntries(wholeLines(buffer.toString("utf8"), start === 0));
       const lines = messagesOf(entries, limit, flat);
       if (lines.length >= limit || start === 0) return lines;
     }
+  } catch {
+    return [];
   } finally {
-    await handle.close();
+    // A close that fails cannot change what the caller draws, and swallowing it here is what keeps
+    // it from replacing an answer this read already reached.
+    await handle?.close().catch(() => undefined);
   }
 };
 
