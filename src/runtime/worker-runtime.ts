@@ -281,7 +281,9 @@ export class WorkerRuntime {
    * Spawn a worker. Every step up to the brief is rollback-safe: a workspace or session failure
    * removes the tentative roster row and the workspace this call created, so a failed spawn is
    * indistinguishable from one that never happened, and the board brief is appended only once the
-   * session exists and is durable before the brief is dispatched.
+   * session exists and is durable before the brief is dispatched. A kill that lands before the row
+   * reads `working` ends the spawn instead: the row is the kill's, and the spawn undoes the session
+   * and workspace that kill could not reach, so no member is resurrected and nothing is leaked.
    */
   async spawn(input: SpawnWorkerInput): Promise<SpawnedWorker> {
     if (this.#closed) throw new SwarmError("the swarm is shutting down and cannot spawn a worker");
@@ -343,6 +345,40 @@ export class WorkerRuntime {
     });
     this.#live.set(input.name, live);
 
+    // The spawn owns its session and workspace only until the row reads `working`. A kill can enter
+    // that window: it marks this live entry before it awaits anything, disposes the session, drops
+    // the entry, and writes `killed` — but the row carried no workspace record yet, so it cannot
+    // remove the workspace this call prepared. Both are undone here, by the call that created them.
+    const abandon = async (): Promise<never> => {
+      // `live.disposed` is the one flag a kill and this undo share, so the session is disposed
+      // exactly once: a session the kill took is left alone, and a session this undo takes is gone
+      // from `#live` before the kill looks for it.
+      if (!live.disposed) {
+        live.disposed = true;
+        live.unsubscribe();
+        if (this.#live.get(input.name) === live) this.#live.delete(input.name);
+        await session.abort().catch(() => undefined);
+        session.dispose();
+      }
+      const cleanup = await this.workspace.cleanup(input.name, workspaceRecord);
+      const pending = cleanup.status === "cleanup_pending" ? `; ${cleanup.warning}` : "";
+      throw new SwarmError(`worker "${input.name}" was killed while starting${pending}`);
+    };
+
+    // The row is the authority on whether this member is still alive, and the live entry adds the
+    // one signal the row cannot show yet: a kill queues its `killed` write behind the writes this
+    // spawn is still making, so a row that still reads `spawning` beside a taken entry is already a
+    // killed member. A row that has moved on to `waiting` is not a kill — a mention can wake a
+    // spawning member's session before its brief — so only `killed` and a taken entry undo.
+    const stillLive = (): boolean => {
+      if (live.disposed) return false;
+      const current = this.roster.get(input.name);
+      return current !== undefined && current.state !== "killed";
+    };
+
+    // A member a kill already took is given no brief at all.
+    if (!stillLive()) await abandon();
+
     // The brief is posted while the row still reads `spawning`, which is the state the post
     // observer skips: the spawn's own dispatch below is the brief's one delivery, and a row that
     // already read `working` would let the observer hand the same brief over a second time. The
@@ -359,11 +395,21 @@ export class WorkerRuntime {
       deliversTo: input.name,
     });
 
+    // The brief is durable, so this is the last point the window can be abandoned from: a spawn
+    // that published `working` over a `killed` row would resurrect a member whose session and
+    // workspace are already gone.
+    if (!stillLive()) await abandon();
+
     await this.roster.update(input.name, {
       state: "working",
       sessionFile: session.sessionFile ?? null,
       workspaceRecord,
     });
+
+    // Publishing above is not the last word on the row: a kill that began just before it queues its
+    // `killed` write behind that `working` write, so the row is re-read instead of trusted, and a
+    // spawn whose member is no longer live never reports one.
+    if (!stillLive()) await abandon();
 
     await this.#dispatch(input.name, input.brief);
 

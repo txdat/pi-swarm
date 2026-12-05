@@ -5,9 +5,11 @@ import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { type AgentSession, createAgentSession } from "@earendil-works/pi-coding-agent";
 import type { BoardPost } from "../../src/board/board-store.ts";
+import { SwarmError } from "../../src/runtime/errors.ts";
 import {
   createSpawnHarness,
   firstRequest,
+  parkBriefPost,
   readBoardFile,
   type SpawnHarness,
   waitFor,
@@ -358,6 +360,81 @@ test("a spawn whose session cannot start leaves no partial roster row, workspace
   assert.deepEqual(await readBoardFile(harness.swarmDir), posted);
   assert.deepEqual(await worktrees(harness.repo), []);
   await assert.rejects(stat(path.join(harness.swarmDir, "worktrees", "w2")));
+});
+
+test("a kill while the brief is posting leaves a killed member and no worktree", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  const parked = parkBriefPost(harness);
+  const spawning = add(harness, { name: "w1", brief: "work", workspace: "share" });
+  // Handle the outcome as it settles, so a spawn that rejects while the test is still parking is
+  // observed rather than reported as an unhandled rejection.
+  const outcome = spawning.then(
+    (value) => ({ spawned: true as const, value }),
+    (error: unknown) => ({ spawned: false as const, error }),
+  );
+
+  await parked.reached;
+  // The brief is at the door and the row still reads `spawning`, which is the window a kill enters.
+  assert.equal(harness.runtime.isLive("w1"), true);
+  assert.equal(harness.roster.get("w1")?.state, "spawning");
+  await harness.orchestrator.kill("coordinator", "w1");
+  parked.release();
+
+  const settled = await outcome;
+  assert.equal(harness.roster.get("w1")?.state, "killed");
+  assert.equal(harness.runtime.isLive("w1"), false);
+  assert.equal(harness.runtime.sessionFile("w1"), undefined);
+  assert.equal(settled.spawned, false);
+  if (!settled.spawned) {
+    assert.ok(
+      settled.error instanceof SwarmError,
+      `expected a SwarmError, got ${String(settled.error)}`,
+    );
+    assert.match(settled.error.message, /worker "w1" was killed while starting/);
+  }
+
+  assert.deepEqual(await worktrees(harness.repo), []);
+  await assert.rejects(stat(path.join(harness.swarmDir, "worktrees", "w1")));
+  assert.deepEqual(harness.prompts.get("w1"), []);
+  const rows = await status(harness);
+  assert.equal(
+    rows.members.some((member) => member.name === "w1"),
+    false,
+    JSON.stringify(rows),
+  );
+  assert.equal(rows.killedCount, 1);
+});
+
+test("a kill while the brief is posting resurrects nothing under an inherit workspace", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  const parked = parkBriefPost(harness);
+  const spawning = add(harness, { name: "w1", brief: "work" });
+  const outcome = spawning.then(
+    (value) => ({ spawned: true as const, value }),
+    (error: unknown) => ({ spawned: false as const, error }),
+  );
+
+  await parked.reached;
+  assert.equal(harness.roster.get("w1")?.state, "spawning");
+  await harness.orchestrator.kill("coordinator", "w1");
+  parked.release();
+
+  const settled = await outcome;
+  assert.equal(harness.roster.get("w1")?.state, "killed");
+  assert.equal(harness.runtime.isLive("w1"), false);
+  assert.equal(harness.runtime.sessionFile("w1"), undefined);
+  assert.equal(settled.spawned, false);
+  if (!settled.spawned) {
+    assert.ok(
+      settled.error instanceof SwarmError,
+      `expected a SwarmError, got ${String(settled.error)}`,
+    );
+    assert.match(settled.error.message, /worker "w1" was killed while starting/);
+  }
 });
 
 test("a failed turn returns the worker to waiting and notifies its spawner", async (t) => {
