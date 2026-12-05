@@ -365,6 +365,12 @@ export class SwarmSession {
       },
     });
     const workerRuntime = runtime;
+    // A workspace a kill could not remove stays flagged on its row, and an open is the moment the
+    // transient obstacle (a lock, a busy path) has most likely cleared and the state is re-read from
+    // disk. The retry runs before any park and wake below, so no member is revived into a workspace
+    // this open may remove, and it cannot fail the open: `cleanup` reports a failed removal instead
+    // of throwing, and the retry then writes nothing.
+    await workerRuntime.retryPendingCleanup();
     // The newest post a reload replays decides whether a finished swarm opens dormant: the roster
     // alone cannot tell an active swarm from one the coordinator already posted `[done]` for.
     const restored = board.recentPosts(COORDINATOR, 1).at(-1);
