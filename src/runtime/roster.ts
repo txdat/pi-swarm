@@ -448,8 +448,17 @@ export class RosterStore {
     const temporary = `${this.rosterFile}.${process.pid}.${this.#temporaries}.tmp`;
     let handle: Awaited<ReturnType<typeof openFile>> | undefined;
     try {
-      await mkdir(this.swarmDir, { recursive: true });
-      handle = await openFile(temporary, "w");
+      // The open of the temporary file is the operation that proves <swarmDir> missing, so the
+      // directory is created only when that open fails with ENOENT and no directory creation is
+      // attempted otherwise. A <swarmDir> replaced by a non-directory therefore surfaces the
+      // open's own error, ENOTDIR, without any directory creation.
+      try {
+        handle = await openFile(temporary, "w");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await mkdir(this.swarmDir, { recursive: true });
+        handle = await openFile(temporary, "w");
+      }
       await handle.write(
         `${JSON.stringify({ title: draft.title, members: draft.members }, null, 2)}\n`,
       );
