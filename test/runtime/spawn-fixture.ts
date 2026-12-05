@@ -27,6 +27,12 @@ export interface SpawnSessionRequest {
 export interface SpawnHarnessOptions {
   /** Replaces the real `createAgentSession` call; the default records the session and calls it. */
   createSession?: (request: SpawnSessionRequest) => Promise<CreateAgentSessionResult>;
+  /**
+   * Awaited inside the recorded session creation, before the real session exists: the window a
+   * batch is mid-spawn in. A test holds it to observe a batch's concurrency, or throws from it to
+   * fail exactly one name's session the way the SDK would.
+   */
+  beforeSession?: (name: string) => Promise<void> | void;
   workerExtensions?: "load" | "none";
   /**
    * The host session's own file, as the Pi extension reports it; `undefined` stands for
@@ -70,6 +76,10 @@ export interface SpawnHarness {
   sessions: Map<string, AgentSession>;
   /** Every session creation the harness saw, in order, so a test can count revivals per member. */
   sessionCreations: string[];
+  /** The session creations in flight right now: how far a batch has overlapped at this instant. */
+  readonly sessionsInFlight: number;
+  /** The most session creations the harness ever saw in flight at once. */
+  readonly peakSessionsInFlight: number;
   /** The `customTools` each spawn passed to `createAgentSession`, by worker name. */
   tools: Map<string, ToolDefinition[]>;
   /** The options each spawn passed to `createAgentSession`, by worker name. */
@@ -153,6 +163,8 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
 
   const sessions = new Map<string, AgentSession>();
   const sessionCreations: string[] = [];
+  let sessionsInFlight = 0;
+  let peakSessionsInFlight = 0;
   const tools = new Map<string, ToolDefinition[]>();
   const sessionOptions = new Map<string, CreateAgentSessionOptions>();
   const prompts = new Map<string, { text: string; options: unknown }[]>();
@@ -181,19 +193,26 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   const recordSession = async (request: SpawnSessionRequest): Promise<CreateAgentSessionResult> => {
     tools.set(request.name, request.options.customTools ?? []);
     sessionOptions.set(request.name, request.options);
-    const result = await createAgentSession(request.options);
-    const session = result.session;
-    sessions.set(request.name, session);
-    sessionCreations.push(request.name);
-    const dispatched: { text: string; options: unknown }[] = [];
-    prompts.set(request.name, dispatched);
-    // Wrap the real dispatch so a test can read exactly what the runtime asked the session to send.
-    const original = session.prompt.bind(session);
-    session.prompt = (text: string, promptOptions?: Parameters<AgentSession["prompt"]>[1]) => {
-      dispatched.push({ text, options: promptOptions });
-      return original(text, promptOptions);
-    };
-    return result;
+    sessionsInFlight += 1;
+    peakSessionsInFlight = Math.max(peakSessionsInFlight, sessionsInFlight);
+    try {
+      await options.beforeSession?.(request.name);
+      const result = await createAgentSession(request.options);
+      const session = result.session;
+      sessions.set(request.name, session);
+      sessionCreations.push(request.name);
+      const dispatched: { text: string; options: unknown }[] = [];
+      prompts.set(request.name, dispatched);
+      // Wrap the real dispatch so a test can read exactly what the runtime asked the session to send.
+      const original = session.prompt.bind(session);
+      session.prompt = (text: string, promptOptions?: Parameters<AgentSession["prompt"]>[1]) => {
+        dispatched.push({ text, options: promptOptions });
+        return original(text, promptOptions);
+      };
+      return result;
+    } finally {
+      sessionsInFlight -= 1;
+    }
   };
 
   runtime = await WorkerRuntime.open({
@@ -252,6 +271,12 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     clearCommits: () => {
       commits.length = 0;
     },
+    get sessionsInFlight() {
+      return sessionsInFlight;
+    },
+    get peakSessionsInFlight() {
+      return peakSessionsInFlight;
+    },
     tools,
     options: sessionOptions,
     prompts,
@@ -284,6 +309,28 @@ const removeTree = async (base: string): Promise<void> => {
     }
   }
 };
+
+/**
+ * Hold every recorded session creation at the fixture's `beforeSession` hook until `open()` runs, so
+ * a test can observe a batch while it is still mid-spawn instead of racing it. `onHold` runs at each
+ * hold, which is where a test samples the swarm as it stands at that moment.
+ */
+export function holdSessions(onHold?: (name: string) => void): {
+  beforeSession: (name: string) => Promise<void>;
+  open: () => void;
+} {
+  let open: () => void = () => undefined;
+  const held = new Promise<void>((done) => {
+    open = done;
+  });
+  return {
+    beforeSession: async (name) => {
+      onHold?.(name);
+      await held;
+    },
+    open: () => open(),
+  };
+}
 
 /** A faux response that records when the provider was first called and returns a plain text turn. */
 export function firstRequest(text = "acknowledged"): {

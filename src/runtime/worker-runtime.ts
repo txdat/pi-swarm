@@ -69,6 +69,25 @@ export interface SpawnWorkerInput {
   role: MemberRole;
   /** The session file a forked worker continues; absent for a worker that starts its own session. */
   forkFrom?: string;
+  /**
+   * The batch the spawn belongs to; absent for a spawn that is not part of one. A batch's spawns
+   * share exactly one write — the board's brief append order — and the turn covers it; everything
+   * else a spawn writes is keyed to its own member.
+   */
+  briefOrder?: SpawnBriefOrder;
+}
+
+/**
+ * A spawn's place in its batch's brief order. A batch creates its workers' sessions concurrently, so
+ * without this a member could be briefed ahead of a name the caller asked for earlier, and the seqs
+ * `swarm(add)` reports back would follow completion order. `turn` resolves when this spawn may
+ * append its brief; `release` hands the following name its turn and runs on every path — a spawn
+ * that fails before its brief releases too, so one name's failure cannot strand the rest of the
+ * batch.
+ */
+export interface SpawnBriefOrder {
+  turn: Promise<void>;
+  release: () => void;
 }
 
 export interface SpawnedWorker {
@@ -290,8 +309,28 @@ export class WorkerRuntime {
    * session exists and is durable before the brief is dispatched. A kill that lands before the row
    * reads `working` ends the spawn instead: the row is the kill's, and the spawn undoes the session
    * and workspace that kill could not reach, so no member is resurrected and nothing is leaked.
+   *
+   * A batch spawns several workers at once, and those spawns share the board's append order, so the
+   * brief turn is released here whatever happens: `#startSpawn` releases it once its brief is
+   * durable, and this wrapper releases it when the spawn fails first, so a failed name never holds
+   * the names after it open.
    */
   async spawn(input: SpawnWorkerInput): Promise<SpawnedWorker> {
+    let released = false;
+    const releaseTurn = (): void => {
+      if (released) return;
+      released = true;
+      input.briefOrder?.release();
+    };
+    try {
+      return await this.#startSpawn(input, releaseTurn);
+    } finally {
+      releaseTurn();
+    }
+  }
+
+  /** One spawn's body; `releaseTurn` hands the batch's next name its brief turn. See `spawn`. */
+  async #startSpawn(input: SpawnWorkerInput, releaseTurn: () => void): Promise<SpawnedWorker> {
     if (this.#closed) throw new SwarmError("the swarm is shutting down and cannot spawn a worker");
     const model = this.#resolveModel(input.model);
     await this.roster.add({
@@ -349,6 +388,11 @@ export class WorkerRuntime {
     live.unsubscribe = this.#observe(input.name, session);
     this.#live.set(input.name, live);
 
+    // A batch creates its sessions concurrently, so the brief waits for its turn: waiting here is
+    // what keeps the board's cross-name seq order — and the seqs `swarm(add)` reports back — the
+    // input order the sequential spawn produced, without serializing the whole spawn.
+    await input.briefOrder?.turn;
+
     // The spawn owns its session and workspace only until the row reads `working`. A kill can enter
     // that window: it marks this live entry before it awaits anything, disposes the session, drops
     // the entry, and writes `killed` — but the row carried no workspace record yet, so it cannot
@@ -398,6 +442,10 @@ export class WorkerRuntime {
       // that hand-over instead of reporting the mention as one no route took.
       deliversTo: input.name,
     });
+
+    // The turn covers this spawn's brief append, so the names after it cannot append a brief between
+    // this one and the seq this spawn reports, and the board's seq order is the batch's input order.
+    releaseTurn();
 
     // The brief is durable, so this is the last point the window can be abandoned from: a spawn
     // that published `working` over a `killed` row would resurrect a member whose session and

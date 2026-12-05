@@ -9,6 +9,7 @@ import { SwarmError } from "../../src/runtime/errors.ts";
 import {
   createSpawnHarness,
   firstRequest,
+  holdSessions,
   parkBriefPost,
   readBoardFile,
   type SpawnHarness,
@@ -17,6 +18,12 @@ import {
 } from "./spawn-fixture.ts";
 
 const MODEL = "faux/faux-1";
+
+/**
+ * The highest number of spawns a batch may have in flight at once. The issue allows 2–4, so a
+ * batch must overlap by at least two spawns and never hold more than four at a time.
+ */
+const SPAWN_BOUND = 4;
 
 const add = (harness: SpawnHarness, input: { name: string } & Record<string, unknown>) =>
   harness.orchestrator.add("coordinator", {
@@ -767,4 +774,117 @@ test("dispose waits for a settle's row write before it returns", async (t) => {
   release();
   await disposing;
   assert.equal(harness.roster.get("w1")?.state, "waiting");
+});
+
+test("a batch spawns its workers concurrently under the bound", async (t) => {
+  const hold = holdSessions();
+  const harness = await createSpawnHarness({
+    maxLiveWorkers: 8,
+    beforeSession: hold.beforeSession,
+  });
+  t.after(harness.cleanup);
+
+  const names = Array.from({ length: SPAWN_BOUND + 1 }, (_, index) => `team-${index + 1}`);
+  harness.respond(names.map(() => fauxAssistantMessage("fine")));
+
+  const adding = add(harness, { name: "team", n: names.length, brief: "work" });
+  // Every session creation is held, so a batch that spawned one name at a time could never show two
+  // in flight: reaching two before any session exists is what proves the batch overlaps.
+  await waitFor(
+    () => harness.sessionsInFlight,
+    (open) => open >= 2,
+    "two spawns in flight",
+  );
+  hold.open();
+  const added = await adding;
+  for (const name of names) await idle(harness, name);
+
+  // Every member comes back, in the order its name was asked for.
+  assert.deepEqual(
+    added.members.map((member) => member.name),
+    names,
+  );
+  // A batch larger than the bound still never holds more than the bound in flight at once.
+  assert.ok(harness.peakSessionsInFlight >= 2, `${harness.peakSessionsInFlight} spawns in flight`);
+  assert.ok(
+    harness.peakSessionsInFlight <= SPAWN_BOUND,
+    `${harness.peakSessionsInFlight} spawns in flight at once`,
+  );
+  // Each member is briefed exactly once, and the briefs keep the batch's input order, so a member's
+  // `briefSeq` still points at its own brief.
+  const briefs = (await readBoardFile(harness.swarmDir)).filter(
+    (post) => post.member === "coordinator",
+  );
+  assert.deepEqual(
+    briefs.map((post) => post.text),
+    names.map((name) => `@${name} work`),
+  );
+  for (const [index, member] of added.members.entries()) {
+    const mine = briefs.filter(
+      (post) => post.mentions.length === 1 && post.mentions[0] === member.name,
+    );
+    assert.equal(mine.length, 1, `@${member.name} was briefed ${mine.length} times`);
+    assert.equal(mine[0]?.seq, member.briefSeq);
+    assert.equal(member.briefSeq, index + 1);
+  }
+});
+
+test("a name that fails mid-batch rolls back only its own workspace and session", async (t) => {
+  const harness = await createSpawnHarness({
+    maxLiveWorkers: 8,
+    beforeSession: (name) => {
+      if (name === "team-2") throw new Error("session init failed");
+    },
+  });
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("one"), fauxAssistantMessage("three")]);
+  await assert.rejects(
+    add(harness, { name: "team", n: 3, brief: "work", workspace: "share" }),
+    (error: Error) => {
+      assert.match(error.message, /worker "team-2" could not start a session: session init failed/);
+      return true;
+    },
+  );
+  for (const name of ["team-1", "team-3"]) await idle(harness, name);
+
+  // The name that failed left nothing of its own behind: no row, no session, no workspace, no post.
+  const rows = (await status(harness)).members.map((member) => member.name);
+  assert.deepEqual(rows, ["coordinator", "team-1", "team-3"]);
+  assert.equal(harness.sessions.has("team-2"), false);
+  assert.deepEqual([...harness.sessionCreations].sort(), ["team-1", "team-3"]);
+  await assert.rejects(stat(path.join(harness.swarmDir, "worktrees", "team-2")));
+  assert.equal(harness.sessionsInFlight, 0);
+
+  // The rest of the batch kept what it spawned, exactly as a batch with no failure does.
+  const created = await worktrees(harness.repo);
+  assert.deepEqual(created.map((target) => path.basename(target)).sort(), ["team-1", "team-3"]);
+  const posts = await readBoardFile(harness.swarmDir);
+  assert.deepEqual(posts.map((post) => post.text).sort(), ["@team-1 work", "@team-3 work"]);
+});
+
+test("each member of a batch is briefed exactly once", async (t) => {
+  const harness = await createSpawnHarness({ maxLiveWorkers: 8 });
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage("alpha"),
+    fauxAssistantMessage("beta"),
+    fauxAssistantMessage("gamma"),
+  ]);
+  const added = await add(harness, { name: "team", tasks: ["alpha", "beta", "gamma"] });
+  for (const name of ["team-1", "team-2", "team-3"]) await idle(harness, name);
+
+  assert.deepEqual(
+    added.members.map((member) => member.name),
+    ["team-1", "team-2", "team-3"],
+  );
+  assert.deepEqual(
+    added.members.map((member) => member.briefSeq),
+    [1, 2, 3],
+  );
+  assert.deepEqual(
+    (await readBoardFile(harness.swarmDir)).map((post) => post.text),
+    ["@team-1 alpha", "@team-2 beta", "@team-3 gamma"],
+  );
 });

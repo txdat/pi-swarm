@@ -7,7 +7,24 @@ import { DEFAULT_MAX_LIVE_WORKERS, liveWorkerCount } from "./live-workers.ts";
 import { expandNames, taskNames } from "./names.ts";
 import type { RosterMember, RosterState } from "./roster.ts";
 import { RosterStore } from "./roster.ts";
-import type { KilledWorker, SpawnedWorker, WorkerRuntime } from "./worker-runtime.ts";
+import type {
+  KilledWorker,
+  SpawnBriefOrder,
+  SpawnedWorker,
+  WorkerRuntime,
+} from "./worker-runtime.ts";
+
+/**
+ * How many workers of one `add` may be spawning at once. A spawn's cost is dominated by Git workspace
+ * creation and `DefaultResourceLoader.reload()` — a child process, disk reads, module work — so a few
+ * at a time remove most of a batch's latency: at 4 a batch of 8 takes two rounds instead of eight.
+ * It is at most half the default live-worker cap, so a batch the cap admits is never mostly
+ * mid-spawn, and it bounds the concurrent Git processes and reloads a 20-name batch would otherwise
+ * fork at once. Rejected: 2, which still needs four rounds for that batch, and an unbounded
+ * `Promise.all`, which gives a large batch 20 simultaneous Git processes and session builds, and
+ * lets every name of a batch start before the first one's outcome is known.
+ */
+export const SPAWN_CONCURRENCY = 4;
 
 export interface ModelRef {
   provider: string;
@@ -153,9 +170,10 @@ export class SwarmOrchestrator {
   }
 
   /**
-   * Spawn one or more workers. Validation, authorization, and name expansion all happen before the
-   * first workspace or session exists; each name then spawns independently, so a failure rolls back
-   * only the name that failed and leaves the earlier names of the batch live.
+   * Spawn one or more workers. Validation, authorization, name expansion, and the whole-batch live
+   * cap all happen before the first workspace or session exists; the names then spawn concurrently
+   * under `SPAWN_CONCURRENCY`, so a name that fails rolls back only itself and leaves the names
+   * already spawning to finish as they would have.
    */
   async add(caller: string, input: SwarmAddInput): Promise<SwarmAddResult> {
     const actor = this.#actor(caller);
@@ -182,21 +200,56 @@ export class SwarmOrchestrator {
     const workspace = input.workspace ?? "inherit";
     this.#assertLiveCapacity(names.length);
 
-    const members: SpawnedWorker[] = [];
-    for (const [index, name] of names.entries()) {
-      members.push(
-        await runtime.spawn({
-          caller: actor.name,
-          name,
-          brief: briefs[index],
-          model,
-          workspace,
-          channels,
-          role,
-          ...(forkFrom === undefined ? {} : { forkFrom }),
-        }),
-      );
-    }
+    const members: SpawnedWorker[] = new Array(names.length);
+    // The failure `add` reports: the lowest index that failed, so a batch answers with the name the
+    // sequential spawn would have reached first, while every other name keeps the outcome it reached.
+    let failedIndex = -1;
+    let failedError: unknown;
+    let next = 0;
+    let turn: Promise<void> = Promise.resolve();
+    /**
+     * The brief turn for the spawn of the next name. Awaiting `turn` holds that spawn's brief until
+     * the name before it appended its own, and releasing hands it to the following name, so the
+     * batch's briefs keep the input order the sequential spawn produced even though the sessions
+     * are created concurrently.
+     */
+    const nextBriefTurn = (): SpawnBriefOrder => {
+      const current = turn;
+      let release: () => void = () => undefined;
+      turn = new Promise<void>((done) => {
+        release = done;
+      });
+      return { turn: current, release };
+    };
+    const spawnNext = async (): Promise<void> => {
+      for (;;) {
+        const index = next;
+        // A name that failed keeps the names after it from starting; the ones already spawning
+        // finish, which is what leaves the rest of the batch's outcomes as they are.
+        if (index >= names.length || failedIndex >= 0) return;
+        next += 1;
+        try {
+          members[index] = await runtime.spawn({
+            caller: actor.name,
+            name: names[index],
+            brief: briefs[index],
+            model,
+            workspace,
+            channels,
+            role,
+            briefOrder: nextBriefTurn(),
+            ...(forkFrom === undefined ? {} : { forkFrom }),
+          });
+        } catch (error) {
+          if (failedIndex < 0 || index < failedIndex) {
+            failedIndex = index;
+            failedError = error;
+          }
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(SPAWN_CONCURRENCY, names.length) }, spawnNext));
+    if (failedIndex >= 0) throw failedError;
     return { members };
   }
 
