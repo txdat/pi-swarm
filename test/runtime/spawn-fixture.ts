@@ -177,7 +177,8 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   const board = await BoardStore.open({
     swarmDir,
     // The board reports the roster state as it is, `spawning` included, so its table and
-    // `swarm({ action: "status" })`'s cannot disagree about a member.
+    // `swarm({ action: "status" })`'s cannot disagree about a member. The spawner and depth travel
+    // with it, since the one projection reports the spawn tree from either table.
     members: () =>
       roster.members().map((member) => ({
         name: member.name,
@@ -185,6 +186,8 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
         state: member.state,
         model: member.model,
         channels: [...member.channels],
+        spawner: member.spawner,
+        depth: member.depth,
       })),
     onWake: (member, posts) => {
       void runtime?.wake(member, posts);
@@ -252,6 +255,9 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
         ? true
         : await options.setCoordinatorModel(ref);
     },
+    // The same wiring the extension passes: `status()` reports the board's own table, so a runtime
+    // case reads the row the two production tables report.
+    memberTable: () => board.memberTable(),
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
   });
 
