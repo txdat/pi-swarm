@@ -107,6 +107,7 @@ async function createCacheHarness(
       cwd: input.cwd,
       agentDir: input.agentDir,
       settingsManager: input.settingsManager,
+      ...input.staticOptions,
       ...input.extensionOptions,
       ...(options.appendPrompts === undefined
         ? {}
