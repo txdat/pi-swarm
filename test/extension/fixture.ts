@@ -456,8 +456,6 @@ export const member = (name: string, overrides: Partial<RosterMember> = {}): Ros
   depth: 1,
   sessionFile: null,
   workspaceRecord: null,
-  readSeq: 0,
-  lastPostSeq: 0,
   parkedOn: null,
   ...overrides,
 });

@@ -19,8 +19,6 @@ const member = (name: string, overrides: Partial<RosterMember> = {}): RosterMemb
   depth: name === "coordinator" ? 0 : 1,
   sessionFile: null,
   workspaceRecord: null,
-  readSeq: 0,
-  lastPostSeq: 0,
   parkedOn: null,
   ...overrides,
 });

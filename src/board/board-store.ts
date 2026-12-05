@@ -46,6 +46,16 @@ export interface RosterRow {
   channels: string[];
 }
 
+/**
+ * The two counters a member's row reports from the board: how far it has read and the seq of its
+ * newest post. They are projected out of the board, so no other file holds a copy that a restart
+ * could make disagree with it.
+ */
+export interface MemberCounters {
+  readSeq: number;
+  lastPostSeq: number;
+}
+
 export type ReadBoardResult =
   | { kind: "posts"; posts: BoardPost[] }
   | { kind: "roster"; members: RosterRow[]; killedCount: number };
@@ -287,8 +297,9 @@ export class BoardStore {
   // session pays one open for its lifetime instead of one per post; `close()` owns its teardown.
   #appendHandle: FileHandle | undefined;
   #queue: Promise<void> = Promise.resolve();
-  // A read position is never written to the board, so it lives for this store's lifetime only:
-  // CT-2 mirrors it into roster.json, and a restart re-delivers unread posts rather than losing one.
+  // A read position is never written to the board, so it lives for this store's lifetime only: a
+  // restart re-delivers unread posts rather than losing one, because the board is the only owner of
+  // this counter and no other file holds a copy that could go stale.
   #readSeq = new Map<string, number>();
   // The timestamp is written wherever the seq is, so a row never reports one post's seq beside
   // another post's time; open() restores both from the durable lines and from no other file.
@@ -360,6 +371,18 @@ export class BoardStore {
       this.#readSeq.set(input.member, Math.max(this.#readSeq.get(input.member) ?? 0, highest));
     }
     return { kind: "posts", posts };
+  }
+
+  /**
+   * The board's own counters for one member, defaulting to 0 for a member that has read nothing and
+   * posted nothing. Both come from the durable lines and this store's read positions, never from the
+   * roster: a member the board does not report reads as 0, as its status row already does.
+   */
+  counters(name: string): MemberCounters {
+    return {
+      readSeq: this.#readSeq.get(name) ?? 0,
+      lastPostSeq: this.#lastPostSeq.get(name) ?? 0,
+    };
   }
 
   /**

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { type AgentSession, createAgentSession } from "@earendil-works/pi-coding-agent";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import {
   createSpawnHarness,
@@ -153,6 +153,11 @@ test("briefs and wakeups are dispatched with prompt templates disabled", async (
 
   harness.respond([fauxAssistantMessage("second")]);
   await harness.runtime.post("coordinator", "@w1 /literal-wake");
+  await waitFor(
+    () => (harness.prompts.get("w1") ?? []).length,
+    (count) => count >= 2,
+    "the hand-over's prompt",
+  );
   await idle(harness, "w1");
 
   const dispatched = harness.prompts.get("w1") ?? [];
@@ -228,6 +233,13 @@ test("a monitor that parks with mentions_only: false wakes on an unmentioned pos
 
   harness.respond([fauxAssistantMessage("noticed")]);
   await harness.runtime.post("coordinator", "ops note");
+  // The hand-over is dispatched after the post returns, so the turn is polled for before it is
+  // awaited: `idle` alone resolves while the session has still started nothing.
+  await waitFor(
+    () => (harness.prompts.get("mon") ?? []).length,
+    (count) => count >= 2,
+    "the hand-over's prompt",
+  );
   await idle(harness, "mon");
 
   const dispatched = harness.prompts.get("mon") ?? [];
@@ -305,30 +317,47 @@ test("a post that arrives before the settle is dispatched once after it", async 
   assert.equal(user.filter((text) => text.includes("@w1 race")).length, 1);
 });
 
-test("a failed session leaves no roster row, workspace, or brief", async (t) => {
+test("a spawn whose session cannot start leaves no partial roster row, workspace, or brief", async (t) => {
+  const sessions = new Map<string, AgentSession>();
   const harness = await createSpawnHarness({
-    createSession: async () => {
-      throw new Error("session init failed");
+    createSession: async (request) => {
+      if (request.name === "w2") throw new Error("session init failed");
+      const result = await createAgentSession(request.options);
+      sessions.set(request.name, result.session);
+      return result;
     },
   });
   t.after(harness.cleanup);
 
+  harness.respond([fauxAssistantMessage("standing by")]);
+  await add(harness, { name: "w1", brief: "stand by" });
+  const w1 = sessions.get("w1");
+  assert.ok(w1 !== undefined, 'no session recorded for "w1"');
+  await w1.waitForIdle();
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const rosterFile = path.join(harness.swarmDir, "roster.json");
+  const before = JSON.parse(await readFile(rosterFile, "utf8")) as {
+    title: string | null;
+    members: Record<string, unknown>[];
+  };
+  const posted = await readBoardFile(harness.swarmDir);
+
   await assert.rejects(
-    add(harness, { name: "w1", brief: "x", workspace: "share" }),
+    add(harness, { name: "w2", brief: "x", workspace: "share" }),
     (error: Error) => {
-      assert.match(error.message, /w1/);
+      assert.match(error.message, /w2/);
       return error.message.includes("session init failed");
     },
   );
 
-  const rows = await status(harness);
-  assert.deepEqual(
-    rows.members.map((member) => member.name),
-    ["coordinator"],
-  );
+  const after = await readFile(rosterFile, "utf8");
+  assert.deepEqual(JSON.parse(after), before);
+  assert.equal(after.includes("readSeq"), false, after);
+  assert.equal(after.includes("lastPostSeq"), false, after);
+  assert.deepEqual(await readBoardFile(harness.swarmDir), posted);
   assert.deepEqual(await worktrees(harness.repo), []);
-  assert.deepEqual(await readBoardFile(harness.swarmDir), []);
-  await assert.rejects(stat(path.join(harness.swarmDir, "worktrees", "w1")));
+  await assert.rejects(stat(path.join(harness.swarmDir, "worktrees", "w2")));
 });
 
 test("a failed turn returns the worker to waiting and notifies its spawner", async (t) => {

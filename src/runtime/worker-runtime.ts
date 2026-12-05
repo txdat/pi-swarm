@@ -255,21 +255,11 @@ export class WorkerRuntime {
     // with it.
     const warnings = await this.#revivalWarnings(receipt.seq);
     receipt.warnings.push(...warnings);
-    await this.roster
-      .update(caller, { lastPostSeq: receipt.seq } satisfies RosterPatch)
-      .catch(() => undefined);
     return receipt;
   }
 
   read(caller: string, input: Omit<ReadBoardInput, "member">): ReadBoardResult {
-    const result = this.board.readBoard({ ...input, member: caller });
-    if (result.kind === "posts" && result.posts.length > 0) {
-      const highest = Math.max(...result.posts.map((post) => post.seq));
-      void this.roster
-        .update(caller, { readSeq: highest } satisfies RosterPatch)
-        .catch(() => undefined);
-    }
-    return result;
+    return this.board.readBoard({ ...input, member: caller });
   }
 
   async wait(caller: string, since: number, mentionsOnly?: boolean): Promise<WaitResult> {
@@ -354,7 +344,10 @@ export class WorkerRuntime {
 
     // The brief is posted while the row still reads `spawning`, which is the state the post
     // observer skips: the spawn's own dispatch below is the brief's one delivery, and a row that
-    // already read `working` would let the observer hand the same brief over a second time.
+    // already read `working` would let the observer hand the same brief over a second time. The
+    // row then becomes `working` in one write that also records the session file and the workspace,
+    // and `#dispatch` below finds it already `working` and writes nothing: two durable states, one
+    // write each, is the whole cost of a spawn's own roster.
     const channel = input.channels[0] ?? MAIN_CHANNEL;
     const receipt = await this.board.postMessage({
       member: input.caller,
@@ -364,9 +357,6 @@ export class WorkerRuntime {
       // that hand-over instead of reporting the mention as one no route took.
       deliversTo: input.name,
     });
-    await this.roster
-      .update(input.caller, { lastPostSeq: receipt.seq } satisfies RosterPatch)
-      .catch(() => undefined);
 
     await this.roster.update(input.name, {
       state: "working",
@@ -486,10 +476,10 @@ export class WorkerRuntime {
     if (armed) this.board.unregisterWait(member);
     target.pending.push(...posts);
     // A post handed over is taken, not only one the member read itself: recording the hand-over as
-    // this member's read moves the board's position and the roster's mirror as the post is queued,
-    // so a status row reports the delivery before the turn that takes it even starts, and a queued
-    // post of a member killed mid-turn stays recorded. One writer of the read position, so the
-    // board's non-rewinding rule keeps living in one place.
+    // this member's read moves the board's position as the post is queued, so a status row reports
+    // the delivery before the turn that takes it even starts, and a queued post of a member killed
+    // mid-turn stays recorded. One writer of the read position, so the board's non-rewinding rule
+    // keeps living in one place.
     this.read(member, { seqs: posts.map((post) => post.seq) });
     void this.roster
       .update(member, { parkedOn: null } satisfies RosterPatch)
@@ -705,6 +695,23 @@ export class WorkerRuntime {
   }
 
   /**
+   * Record that `name` is taking a turn. A spawn writes the member's `working` row, with its session
+   * file and workspace record, right before it dispatches the brief, so repeating that row here
+   * would be a second durable write of a state the file already holds. The write stays for every
+   * dispatcher whose row reads otherwise — a hand-over from a parked member, a model-switch notice,
+   * and a monitor tick — where the change to `working` is the transition both tables report. The row
+   * is read and written with no await between them, so no other mutation can slip in between.
+   *
+   * `#dispatch` always awaits this call, even when it writes nothing: the SDK defers a prompt issued
+   * while it is emitting `agent_settled` and issues it once more after that emit, so a turn started
+   * by that listener must not be handed over before the emit returns.
+   */
+  async #markWorking(name: string): Promise<void> {
+    if (this.roster.get(name)?.state === "working") return;
+    await this.roster.update(name, { state: "working" });
+  }
+
+  /**
    * Dispatch one turn. The spawn resolves once the run is accepted (its `preflightResult`) rather
    * than when the whole turn finishes, so a slow model never holds the spawn open; a prompt that
    * never starts is a failed turn, not a failed spawn.
@@ -713,7 +720,7 @@ export class WorkerRuntime {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed) return;
     live.dispatching = true;
-    await this.roster.update(name, { state: "working" });
+    await this.#markWorking(name);
     const signal = started();
     try {
       live.session

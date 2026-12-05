@@ -383,6 +383,9 @@ export class SwarmSession {
         ? {}
         : { coordinatorSessionFile: options.coordinatorSessionFile }),
       setCoordinatorModel: options.setCoordinatorModel,
+      // The status rows report each member's counters from the board, which owns them: the roster
+      // holds no copy that a restart could make disagree with the board's own table.
+      counters: (name) => board.counters(name),
       ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
     });
 

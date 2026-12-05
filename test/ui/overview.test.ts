@@ -24,8 +24,6 @@ const rosterMember = (name: string, overrides: Partial<RosterMember> = {}): Rost
   depth: 1,
   sessionFile: null,
   workspaceRecord: null,
-  readSeq: 0,
-  lastPostSeq: 0,
   parkedOn: null,
   ...overrides,
 });

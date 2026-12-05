@@ -22,12 +22,18 @@ interface BoardRow {
   state: string;
   model: string | null;
   readSeq: number;
+  lastPostSeq: number;
   parkedOn: number | null;
 }
 
 interface StatusResult {
   title: string | null;
-  members: { name: string; model: string | null }[];
+  members: {
+    name: string;
+    model: string | null;
+    readSeq: number;
+    lastPostSeq: number;
+  }[];
 }
 
 const fakeTui = (): TUI => ({ requestRender: () => undefined }) as unknown as TUI;
@@ -61,23 +67,13 @@ const rosterModel = async (swarmDir: string, name: string): Promise<string | nul
   return row.model;
 };
 
-/** The persistent position a member's own reads recorded, which the board store keeps only in memory. */
-const rosterReadSeq = async (swarmDir: string, name: string): Promise<number> => {
-  const document = JSON.parse(await readFile(path.join(swarmDir, "roster.json"), "utf8")) as {
-    members: { name: string; readSeq: number }[];
-  };
-  const row = document.members.find((entry) => entry.name === name);
-  if (row === undefined) throw new Error(`no roster.json row for "${name}"`);
-  return row.readSeq;
-};
-
 const boardFile = (lines: readonly string[]): string => `${lines.join("\n")}\n`;
 
 test("drawing the widget leaves the coordinator's readSeq to its own reads", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   await writeRoster(harness.swarmDir, null, [
-    coordinator({ model: harness.modelRef, channels: ["main"], readSeq: 0, parkedOn: 0 }),
+    coordinator({ model: harness.modelRef, channels: ["main"], parkedOn: 0 }),
     member("w1", { state: "stopped", channels: ["main"] }),
   ]);
   await writeFile(
@@ -118,8 +114,8 @@ test("restoring a swarm parks each member at its visible head without moving its
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   await writeRoster(harness.swarmDir, null, [
-    coordinator({ model: harness.modelRef, channels: ["main"], readSeq: 1, parkedOn: null }),
-    member("w1", { state: "stopped", channels: ["main"], readSeq: 1, parkedOn: null }),
+    coordinator({ model: harness.modelRef, channels: ["main"], parkedOn: null }),
+    member("w1", { state: "stopped", channels: ["main"], parkedOn: null }),
   ]);
   await writeFile(
     path.join(harness.swarmDir, "board.jsonl"),
@@ -135,11 +131,56 @@ test("restoring a swarm parks each member at its visible head without moving its
   const workerRow = await boardRow(instance, "w1");
 
   // Neither member is a monitor, so seq 3 on "side" is invisible to both and seq 2 is the head.
-  // A nonzero readSeq below that head tells a restore that left it alone from one that reset it.
+  // The board's read position still stands at 0: a restore that parked through a read would have
+  // moved it to the head instead.
   assert.equal(coordinatorRow.parkedOn, 2);
   assert.equal(workerRow.parkedOn, 2);
-  assert.equal(await rosterReadSeq(harness.swarmDir, "coordinator"), 1);
-  assert.equal(await rosterReadSeq(harness.swarmDir, "w1"), 1);
+  assert.equal(coordinatorRow.readSeq, 0);
+  assert.equal(workerRow.readSeq, 0);
+});
+
+test("after a restart both tables report the board's counters, not a legacy roster copy", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  // `<swarmDir>` does not exist before the start, so the legacy document is written raw: the
+  // fixture's roster writer is typed to rows that no longer carry the two counters.
+  await mkdir(harness.swarmDir, { recursive: true });
+  await writeFile(
+    path.join(harness.swarmDir, "roster.json"),
+    `${JSON.stringify(
+      {
+        title: null,
+        members: [
+          { ...coordinator({ model: harness.modelRef }), readSeq: 1, lastPostSeq: 2 },
+          { ...member("w1", { state: "stopped" }), readSeq: 1, lastPostSeq: 2 },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  await writeFile(
+    path.join(harness.swarmDir, "board.jsonl"),
+    boardFile([
+      boardLine({ seq: 1, member: "w1", channel: "main", text: "one" }),
+      boardLine({ seq: 2, member: "w1", channel: "main", text: "two" }),
+      boardLine({ seq: 3, member: "coordinator", channel: "main", text: "three" }),
+    ]),
+  );
+
+  const instance = await harness.start();
+  const counters = (row: { name: string; readSeq: number; lastPostSeq: number }) => ({
+    name: row.name,
+    readSeq: row.readSeq,
+    lastPostSeq: row.lastPostSeq,
+  });
+  const expected = [
+    { name: "coordinator", readSeq: 0, lastPostSeq: 3 },
+    { name: "w1", readSeq: 0, lastPostSeq: 2 },
+  ];
+
+  assert.deepEqual((await swarmStatus(instance)).members.map(counters), expected);
+  assert.deepEqual((await boardRows(instance)).map(counters), expected);
 });
 
 test("a coordinator swarm(model) switch moves the row through the host's model_select", async (t) => {
