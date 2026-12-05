@@ -74,7 +74,7 @@ test("a prompt that never starts still prompts the post its recovery was handed"
   const second = await harness.runtime.post("coordinator", "@w1 second");
   void harness.runtime.wake("w1", [await postOf(harness, second.seq)]);
   await waitFor(
-    () => harness.roster.get("w1")?.readSeq ?? 0,
+    () => harness.board.counters("w1").readSeq,
     (seq) => seq >= second.seq,
     "the second post recorded as the member's read",
   );
@@ -82,10 +82,8 @@ test("a prompt that never starts still prompts the post its recovery was handed"
   harness.respond([fauxAssistantMessage("woken")]);
   failPrompt();
   await notice(harness, "the prompt never started");
-  assert.equal(
-    (await awaitRow(harness, "w1", (member) => member.state === "waiting")).readSeq,
-    second.seq,
-  );
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  assert.equal(harness.board.counters("w1").readSeq, second.seq);
 
   // The hand-over is already recorded as read, so only the recovery can prompt it: a member that
   // ends `waiting` here would keep a taken post it was never prompted with.
@@ -144,7 +142,7 @@ test("a post handed over during a recovery waits for it instead of entering the 
   const second = await harness.runtime.post("coordinator", "@w1 second");
   void harness.runtime.wake("w1", [await postOf(harness, second.seq)]);
   await waitFor(
-    () => harness.roster.get("w1")?.readSeq ?? 0,
+    () => harness.board.counters("w1").readSeq,
     (seq) => seq >= second.seq,
     "the second post recorded as the member's read",
   );

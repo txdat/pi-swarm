@@ -30,8 +30,6 @@ test("status lists every live member for any known caller", async () => {
     await store.update("w1", {
       state: "waiting",
       model: "openai/gpt-5",
-      readSeq: 3,
-      lastPostSeq: 5,
       parkedOn: 3,
     });
     await store.update("h1", { state: "killed" });
@@ -40,6 +38,12 @@ test("status lists every live member for any known caller", async () => {
     const orchestrator = await SwarmOrchestrator.open({
       swarmDir: fixture.swarmDir,
       availableModels: noModels,
+      // The counters belong to the board, so the status rows project them from it instead of
+      // reading the roster, which no longer holds them.
+      counters: (name) => ({
+        readSeq: name === "w1" ? 3 : 0,
+        lastPostSeq: name === "w1" ? 5 : 0,
+      }),
     });
     const expected: SwarmStatus = {
       title: "Swarm A",
@@ -354,7 +358,7 @@ test("a rejected request changes no roster state", async () => {
       () => orchestrator.models("ghost"),
       () => store.add({ name: "coordinator", role: "worker", spawner: "coordinator" }),
       () => store.add({ name: "w2", role: "coordinator", spawner: "coordinator" }),
-      () => store.update("w1", { readSeq: -1 }),
+      () => store.update("w1", { parkedOn: -1 }),
       () => store.update("w1", { state: "bogus" as unknown as RosterPatch["state"] }),
       () => store.remove("ghost"),
       async () => expandNames("coordinator", 2),

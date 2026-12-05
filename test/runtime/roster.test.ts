@@ -193,15 +193,15 @@ test("concurrent mutations all reach the file", async () => {
     await store.add({ name: "b", spawner: "coordinator" });
 
     await Promise.all([
-      store.update("a", { readSeq: 1 }),
-      store.update("b", { readSeq: 2 }),
+      store.update("a", { state: "waiting" }),
+      store.update("b", { parkedOn: 7 }),
       store.setTitle("Concurrent"),
     ]);
 
     const reopened = await RosterStore.open({ swarmDir: fixture.swarmDir });
     assert.equal(reopened.title, "Concurrent");
-    assert.equal(reopened.get("a")?.readSeq, 1);
-    assert.equal(reopened.get("b")?.readSeq, 2);
+    assert.equal(reopened.get("a")?.state, "waiting");
+    assert.equal(reopened.get("b")?.parkedOn, 7);
     assert.deepEqual(await readdir(fixture.swarmDir), ["roster.json"]);
   } finally {
     await fixture.cleanup();
@@ -226,8 +226,6 @@ test("the coordinator row is seeded persisted and is immutable", async () => {
       depth: 0,
       sessionFile: null,
       workspaceRecord: null,
-      readSeq: 0,
-      lastPostSeq: 0,
       parkedOn: null,
     });
 
@@ -282,8 +280,6 @@ test("add derives depth and defaults and remove drops a helper", async () => {
       depth: 1,
       sessionFile: null,
       workspaceRecord: null,
-      readSeq: 0,
-      lastPostSeq: 0,
       parkedOn: null,
     });
     assert.equal(store.get("h1")?.depth, 2);
