@@ -151,7 +151,15 @@ export const createSwarmExtension = (
     members: () => bound.roster.members(),
     posts: (limit) => bound.board.recentPosts(COORDINATOR, limit),
     plan: () => readPlan(path.join(bound.swarmDir, "plan.json")),
-    transcriptFile: (name) => bound.runtime.sessionFile(name),
+    planFile: path.join(bound.swarmDir, "plan.json"),
+    // A live member's conversation already sits in memory, so the panel is handed the session itself
+    // and never opens that file; only a stopped member's persisted file is read, from its tail.
+    transcript: (name) => {
+      const live = bound.runtime.liveTranscript(name);
+      if (live !== undefined) return { kind: "live", entries: live };
+      const file = bound.runtime.sessionFile(name);
+      return file === undefined ? undefined : { kind: "file", file };
+    },
     watch: (listener) => bound.watch(listener),
     baseDir: cwd,
   });

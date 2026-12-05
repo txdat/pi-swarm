@@ -15,6 +15,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { BoardPost } from "../src/board/board-store.ts";
@@ -61,6 +62,23 @@ const member = (
   lastPostSeq: 0,
   parkedOn: null,
 });
+
+/**
+ * One member's conversation in memory, the way a live worker's already is, so the preview draws both
+ * transcript sources: the memory one and the writer's file.
+ */
+const auditorSession = SessionManager.inMemory(baseDir);
+for (const [index, text] of [
+  "audit the split panes across every state",
+  "one state still draws no pane",
+  "pane card fixed, re-auditing",
+].entries()) {
+  auditorSession.appendMessage(
+    index === 2
+      ? fauxAssistantMessage(text)
+      : { role: "user", content: text, timestamp: Date.now() },
+  );
+}
 
 const writerSession = sessionFileWith(
   Array.from({ length: 14 }, (_, index) =>
@@ -113,7 +131,12 @@ const source: SwarmPanelSource = {
   members: () => members,
   posts: (limit) => posts.slice(-limit),
   plan: async () => plan,
-  transcriptFile: (name) => members.find((entry) => entry.name === name)?.sessionFile ?? undefined,
+  planFile: path.join(workdir, "plan.json"),
+  transcript: (name) => {
+    if (name === "auditor") return { kind: "live", entries: auditorSession };
+    const file = members.find((entry) => entry.name === name)?.sessionFile ?? undefined;
+    return file === undefined ? undefined : { kind: "file", file };
+  },
   baseDir,
 };
 

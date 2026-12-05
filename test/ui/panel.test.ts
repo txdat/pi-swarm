@@ -172,10 +172,6 @@ const fakeSource = async (options: {
       return options.planFile === undefined ? plan : readPlan(options.planFile);
     },
     planFile: options.planFile ?? "/nonexistent/plan.json",
-    transcriptFile: (name: string): string | undefined => {
-      transcriptCalls += 1;
-      return name === "w1" ? transcriptFile : undefined;
-    },
     transcript: (name: string): SwarmTranscript | undefined => {
       transcriptCalls += 1;
       if (options.transcriptFor !== undefined) return options.transcriptFor(name);

@@ -240,8 +240,7 @@ export class WorkerRuntime {
   }
 
   isLive(name: string): boolean {
-    const live = this.#live.get(name);
-    return live !== undefined && !live.disposed;
+    return this.#liveSession(name) !== undefined;
   }
 
   /**
@@ -249,14 +248,20 @@ export class WorkerRuntime {
    * live; the panel reads a live transcript from here instead of opening the session file.
    */
   liveTranscript(name: string): LiveTranscript | undefined {
-    throw new Error(`liveTranscript is not implemented yet: ${name}`);
+    const live = this.#liveSession(name);
+    return live === undefined ? undefined : live.session.sessionManager;
   }
 
   /**
-   * The session file a member's conversation lives in: the live session's own file, else the file
-   * the roster persisted for a member that was stopped. `undefined` when no file exists, as under
-   * `--no-session` or before a session's first message.
+   * The live session behind one member, or `undefined` once it is gone. `isLive`, `sessionFile`, and
+   * `liveTranscript` all read the live map through here, so no two callers can disagree about
+   * whether a member is live.
    */
+  #liveSession(name: string): LiveWorker | undefined {
+    const live = this.#live.get(name);
+    return live === undefined || live.disposed ? undefined : live;
+  }
+
   /**
    * Deliver a synthetic prompt to a monitor that is parked and idle. Returns `false` when the
    * member cannot take one now: a worker or a monitor in any state but `waiting` is never prompted,
@@ -279,9 +284,14 @@ export class WorkerRuntime {
     return true;
   }
 
+  /**
+   * The session file a member's conversation lives in: the live session's own file, else the file
+   * the roster persisted for a member that was stopped. `undefined` when no file exists, as under
+   * `--no-session` or before a session's first message.
+   */
   sessionFile(name: string): string | undefined {
-    const live = this.#live.get(name);
-    if (live !== undefined && !live.disposed) return live.session.sessionFile;
+    const live = this.#liveSession(name);
+    if (live !== undefined) return live.session.sessionFile;
     return this.roster.get(name)?.sessionFile ?? undefined;
   }
 
