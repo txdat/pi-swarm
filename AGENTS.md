@@ -1,15 +1,15 @@
 # AGENTS.md
 
-`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.7.0+) that adapts Antigravity's (`agy`) native swarm model to Pi: a coordinator and named workers sharing an append-only message board, reactive `@mention` wakeups, Git workspace isolation (`inherit` / `share` / `branch`), conversation forking, runtime model switching, helper delegation, stall monitoring, and a `/swarm` TUI overview.
+`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.7.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with three design priorities: **thinnest footprint**, **highest `agy` parity**, and **highest performance**.
 
 ## Architecture
 
-The system design contract lives in [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html). Read it before planning or implementing any contract; an `approved` document is frozen, so a change needs the user to return it to `draft` first:
+The system design contract lives in [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html). Read it before planning or implementing any contract:
 
-- **`CT-1` (`src/board/`)**: `BoardStore` — serialized JSONL (`board.jsonl`), `post_message({ text, channel? })`, `read_board({ since?, limit?, seqs?, channel?, status? })`, `swarm_wait({ since, mentions_only? })`, `@mention`/channel visibility, settle-and-prompt park subscriptions, strictly ascending `seq` enforced at load, tail/`since`/`seqs` reads bounded by the result rather than the board, the one owner of each member's live park and `readSeq`/`lastPostSeq` (they are not in `roster.json`, which records a park point only on a `stopped` row), and `memberTable`, the one status-row projection that both `read_board({ status: true })` and `swarm({ action: "status" })` report.
-- **`CT-2` (`src/runtime/`)**: `SwarmOrchestrator` & `WorkerRuntime` — in-process Pi SDK (`createAgentSession`), `swarm` actions (`add`/`n`/`tasks`/`fork`/`channels`/`role`, `status`, `models`, `model`, `kill`, `title`), a batch's spawns under `SPAWN_CONCURRENCY` with briefs in input order (`SpawnBriefOrder`), a kill inside the spawn window ending that spawn instead of resurrecting it, helper authorization & survival across spawner kill, `globalThis`-anchored recursion guard, clean-leaf `SessionManager.forkFrom`, `stopped` worker revival & the `idleTimeoutMs` suspension that feeds it, an open-time `retryPendingCleanup` that removes a `killed` member's workspace whose record still reads `cleanupPending: true` and clears only that flag.
-- **`CT-3` (`src/workspace/`)**: `WorkspaceManager` — `inherit` (no-op cleanup), `share` (`git worktree add --detach HEAD`), `branch` (`git clone --local`), unborn `HEAD` check, containment-checked cleanup, and the prune-before-delete rule a quit follows: `WorkspaceManager.cleanup` runs for every managed record whose workspace still exists before the session directory that records it is removed.
-- **`CT-4` (`src/extension/`, `src/ui/`, `skills/`)**: `PiSwarmExtension` — `session_start`/`session_shutdown` durability & grace-deadline disposal (default 5 s), the `quit`-only removal of this session's swarm directory (a `reload`, `new`, `resume`, or `fork` shutdown keeps the board and roster for the next `session_start` in the same process), `<agentDir>/pi-swarm.json` settings (`maxLiveWorkers`, `workerExtensions` as `"load" | "none" | string[]`, `shutdownTimeoutMs`, `idleTimeoutMs`, `watchdog.intervalMs`), `pi.setActiveTools` lazy activation, `/swarm` TUI widget & overlay (`plan.json` `threads` behind an `mtimeMs:size` cache, a live member's transcript from memory and a stopped member's from a bounded file tail, clickable `Screenshot:` paths, headless guard), bundled `skills/swarm-pane/SKILL.md` & `skills/swarm-monitor/SKILL.md`, dormant/resume watchdog timer.
+- **`CT-1` (`src/board/`)**: `BoardStore` — flat append-only JSONL (`board.jsonl`, lazy append handle), `post_message({ text })` returning compact `#seq`, `read_board({ since?, limit?, seqs?, status? })` returning compact text (`head: N` + `#seq member: text` lines, or 1-line-per-member status table), `swarm_wait({ since, mentions_only? })`, `@name`/`@<prefix>` (numbered group)/`@all` addressing (code-stripped), **single unified wake router** for both parked and `working` members (no duplicate `onPost` observer), auto-park on `agent_settled` (eliminating mandatory trailing `swarm_wait` turns), strictly ascending `seq` enforced at load, O(log N + result) reads, and `memberTable` — the one status-row projection (including `workspace` and real coordinator `working`/`waiting` state) shared by `read_board({ status: true })` and `swarm({ action: "status" })`.
+- **`CT-2` (`src/runtime/`, `src/extension/session.ts`)**: `SwarmSession` & `WorkerRuntime` — in-process Pi SDK (`createAgentSession`), exact `agy` `swarm` actions (`add` with `n`/`tasks`/`fork`, `status`, `models`, `model` with optional `name` & `model`, `kill` including group prefix, `title` — no `role` or `channels`), compact text tool outputs, zero per-turn `roster.json` writes (live turn/park state in memory; disk writes only on durable membership changes), helper workspace inheritance from its spawner, `SPAWN_CONCURRENCY = 4` batch spawning with input-order briefs, kill-safe spawn and revival (no resurrection), helper authorization & survival across spawner kill, `ResourceLoaderCache` with deterministic prompt-cache prefix (excluding coordinator-only `swarm`/`swarm-pane` skills from workers), `globalThis`-anchored recursion guard, clean-leaf `SessionManager.forkFrom`, `stopped` worker revival, and open-time `retryPendingCleanup`.
+- **`CT-3` (`src/workspace/`)**: `WorkspaceManager` — `inherit` (no-op cleanup), `share` (`git worktree add --detach HEAD`), `branch` (`git clone --local`), unborn `HEAD` check, containment-checked cleanup, and the prune-before-delete rule on `quit`: `WorkspaceManager.cleanup` runs for every managed record whose workspace still exists before removing the session directory.
+- **`CT-4` (`src/extension/`, `src/ui/`, `skills/`)**: `PiSwarmExtension` — `session_start`/`session_shutdown` durability & grace-deadline disposal (default 5 s), `quit`-only removal of this session's swarm directory (keeping board/roster across `reload`, `new`, `resume`, `fork`), ~150 ms coordinator wake coalescing, minimal `<agentDir>/pi-swarm.json` settings (`maxLiveWorkers`, `workerExtensions` as `"none" | "load"` defaulting to `"none"`, `shutdownTimeoutMs`, `watchdogIntervalMs`), `pi.setActiveTools` lazy activation, lean `/swarm` TUI widget (reactive `watch()`, 0 polling timers) & overlay (`plan.json` `threads` behind an `mtimeMs:size` cache, recent board feed, clickable `Screenshot:` paths, headless guard), name-based `monitor`/`monitor-N` 3-minute dormant/resume watchdog (`/^\[done\]\b/` with no mentions), and bundled `skills/swarm/SKILL.md`, `skills/swarm-pane/SKILL.md`, and `skills/swarm-monitor/SKILL.md`.
 
 ## Stack & Toolchain Constraints
 
@@ -24,26 +24,29 @@ The system design contract lives in [`docs/architecture/0_pi-swarm-extension.htm
 
 ## Invariants (Do Not Break)
 
-1. **Never mutate `process.cwd()`:** Always pass explicit `cwd` to `createAgentSession` and tools.
+1. **Never mutate `process.cwd()`:** Always pass explicit `cwd` to `createAgentSession` and tools. Helpers inherit their **spawner's** workspace path, never silently falling back to `coordinatorCwd`.
 2. **Global recursion guard:** Anchor `AsyncLocalStorage<boolean>` on `globalThis[Symbol.for("pi-swarm.workerSpawnContext")]` so it survives Pi 1.7.0's `jiti({ moduleCache: false })` re-evaluation when spawning `share`/`branch` workers in a different `cwd`.
-3. **Settle-and-prompt `swarm_wait`:** Never hold an unresolved promise inside the `swarm_wait` tool call. Return `{ status: "parked", since, mentionsOnly }` immediately so `agent_settled` fires cleanly with no dangling `toolCall` in JSONL.
-4. **No slash-command interception on board prompts:** Always pass `{ expandPromptTemplates: false }` to `workerSession.prompt(...)` for briefs, wakeups, and switch notices.
-5. **Clean-leaf `forkFrom`:** Fail fast if source `getSessionFile()` is `undefined` (`--no-session`). If the forked branch ends with an unresolved `toolCall`, append a synthetic `toolResult` before prompting the worker.
-6. **Runtime `model` switch:** Omitted `name` always resolves to the **caller**. Worker self-switch calls `workerSession.setModel(model)` + updates `roster.json` and returns in the tool result without changing state or calling `prompt(...)`.
-7. **Headless safety:** Skip all `ctx.ui.setWidget`, `ctx.ui.setStatus`, and `ctx.ui.custom` calls when `ctx.mode !== "tui"`.
-8. **Tracked session events:** Never start a session event handler detached (`void this.#onEvent(...)`). Every subscription goes through `WorkerRuntime.#observe`, which keeps the handler's promise for `dispose()`/`shutdown()` to drain and reports a failure instead of letting an unhandled rejection end the host process.
+3. **Settle-and-prompt `swarm_wait` + auto-park:** Never hold an unresolved promise inside `swarm_wait`. Return `{ status: "parked", since, mentionsOnly }` immediately so `agent_settled` fires cleanly with no dangling `toolCall` in JSONL. Any live member settling without an explicit park auto-parks at its `readSeq` (mentions-only).
+4. **Zero per-turn `roster.json` I/O:** Live turn/park state (`spawning`, `working`, `waiting`, `parkedOn`, `parkedMode`, `readSeq`) lives in memory; `roster.json` is written only on durable membership changes (`add`, `kill`, `model`, `title`, `sessionFile`, `workspaceRecord`, and `shutdown`).
+5. **No slash-command interception on board prompts:** Always pass `{ expandPromptTemplates: false }` to `workerSession.prompt(...)` for briefs, wakeups, and switch notices.
+6. **Clean-leaf `forkFrom`:** Fail fast if source `getSessionFile()` is `undefined` (`--no-session`). If the forked branch ends with an unresolved `toolCall`, append a synthetic `toolResult` before prompting the worker.
+7. **Runtime `model` switch:** Omitted `name` resolves to the **caller**; omitted `model` defaults to the caller's current model. Worker self-switch calls `workerSession.setModel(model)` + persists to `roster.json` without changing state or calling `prompt(...)`; switching a `stopped` worker persists the new model for its next revival.
+8. **Headless safety:** Skip all `ctx.ui.setWidget`, `ctx.ui.setStatus`, `ctx.ui.custom`, and `ctx.ui.notify` calls when `ctx.mode !== "tui"`.
+9. **Tracked async handlers:** Never leave session event handlers or rejected-`prompt` `failWorker` recoveries detached. Track every handler promise for `dispose()`/`shutdown()` to drain, and guard both spawn and revival against concurrent `kill`.
+10. **Plugin-agnostic & lean workers:** `pi-swarm` never references or hardcodes external plugins or workflows. Workers default to `workerExtensions: "none"` (built-in tools + the 4 swarm tools only) and receive any external instructions or file paths through their `brief`.
 
 ## Repository Layout
 
 ```text
 docs/architecture/0_pi-swarm-extension.html   # Architecture contract (CT-1..CT-4, DC-1..DC-4)
 src/
-  board/        # CT-1: BoardStore (DC-1)
+  board/        # CT-1: Flat BoardStore & unified wake router (DC-1)
   workspace/    # CT-3: WorkspaceManager (DC-2)
-  runtime/      # CT-2: SwarmOrchestrator, WorkerRuntime, bound tools (DC-3)
-  extension/    # CT-4: PiSwarmExtension entry, settings, lifecycle, watchdog (DC-4)
-  ui/           # CT-4: TUI widget & /swarm overlay (DC-4)
+  runtime/      # CT-2: RosterStore, names, authorization, worker-session, worker-runtime, tools (DC-3)
+  extension/    # CT-4: PiSwarmExtension entry, unified SwarmSession, watchdog (DC-4)
+  ui/           # CT-4: Lean TUI widget & /swarm overlay (DC-4)
 skills/
+  swarm/SKILL.md
   swarm-pane/SKILL.md
   swarm-monitor/SKILL.md
 scripts/        # preview-extension.ts: the /swarm-preview overlay over fake data (not shipped)
