@@ -50,9 +50,12 @@ interface CacheHarness {
   sessions: Map<string, AgentSession>;
   /** Every session creation the runtime asked for, in order, so a reopen is told from a spawn. */
   creations: string[];
-  /** One `cwd|agentDir` key per base loader the seam built, in creation order. */
+  /**
+   * One `cwd|agentDir` key per loader the seam built, in creation order: the key alone for the
+   * shared static base, and `key|extensions` for a per-worker extension-only loader.
+   */
   loads: string[];
-  /** One `cwd|agentDir` key per reload the runtime ran on a base loader. */
+  /** One key per reload the runtime ran, tagged as `loads` tags it. */
   reloads: string[];
   /** Queue one assistant turn, so the next spawned or woken worker has a response to run. */
   respond: (text?: string) => void;
@@ -60,7 +63,17 @@ interface CacheHarness {
 }
 
 async function createCacheHarness(
-  options: { workerExtensions?: "load" | "none" | string[]; idleTimeoutMs?: number } = {},
+  options: {
+    workerExtensions?: "load" | "none" | string[];
+    idleTimeoutMs?: number;
+    /** An append prompt per layer, so a test can tell the layers apart in the composed prompt. */
+    appendPrompts?: { static: string[]; extensions: string[] };
+    /**
+     * Report the static scan in descending name order, the way an arbitrary filesystem enumeration
+     * can, so a test can prove the fixed order comes from this package and not from the disk.
+     */
+    staticOrder?: "descending";
+  } = {},
 ): Promise<CacheHarness> {
   const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-cache-"));
   const repo = path.join(base, "repo");
@@ -89,19 +102,45 @@ async function createCacheHarness(
   const loads: string[] = [];
   const reloads: string[] = [];
   const createBaseLoader: BaseResourceLoaderFactory = (input) => {
-    const key = `${input.cwd}|${input.agentDir}`;
+    // The static base skips extension discovery; every other loader is the per-worker extension layer.
+    const staticBase =
+      input.extensionOptions.noExtensions &&
+      input.extensionOptions.additionalExtensionPaths === undefined;
+    const key = `${input.cwd}|${input.agentDir}${staticBase ? "" : "|extensions"}`;
     loads.push(key);
     const loader = new DefaultResourceLoader({
       cwd: input.cwd,
       agentDir: input.agentDir,
       settingsManager: input.settingsManager,
+      ...input.staticOptions,
       ...input.extensionOptions,
+      ...(options.appendPrompts === undefined
+        ? {}
+        : { appendSystemPrompt: options.appendPrompts[staticBase ? "static" : "extensions"] }),
     });
     const reload = loader.reload.bind(loader);
     loader.reload = async (reloadOptions) => {
       reloads.push(key);
       await reload(reloadOptions);
     };
+    if (staticBase && options.staticOrder === "descending") {
+      // The fixed order under test has to come from the package, not from readdir: report the scan
+      // in the order a filesystem may enumerate it instead.
+      const skills = loader.getSkills.bind(loader);
+      loader.getSkills = () => {
+        const result = skills();
+        return { skills: descendingByName(result.skills), diagnostics: result.diagnostics };
+      };
+      const prompts = loader.getPrompts.bind(loader);
+      loader.getPrompts = () => {
+        const result = prompts();
+        return { prompts: descendingByName(result.prompts), diagnostics: result.diagnostics };
+      };
+      const agentsFiles = loader.getAgentsFiles.bind(loader);
+      loader.getAgentsFiles = () => ({
+        agentsFiles: descendingByPath(agentsFiles().agentsFiles),
+      });
+    }
     return loader;
   };
 
@@ -205,6 +244,28 @@ const roleBlock = (name: string, mode: "inherit" | "share", cwd: string): string
     workspace: { mode, path: cwd },
   });
 
+/** A discovery result in the order a filesystem may enumerate it: a name descending. */
+const descendingByName = <T extends { name: string }>(entries: T[]): T[] =>
+  [...entries].sort((left, right) =>
+    left.name < right.name ? 1 : left.name > right.name ? -1 : 0,
+  );
+
+/** A path-keyed discovery result in the order a filesystem may enumerate it: a path descending. */
+const descendingByPath = <T extends { path: string }>(entries: T[]): T[] =>
+  [...entries].sort((left, right) =>
+    left.path < right.path ? 1 : left.path > right.path ? -1 : 0,
+  );
+
+/** A skill a discovery scan finds under its default `skills/` directory. */
+const seedSkill = async (agentDir: string, name: string): Promise<void> => {
+  const dir = path.join(agentDir, "skills", name);
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    path.join(dir, "SKILL.md"),
+    `---\nname: ${name}\ndescription: the ${name} skill\n---\nthe ${name} body\n`,
+  );
+};
+
 test("inherit workers on one cwd share one static discovery result", async (t) => {
   const harness = await createCacheHarness();
   t.after(harness.cleanup);
@@ -261,6 +322,91 @@ test("a shared discovery result never carries another worker's role block", asyn
   );
 });
 
+test("a shared static base reports its skills, prompts, and context files in one fixed order", async (t) => {
+  const harness = await createCacheHarness({ staticOrder: "descending" });
+  t.after(harness.cleanup);
+  // Keep the user's own discovered skills out of the fixture: the scan reads $HOME/.agents/skills.
+  const previousHome = process.env.HOME;
+  process.env.HOME = path.join(path.dirname(harness.agentDir), "home");
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  });
+  // Seeded in an order that is neither the sorted one nor the scan's: only the fixed order may win.
+  await seedSkill(harness.agentDir, "zeta");
+  await seedSkill(harness.agentDir, "alpha");
+  await seedSkill(harness.agentDir, "mike");
+  const promptsDir = path.join(harness.agentDir, "prompts");
+  await mkdir(promptsDir, { recursive: true });
+  await writeFile(path.join(promptsDir, "zeta.md"), "the zeta prompt\n");
+  await writeFile(path.join(promptsDir, "alpha.md"), "the alpha prompt\n");
+  await writeFile(path.join(promptsDir, "mike.md"), "the mike prompt\n");
+  // A second context file beside the repo's own, so the scan has two paths to order.
+  await writeFile(path.join(harness.agentDir, "AGENTS.md"), "the agent dir guidance\n");
+
+  await spawnWorker(harness, "w1");
+  await spawnWorker(harness, "w2");
+
+  const first = loaderOf(harness, "w1");
+  const second = loaderOf(harness, "w2");
+  const skillNames = (loader: ResourceLoader): string[] =>
+    loader.getSkills().skills.map((skill) => skill.name);
+  const promptNames = (loader: ResourceLoader): string[] =>
+    loader.getPrompts().prompts.map((prompt) => prompt.name);
+  const contextPaths = (loader: ResourceLoader): string[] =>
+    loader.getAgentsFiles().agentsFiles.map((file) => file.path);
+  const expectedContextPaths = [
+    path.join(harness.agentDir, "AGENTS.md"),
+    path.join(harness.repo, "AGENTS.md"),
+  ];
+  // The scan reported these descending; a creation-order or readdir-order report would fail here.
+  assert.deepEqual(skillNames(first), ["alpha", "mike", "zeta"]);
+  assert.deepEqual(skillNames(second), ["alpha", "mike", "zeta"]);
+  assert.deepEqual(promptNames(first), ["alpha", "mike", "zeta"]);
+  assert.deepEqual(promptNames(second), ["alpha", "mike", "zeta"]);
+  assert.deepEqual(contextPaths(first), expectedContextPaths);
+  assert.deepEqual(contextPaths(second), expectedContextPaths);
+  // Both workers read the one sorted result, not a per-worker copy of it.
+  assert.equal(first.getSkills().skills, second.getSkills().skills);
+  assert.equal(first.getPrompts().prompts, second.getPrompts().prompts);
+  assert.equal(first.getAgentsFiles().agentsFiles, second.getAgentsFiles().agentsFiles);
+});
+
+test("a worker's extension-contributed skill stays out of its neighbour's resources", async (t) => {
+  const harness = await createCacheHarness({ workerExtensions: "load" });
+  t.after(harness.cleanup);
+  await seedSkill(harness.agentDir, "static-skill");
+  // A skill dir no default scan finds, so only the worker that extends its resources sees it.
+  const extraDir = path.join(path.dirname(harness.agentDir), "extra", "extra-skill");
+  await mkdir(extraDir, { recursive: true });
+  await writeFile(
+    path.join(extraDir, "SKILL.md"),
+    "---\nname: extra-skill\ndescription: the extra skill\n---\nthe extra body\n",
+  );
+
+  await spawnWorker(harness, "w1");
+  await spawnWorker(harness, "w2");
+  const first = loaderOf(harness, "w1");
+  const second = loaderOf(harness, "w2");
+  const skillNames = (loader: ResourceLoader): string[] =>
+    loader.getSkills().skills.map((skill) => skill.name);
+  assert.deepEqual(skillNames(first), ["static-skill"]);
+  // The very array the shared base reports, so a mutation of it would be visible below.
+  const sharedSkills = first.getSkills().skills;
+
+  first.extendResources({
+    skillPaths: [
+      { path: extraDir, metadata: { source: "test", scope: "temporary", origin: "top-level" } },
+    ],
+  });
+
+  // The added skill reaches the worker that discovered it, and only that one.
+  assert.deepEqual(skillNames(first), ["static-skill", "extra-skill"]);
+  assert.deepEqual(skillNames(second), ["static-skill"]);
+  // The shared base was not mutated: the neighbour still reads the whole static scan.
+  assert.equal(second.getSkills().skills, sharedSkills);
+});
+
 test("a worker on a different cwd loads its own base", async (t) => {
   const harness = await createCacheHarness();
   t.after(harness.cleanup);
@@ -283,7 +429,7 @@ test("a worker on a different cwd loads its own base", async (t) => {
   );
 });
 
-test("a worker that loads extensions keeps its own base loader", async (t) => {
+test("workers that load the host's extensions share one static discovery result", async (t) => {
   const harness = await createCacheHarness({ workerExtensions: "load" });
   t.after(harness.cleanup);
 
@@ -291,18 +437,30 @@ test("a worker that loads extensions keeps its own base loader", async (t) => {
   await spawnWorker(harness, "w2");
 
   const key = `${harness.repo}|${harness.agentDir}`;
-  assert.deepEqual(harness.loads, [key, key]);
-  assert.deepEqual(harness.reloads, [key, key]);
+  // One static scan for the key, then one extension-only loader per worker: enabling extensions no
+  // longer rescans the static files.
+  assert.deepEqual(harness.loads, [key, `${key}|extensions`, `${key}|extensions`]);
+  assert.deepEqual(harness.reloads, [key, `${key}|extensions`, `${key}|extensions`]);
+
   const first = loaderOf(harness, "w1");
   const second = loaderOf(harness, "w2");
+  assert.notEqual(first, second);
+  // Every static accessor reports the one discovery result both sessions read.
+  assert.equal(first.getSkills().skills, second.getSkills().skills);
+  assert.equal(first.getPrompts().prompts, second.getPrompts().prompts);
+  assert.equal(first.getThemes().themes, second.getThemes().themes);
+  assert.equal(first.getAgentsFiles().agentsFiles, second.getAgentsFiles().agentsFiles);
+  assert.equal(first.getSystemPrompt(), second.getSystemPrompt());
+  const agentsFiles = first.getAgentsFiles().agentsFiles;
+  assert.equal(agentsFiles.length, 1);
+  assert.match(agentsFiles[0].content, /Resource cache fixture guidance/);
   // A live extension instance and its state must never reach a second worker.
   assert.notEqual(first.getExtensions(), second.getExtensions());
-  assert.notEqual(first.getSkills().skills, second.getSkills().skills);
   assert.deepEqual(second.getAppendSystemPrompt(), [roleBlock("w2", "inherit", harness.repo)]);
 });
 
-test("a worker loading only an allowlisted extension keeps its own base loader", async (t) => {
-  // An allowlist is not "no extensions": it names live instances, so nothing may be shared.
+test("workers that load an allowlisted extension share one static discovery result", async (t) => {
+  // An allowlist names per-worker extension instances, so only the static scan may be shared.
   const only = await mkdtemp(path.join(tmpdir(), "pi-swarm-cache-ext-"));
   t.after(() => rm(only, { recursive: true, force: true }));
   const extension = path.join(only, "extension.mjs");
@@ -314,12 +472,61 @@ test("a worker loading only an allowlisted extension keeps its own base loader",
   await spawnWorker(harness, "w2");
 
   const key = `${harness.repo}|${harness.agentDir}`;
-  assert.deepEqual(harness.loads, [key, key]);
+  assert.deepEqual(harness.loads, [key, `${key}|extensions`, `${key}|extensions`]);
   const first = loaderOf(harness, "w1");
   const second = loaderOf(harness, "w2");
   assert.equal(first.getExtensions().extensions.length, 1);
   assert.equal(second.getExtensions().extensions.length, 1);
   assert.notEqual(first.getExtensions(), second.getExtensions());
+  assert.equal(first.getSkills().skills, second.getSkills().skills);
+});
+
+test("a worker's append prompt is static entries, then extension entries, then its role block", async (t) => {
+  const harness = await createCacheHarness({
+    workerExtensions: "load",
+    appendPrompts: {
+      static: ["shared static instructions"],
+      extensions: ["extension instructions"],
+    },
+  });
+  t.after(harness.cleanup);
+
+  await spawnWorker(harness, "w1");
+
+  assert.deepEqual(loaderOf(harness, "w1").getAppendSystemPrompt(), [
+    "shared static instructions",
+    "extension instructions",
+    roleBlock("w1", "inherit", harness.repo),
+  ]);
+});
+
+test("an append file the shared base discovers is stated once", async (t) => {
+  const harness = await createCacheHarness({ workerExtensions: "load" });
+  t.after(harness.cleanup);
+  await writeFile(path.join(harness.agentDir, "APPEND_SYSTEM.md"), "global append guidance\n");
+
+  await spawnWorker(harness, "w1");
+
+  // The extension-only loader re-discovers the same file, so the composed prompt collapses it.
+  assert.deepEqual(loaderOf(harness, "w1").getAppendSystemPrompt(), [
+    "global append guidance\n",
+    roleBlock("w1", "inherit", harness.repo),
+  ]);
+});
+
+test("the role block states the shared swarm rules before its own identity", () => {
+  const block = workerSystemPrompt({
+    name: "w1",
+    role: "worker",
+    channels: [],
+    spawner: "coordinator",
+    workspace: { mode: "inherit", path: "/repo" },
+  });
+  const identity = block.indexOf('You are "w1"');
+  assert.ok(identity >= 0, block);
+  // The static rules are the same text for every worker, so they precede the per-worker fields.
+  assert.ok(block.indexOf("Call swarm_wait to park") < identity, block);
+  assert.ok(block.indexOf("Use post_message and read_board") < identity, block);
 });
 
 test("a reopened member reuses the base its swarm already loaded", async (t) => {

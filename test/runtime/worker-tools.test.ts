@@ -63,6 +63,33 @@ test("a worker's prompt names its role, channels, spawner, and workspace", async
   );
 });
 
+test("a worker's static swarm rules precede its own identity in the prompt", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ready")]);
+  await harness.orchestrator.add("coordinator", {
+    name: "w1",
+    brief: "work",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await idle(harness, "w1");
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  // The static rules are the same text for every worker, so they stay in the shared prompt prefix.
+  const identity = session.systemPrompt.indexOf('You are "w1", a worker in a pi-swarm');
+  assert.ok(identity >= 0, session.systemPrompt);
+  assert.ok(
+    session.systemPrompt.indexOf("Call swarm_wait to park") < identity,
+    session.systemPrompt,
+  );
+  assert.ok(
+    session.systemPrompt.indexOf("Use post_message and read_board") < identity,
+    session.systemPrompt,
+  );
+});
+
 test("a helper's prompt names the member that spawned it", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
