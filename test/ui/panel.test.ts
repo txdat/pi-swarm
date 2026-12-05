@@ -887,3 +887,32 @@ test("a replaced live session with the same entry count is read again", async ()
   assert.equal(revived.reads(), 1);
   panel.dispose();
 });
+
+test("a refresh over a session file that cannot be read resolves and draws an empty transcript", async () => {
+  // A directory opens read-only and fails on `read`, which is the shape of an unreadable session
+  // file: the overlay must draw the empty transcript it draws for a missing one, not reject a tick
+  // its own `#schedule` discards.
+  const unreadable = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-unreadable-"));
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w2")],
+    transcriptFor: (name) => (name === "w2" ? { kind: "file", file: unreadable } : undefined),
+  });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+  });
+
+  await panel.refresh();
+  const overview = [...panel.render(80)].join("\n");
+  assert.equal(overview.includes("Preview:"), false, overview);
+
+  const opened = tui.next();
+  panel.handleInput("\r");
+  await opened;
+  const view = [...panel.render(80)];
+  assert.ok(view.includes("Transcript: w2 · 0 messages"), view.join("\n"));
+  assert.ok(view.includes("  no messages yet"), view.join("\n"));
+  panel.dispose();
+});

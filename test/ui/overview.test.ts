@@ -414,3 +414,12 @@ test("a tail read costs a fraction of the whole-file parse", async () => {
   assert.equal(lines[0], `user: m19801 ${"w".repeat(176)}`);
   assert.equal(lines.at(-1), `user: m20000 ${"w".repeat(176)}`);
 });
+
+test("a path that opens but cannot be read answers no messages", async () => {
+  // A directory opens read-only and refuses `read` with EISDIR, the way an unreadable device or a
+  // vanished file refuses with EIO: the tail read must answer nothing, because the tick that reads
+  // it is not awaited by any caller that could catch a rejection.
+  const unreadable = await mkdtemp(path.join(tmpdir(), "pi-swarm-unreadable-"));
+
+  assert.deepEqual(await transcriptLines({ kind: "file", file: unreadable }, 200, false), []);
+});
