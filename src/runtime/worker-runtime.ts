@@ -27,6 +27,7 @@ import {
   reopenWorkerSession,
   type SessionFactory,
   startWorkerSession,
+  type WorkerExtensions,
   type WorkerModel,
   type WorkerSessionConfig,
   type WorkerToolFactory,
@@ -47,10 +48,10 @@ export interface WorkerRuntimeOptions {
   /** Where a worker's session file lives; defaults to `<swarmDir>/sessions`. */
   sessionDir?: string;
   /**
-   * `"load"` loads the host's other extensions in a worker session and relies on the spawn guard to
-   * exclude `pi-swarm`; `"none"` passes `noExtensions: true` and loads none of them.
+   * How worker sessions load extensions: `"load"` the host's own, `"none"`, or exactly the files an
+   * array of paths names. See `WorkerExtensions` for what each form loads.
    */
-  workerExtensions?: "load" | "none";
+  workerExtensions?: WorkerExtensions;
   thinkingLevel?: ThinkingLevel;
   /** The live workers one swarm may hold at once, including a revival; defaults to 8. */
   maxLiveWorkers?: number;

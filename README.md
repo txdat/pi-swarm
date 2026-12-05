@@ -67,14 +67,14 @@ Every option has a working default, so nothing has to be configured. A host or a
 {
   "maxLiveWorkers": 4,
   "shutdownTimeoutMs": 5000,
-  "workerExtensions": "none",
+  "workerExtensions": ["~/extensions/worker-only.ts"],
   "watchdog": { "intervalMs": 60000 }
 }
 ```
 
 - `maxLiveWorkers` — live workers one swarm may hold at once; a positive integer, default `8`.
 - `shutdownTimeoutMs` — the grace deadline a worker session gets before it is force-disposed; a positive integer, default `5000`.
-- `workerExtensions` — `"load"` (default) or `"none"`: whether worker sessions load the host's other extensions. `"none"` keeps a second control plane, such as a globally registered orchestrator entry, out of every worker.
+- `workerExtensions` — whether worker sessions load the host's other extensions: `"load"` (default) loads every one the host would discover, `"none"` loads none, and an array of paths loads only those files and nothing the host would discover. An empty array loads none. Each entry is trimmed, a leading `~/` is expanded, and an entry that is not a non-empty string makes the whole value unusable, so the default applies. A shared extension needs an absolute or `~/` path, because a relative one resolves against each worker session's own working directory, which differs for a `share` or `branch` worker. `"none"` — or an allowlist that leaves it out — keeps a second control plane, such as a globally registered orchestrator entry, out of every worker.
 - `watchdog.intervalMs` — the stall watchdog's tick interval; a positive integer, default `60000`.
 
 The file is read at each session start, so `/reload` picks up an edit. A value the SDK passes explicitly wins over the file field by field, and the SDK-only seams (the model runtime, the session factory, the watchdog's timer) never come from a file. An unknown key, a value of the wrong type, or malformed JSON is reported in the TUI and only that setting keeps its default; a missing file is not an error.

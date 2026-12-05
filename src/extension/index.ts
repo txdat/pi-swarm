@@ -11,6 +11,7 @@ import type { BoardPost } from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
+import type { WorkerExtensions } from "../runtime/worker-session.ts";
 import { renderStatus, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
 import { SwarmPanel } from "../ui/panel.ts";
 import { readPlan } from "../ui/plan.ts";
@@ -44,8 +45,11 @@ export interface SwarmExtensionOptions {
   modelRuntime?: ModelRuntime;
   /** Creates a worker's session; defaults to the real `createAgentSession`. */
   createSession?: SessionFactory;
-  /** Whether worker sessions load the host's other extensions; defaults to `"load"`. */
-  workerExtensions?: "load" | "none";
+  /**
+   * How worker sessions load extensions: `"load"` every extension the host would discover (the
+   * default), `"none"`, or exactly the files an array of paths names. See `WorkerExtensions`.
+   */
+  workerExtensions?: WorkerExtensions;
   /** The shutdown grace deadline in milliseconds; defaults to `DEFAULT_SHUTDOWN_TIMEOUT_MS`. */
   shutdownTimeoutMs?: number;
   /** The live workers one swarm may hold at once; defaults to 8. */

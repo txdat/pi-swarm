@@ -7,6 +7,7 @@ import { SwarmOrchestrator } from "../runtime/orchestrator.ts";
 import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import { type SessionFactory, WorkerRuntime } from "../runtime/worker-runtime.ts";
+import type { WorkerExtensions } from "../runtime/worker-session.ts";
 import { WorkspaceManager } from "../workspace/workspace-manager.ts";
 import { StallWatchdog, type WatchdogScheduler } from "./watchdog.ts";
 
@@ -60,7 +61,7 @@ export interface SwarmSessionOptions {
   setCoordinatorModel: (ref: string) => Promise<boolean>;
   modelRuntime?: ModelRuntime;
   createSession?: SessionFactory;
-  workerExtensions?: "load" | "none";
+  workerExtensions?: WorkerExtensions;
   /** The stall watchdog's tick interval; defaults to `DEFAULT_WATCHDOG_INTERVAL_MS`. */
   watchdogIntervalMs?: number;
   /** The timer seam the watchdog schedules through; defaults to the Node scheduler. */
