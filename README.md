@@ -4,7 +4,7 @@ A standalone [Pi](https://pi.dev) package adapting Antigravity's (`agy`) native 
 
 ## Features
 
-- **Coordinator + Named Workers (`swarm`):** Spawn single, homogeneous (`n`), or sharded (`tasks`) workers; inspect `status`; list `models`; switch `model` at runtime while preserving conversation history; `kill` workers permanently; set swarm `title`; spawn bounded helper workers.
+- **Coordinator + Named Workers (`swarm`):** Spawn single, homogeneous (`n`), or sharded (`tasks`) workers; inspect `status`; list `models` (the session's model scope, or the whole registry with `all: true`); switch `model` at runtime while preserving conversation history; `kill` workers permanently; set swarm `title`; spawn bounded helper workers.
 - **Shared Message Board (`post_message`, `read_board`, `swarm_wait`):** Durable append-only JSONL board with monotonic `#seq`, `@mention` / `@all` / `@coordinator` routing, channels, and zero-cost idle parking with reactive wakeups.
 - **Workspace Isolation (`inherit` / `share` / `branch`):** Run workers in the parent directory, a detached Git worktree (`share`), or an isolated local Git clone (`branch`), with containment-checked cleanup on `kill`.
 - **Conversation Forking (`fork`):** Branch a new worker from the coordinator's or another member's persisted session via `SessionManager.forkFrom`.
@@ -57,7 +57,7 @@ worker's transcript. Headings, the selected row, and each state mark are painted
 page reads with depth without spending a row on borders. The compact widget above the editor draws
 only the summary line, and the footer status carries the newest board post instead of repeating it.
 
-Board tools (`post_message`, `read_board`, `swarm_wait`) stay inactive in normal Pi sessions and activate automatically when a swarm starts.
+Board tools (`post_message`, `read_board`, `swarm_wait`) stay inactive in normal Pi sessions and activate automatically when a swarm starts. Ending a coordinator turn parks it at the newest board post it can see, so the next `@coordinator` mention wakes it without a `swarm_wait` call of its own.
 
 ## Configuration
 

@@ -4,12 +4,12 @@
 
 ## Architecture
 
-The approved system design lives in [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html) (`Status: approved`, frozen). Read it before planning or implementing any contract:
+The system design contract lives in [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html). Read it before planning or implementing any contract; an `approved` document is frozen, so a change needs the user to return it to `draft` first:
 
 - **`CT-1` (`src/board/`)**: `BoardStore` — serialized JSONL (`board.jsonl`), `post_message({ text, channel? })`, `read_board({ since?, limit?, seqs?, channel?, status? })`, `swarm_wait({ since, mentions_only? })`, `@mention`/channel visibility, settle-and-prompt park subscriptions.
 - **`CT-2` (`src/runtime/`)**: `SwarmOrchestrator` & `WorkerRuntime` — in-process Pi SDK (`createAgentSession`), `swarm` actions (`add`/`n`/`tasks`/`fork`/`channels`/`role`, `status`, `models`, `model`, `kill`, `title`), helper authorization & survival across spawner kill, `globalThis`-anchored recursion guard, clean-leaf `SessionManager.forkFrom`, `stopped` worker revival.
 - **`CT-3` (`src/workspace/`)**: `WorkspaceManager` — `inherit` (no-op cleanup), `share` (`git worktree add --detach HEAD`), `branch` (`git clone --local`), unborn `HEAD` check, containment-checked cleanup.
-- **`CT-4` (`src/extension/`, `src/ui/`, `skills/`)**: `PiSwarmExtension` — `session_start`/`session_shutdown` durability & 5 s timeout disposal, `pi.setActiveTools` lazy activation, `/swarm` TUI widget & overlay (`plan.json` `threads`, clickable `Screenshot:` paths, headless guard), bundled `skills/swarm-pane/SKILL.md` & `skills/swarm-monitor/SKILL.md`, dormant/resume watchdog timer.
+- **`CT-4` (`src/extension/`, `src/ui/`, `skills/`)**: `PiSwarmExtension` — `session_start`/`session_shutdown` durability & grace-deadline disposal (default 5 s), `<agentDir>/pi-swarm.json` settings (`maxLiveWorkers`, `workerExtensions`, `shutdownTimeoutMs`, `watchdog.intervalMs`), `pi.setActiveTools` lazy activation, `/swarm` TUI widget & overlay (`plan.json` `threads`, clickable `Screenshot:` paths, headless guard), bundled `skills/swarm-pane/SKILL.md` & `skills/swarm-monitor/SKILL.md`, dormant/resume watchdog timer.
 
 ## Stack & Toolchain Constraints
 
@@ -18,7 +18,7 @@ The approved system design lives in [`docs/architecture/0_pi-swarm-extension.htm
 - **Pi entry point:** `package.json` `pi.extensions` points at `./dist/extension/index.js`, so `dist/` must exist before `pi install .` / `pi -e .` for a local checkout; `prepare` and `prepack` build it for `npm install` and for git/npm installs. Never point `pi.extensions` back at `src/`.
 - **Erasable TypeScript:** Use `import type` (`verbatimModuleSyntax`), `.ts` extensions in relative imports, and no `enum`, `namespace`, or constructor parameter properties.
 - **Dependencies:**
-  - `dependencies`: empty (Node built-ins only: `node:async_hooks`, `node:fs/promises`, `node:path`, `node:child_process`).
+  - `dependencies`: empty (Node built-ins only: `node:async_hooks`, `node:fs/promises`, `node:path`, `node:child_process`, `node:url`).
   - `peerDependencies`: `"*"` for host-provided Pi packages (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-agent-core`, `@earendil-works/pi-ai`, `@earendil-works/pi-tui`, `typebox`). Never list them in `dependencies` or bundle them.
 - **Dev tooling:** `node:test` + `node:assert/strict` (run serially with `--test-isolation=none`), `typescript` (`tsc --noEmit`), and `@biomejs/biome`.
 
@@ -40,22 +40,24 @@ src/
   board/        # CT-1: BoardStore (DC-1)
   workspace/    # CT-3: WorkspaceManager (DC-2)
   runtime/      # CT-2: SwarmOrchestrator, WorkerRuntime, bound tools (DC-3)
-  extension/    # CT-4: PiSwarmExtension entry, lifecycle, watchdog (DC-4)
+  extension/    # CT-4: PiSwarmExtension entry, settings, lifecycle, watchdog (DC-4)
   ui/           # CT-4: TUI widget & /swarm overlay (DC-4)
 skills/
   swarm-pane/SKILL.md
   swarm-monitor/SKILL.md
+scripts/        # preview-extension.ts: the /swarm-preview overlay over fake data (not shipped)
 test/           # Unit & integration suites (node:test), run against src/
 dist/           # Generated ESM build (tsc); the Pi entry point lives here
 ```
 
-## Commands (available once `DC-1` lands `package.json`)
+## Commands
 
 ```sh
 npm test               # node --test --test-isolation=none "test/**/*.test.ts"
 npm run typecheck      # tsc --noEmit
 npm run format:check   # biome check .
 npm run build          # clean + tsc -p tsconfig.build.json -> dist/
+npm run preview        # pi -e ./scripts/preview-extension.ts (/swarm-preview over fake data)
 pi install .           # install local package into Pi (needs a fresh dist/)
 ```
 
