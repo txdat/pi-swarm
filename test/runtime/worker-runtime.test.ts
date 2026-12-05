@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -43,6 +44,15 @@ const idle = async (harness: SpawnHarness, name: string): Promise<void> => {
 };
 
 const status = async (harness: SpawnHarness) => harness.orchestrator.status("coordinator");
+
+/** Run Git in an explicit directory, as the fixture does, with its stderr as the failure detail. */
+const git = (cwd: string, args: readonly string[]): Promise<void> =>
+  new Promise((resolve, reject) => {
+    execFile("git", args, { cwd }, (error, _stdout, stderr) => {
+      if (error === null) resolve();
+      else reject(new Error(`git ${args.join(" ")}: ${stderr.trim() || error.message}`));
+    });
+  });
 
 const awaitRow = (
   harness: SpawnHarness,
@@ -883,6 +893,53 @@ test("a name that fails mid-batch rolls back only its own workspace and session"
   assert.deepEqual(created.map((target) => path.basename(target)).sort(), ["team-1", "team-3"]);
   const posts = await readBoardFile(harness.swarmDir);
   assert.deepEqual(posts.map((post) => post.text).sort(), ["@team-1 work", "@team-3 work"]);
+});
+
+test("a failed spawn keeps the row its unremovable workspace is recorded on", async (t) => {
+  const harness = await createSpawnHarness({
+    beforeSession: async (name) => {
+      if (name !== "team-1") return;
+      // A locked worktree is one `workspace.cleanup` cannot remove, so the failed spawn's rollback
+      // has a workspace left over while nothing else of the spawn survives.
+      await git(harness.repo, [
+        "worktree",
+        "lock",
+        path.join(harness.swarmDir, "worktrees", "team-1"),
+      ]);
+      throw new Error("session init failed");
+    },
+  });
+  t.after(harness.cleanup);
+
+  await assert.rejects(
+    add(harness, { name: "team-1", brief: "work", workspace: "share" }),
+    /worker "team-1" could not start a session: session init failed/,
+  );
+
+  // The workspace outlived the rollback, so its row is the only record of a Git registration that
+  // still exists: dropping it with the failed spawn would orphan that registration for good.
+  const target = path.join(harness.swarmDir, "worktrees", "team-1");
+  const row = harness.roster.get("team-1");
+  assert.ok(row !== undefined, "the failed spawn dropped the row that named its workspace");
+  assert.equal(row.state, "killed");
+  assert.equal(row.workspaceRecord?.cleanupPending, true);
+  assert.equal(harness.sessions.has("team-1"), false);
+  assert.equal((await stat(target)).isDirectory(), true);
+  assert.deepEqual(await worktrees(harness.repo), [target]);
+  // A killed row is counted, never listed, so the failed spawn still looks gone to the coordinator.
+  const table = await status(harness);
+  assert.deepEqual(
+    table.members.map((member) => member.name),
+    ["coordinator"],
+  );
+  assert.equal(table.killedCount, 1);
+
+  // The kept row is what lets the open-time retry finish the removal once the obstacle is gone.
+  await git(harness.repo, ["worktree", "unlock", target]);
+  await harness.runtime.retryPendingCleanup();
+  assert.equal(harness.roster.get("team-1")?.workspaceRecord?.cleanupPending, false);
+  await assert.rejects(stat(target));
+  assert.deepEqual(await worktrees(harness.repo), []);
 });
 
 test("a failing batch starts no further names and reports the lowest index", async (t) => {
