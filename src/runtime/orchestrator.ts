@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import type { MemberRole } from "../board/board-store.ts";
+import type { MemberCounters, MemberRole } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { SwarmError } from "./errors.ts";
@@ -50,6 +50,12 @@ export interface SwarmOrchestratorOptions {
   /** The live workers one swarm may hold at once; defaults to `DEFAULT_MAX_LIVE_WORKERS`. */
   maxLiveWorkers?: number;
   coordinatorModel?: string | null;
+  /**
+   * Each member's two board counters, read from the store that owns them. A status row reports them
+   * from here instead of the roster, so the two tables a coordinator reads cannot disagree; an
+   * orchestrator built without a board omits it and both counters report 0.
+   */
+  counters?(name: string): MemberCounters;
   /**
    * The host session's own file, which `add` forks from when the source is the coordinator. The
    * roster never holds it, so a host that does not attach its session cannot fork it.
@@ -324,18 +330,25 @@ export class SwarmOrchestrator {
         // already applies, so the two tables a coordinator reads cannot disagree. The roster keeps
         // the row itself, which is what a by-name action and a killed mention still resolve.
         .filter((member) => member.state !== "killed")
-        .map((member) => ({
-          name: member.name,
-          role: member.role,
-          state: member.state,
-          model: member.model,
-          channels: [...member.channels],
-          spawner: member.spawner,
-          depth: member.depth,
-          parkedOn: member.parkedOn,
-          readSeq: member.readSeq,
-          lastPostSeq: member.lastPostSeq,
-        })),
+        .map((member) => {
+          // The two counters come from the board, their only owner: the roster no longer holds a
+          // copy a restart could make disagree with it, and both fields stay in the result. An
+          // orchestrator built without a board reports 0 for both, as the board's own table reports
+          // for a member it holds no line for.
+          const counters = this.options.counters?.(member.name);
+          return {
+            name: member.name,
+            role: member.role,
+            state: member.state,
+            model: member.model,
+            channels: [...member.channels],
+            spawner: member.spawner,
+            depth: member.depth,
+            parkedOn: member.parkedOn,
+            readSeq: counters?.readSeq ?? 0,
+            lastPostSeq: counters?.lastPostSeq ?? 0,
+          };
+        }),
       killedCount: this.roster.killedCount(),
     };
   }

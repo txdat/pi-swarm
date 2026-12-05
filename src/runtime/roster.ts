@@ -18,8 +18,6 @@ export interface RosterMember {
   depth: number;
   sessionFile: string | null;
   workspaceRecord: WorkspaceRecord | null;
-  readSeq: number;
-  lastPostSeq: number;
   parkedOn: number | null;
 }
 
@@ -30,8 +28,6 @@ export interface RosterPatch {
   channels?: readonly string[];
   sessionFile?: string | null;
   workspaceRecord?: WorkspaceRecord | null;
-  readSeq?: number;
-  lastPostSeq?: number;
   parkedOn?: number | null;
 }
 
@@ -71,8 +67,6 @@ const coordinatorRecord = (model: string | null): RosterMember => ({
   depth: 0,
   sessionFile: null,
   workspaceRecord: null,
-  readSeq: 0,
-  lastPostSeq: 0,
   parkedOn: null,
 });
 
@@ -84,9 +78,6 @@ const copy = (member: RosterMember): RosterMember => ({
 
 const isCounter = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= 0;
-
-const isOptionalCounter = (value: unknown): value is number | undefined =>
-  value === undefined || isCounter(value);
 
 const parseChannels = (value: unknown, where: string): string[] => {
   if (
@@ -126,7 +117,11 @@ const parseWorkspace = (value: unknown, where: string): WorkspaceRecord | null =
   };
 };
 
-/** One persisted member, validated field by field so a corrupt file names what is wrong. */
+/**
+ * One persisted member, validated field by field so a corrupt file names what is wrong. Only the
+ * fields this model owns are read, so a file an older version wrote still opens: the counters it
+ * kept there are not validated and the next write drops them.
+ */
 const parseMember = (raw: unknown, index: number, where: string): RosterMember => {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new SwarmError(`${where}: member ${index + 1} must be an object`);
@@ -169,8 +164,6 @@ const parseMember = (raw: unknown, index: number, where: string): RosterMember =
     throw new SwarmError(`${at} has a non-string spawner`);
   }
   if (!isCounter(member.depth)) throw new SwarmError(`${at} has an invalid depth`);
-  if (!isCounter(member.readSeq)) throw new SwarmError(`${at} has an invalid readSeq`);
-  if (!isCounter(member.lastPostSeq)) throw new SwarmError(`${at} has an invalid lastPostSeq`);
   if (member.parkedOn !== null && !isCounter(member.parkedOn)) {
     throw new SwarmError(`${at} has an invalid parkedOn`);
   }
@@ -184,8 +177,6 @@ const parseMember = (raw: unknown, index: number, where: string): RosterMember =
     depth: member.depth,
     sessionFile: (member.sessionFile as string | null) ?? null,
     workspaceRecord: parseWorkspace(member.workspaceRecord, at),
-    readSeq: member.readSeq,
-    lastPostSeq: member.lastPostSeq,
     parkedOn: (member.parkedOn as number | null) ?? null,
   };
 };
@@ -207,9 +198,6 @@ const checkPatch = (patch: RosterPatch): void => {
   }
   if (patch.channels !== undefined) parseChannels(patch.channels, at);
   if (patch.workspaceRecord !== undefined) parseWorkspace(patch.workspaceRecord, at);
-  if (!isOptionalCounter(patch.readSeq)) throw new SwarmError(`${at}: readSeq must be a counter`);
-  if (!isOptionalCounter(patch.lastPostSeq))
-    throw new SwarmError(`${at}: lastPostSeq must be a counter`);
   if (patch.parkedOn !== undefined && patch.parkedOn !== null && !isCounter(patch.parkedOn)) {
     throw new SwarmError(`${at}: parkedOn must be a counter or null`);
   }
@@ -296,8 +284,6 @@ export class RosterStore {
         depth: spawner.depth + 1,
         sessionFile: null,
         workspaceRecord: null,
-        readSeq: 0,
-        lastPostSeq: 0,
         parkedOn: null,
       };
       draft.members.push(member);
@@ -321,8 +307,6 @@ export class RosterStore {
         target.workspaceRecord =
           patch.workspaceRecord === null ? null : { ...patch.workspaceRecord };
       }
-      if (patch.readSeq !== undefined) target.readSeq = patch.readSeq;
-      if (patch.lastPostSeq !== undefined) target.lastPostSeq = patch.lastPostSeq;
       if (patch.parkedOn !== undefined) target.parkedOn = patch.parkedOn;
       return copy(target);
     });
