@@ -20,6 +20,11 @@ test("the allowlist maps to the loader options without granting host-wide discov
     noExtensions: true,
     additionalExtensionPaths: ["/opt/one.js", "/opt/two.js"],
   });
+  // A repeated path keeps the place its first occurrence declared and is listed once.
+  assert.deepEqual(workerExtensionLoaderOptions(["/opt/one.js", "/opt/two.js", "/opt/one.js"]), {
+    noExtensions: true,
+    additionalExtensionPaths: ["/opt/one.js", "/opt/two.js"],
+  });
 });
 
 /** The probes' log; `Symbol.for` keeps one log even when a loader evaluates a probe again. */

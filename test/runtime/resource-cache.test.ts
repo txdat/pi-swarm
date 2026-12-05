@@ -50,9 +50,12 @@ interface CacheHarness {
   sessions: Map<string, AgentSession>;
   /** Every session creation the runtime asked for, in order, so a reopen is told from a spawn. */
   creations: string[];
-  /** One `cwd|agentDir` key per base loader the seam built, in creation order. */
+  /**
+   * One `cwd|agentDir` key per loader the seam built, in creation order: the key alone for the
+   * shared static base, and `key|extensions` for a per-worker extension-only loader.
+   */
   loads: string[];
-  /** One `cwd|agentDir` key per reload the runtime ran on a base loader. */
+  /** One key per reload the runtime ran, tagged as `loads` tags it. */
   reloads: string[];
   /** Queue one assistant turn, so the next spawned or woken worker has a response to run. */
   respond: (text?: string) => void;
@@ -60,7 +63,12 @@ interface CacheHarness {
 }
 
 async function createCacheHarness(
-  options: { workerExtensions?: "load" | "none" | string[]; idleTimeoutMs?: number } = {},
+  options: {
+    workerExtensions?: "load" | "none" | string[];
+    idleTimeoutMs?: number;
+    /** An append prompt per layer, so a test can tell the layers apart in the composed prompt. */
+    appendPrompts?: { static: string[]; extensions: string[] };
+  } = {},
 ): Promise<CacheHarness> {
   const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-cache-"));
   const repo = path.join(base, "repo");
@@ -89,13 +97,20 @@ async function createCacheHarness(
   const loads: string[] = [];
   const reloads: string[] = [];
   const createBaseLoader: BaseResourceLoaderFactory = (input) => {
-    const key = `${input.cwd}|${input.agentDir}`;
+    // The static base skips extension discovery; every other loader is the per-worker extension layer.
+    const staticBase =
+      input.extensionOptions.noExtensions &&
+      input.extensionOptions.additionalExtensionPaths === undefined;
+    const key = `${input.cwd}|${input.agentDir}${staticBase ? "" : "|extensions"}`;
     loads.push(key);
     const loader = new DefaultResourceLoader({
       cwd: input.cwd,
       agentDir: input.agentDir,
       settingsManager: input.settingsManager,
       ...input.extensionOptions,
+      ...(options.appendPrompts === undefined
+        ? {}
+        : { appendSystemPrompt: options.appendPrompts[staticBase ? "static" : "extensions"] }),
     });
     const reload = loader.reload.bind(loader);
     loader.reload = async (reloadOptions) => {
@@ -283,7 +298,7 @@ test("a worker on a different cwd loads its own base", async (t) => {
   );
 });
 
-test("a worker that loads extensions keeps its own base loader", async (t) => {
+test("workers that load the host's extensions share one static discovery result", async (t) => {
   const harness = await createCacheHarness({ workerExtensions: "load" });
   t.after(harness.cleanup);
 
@@ -291,18 +306,30 @@ test("a worker that loads extensions keeps its own base loader", async (t) => {
   await spawnWorker(harness, "w2");
 
   const key = `${harness.repo}|${harness.agentDir}`;
-  assert.deepEqual(harness.loads, [key, key]);
-  assert.deepEqual(harness.reloads, [key, key]);
+  // One static scan for the key, then one extension-only loader per worker: enabling extensions no
+  // longer rescans the static files.
+  assert.deepEqual(harness.loads, [key, `${key}|extensions`, `${key}|extensions`]);
+  assert.deepEqual(harness.reloads, [key, `${key}|extensions`, `${key}|extensions`]);
+
   const first = loaderOf(harness, "w1");
   const second = loaderOf(harness, "w2");
+  assert.notEqual(first, second);
+  // Every static accessor reports the one discovery result both sessions read.
+  assert.equal(first.getSkills().skills, second.getSkills().skills);
+  assert.equal(first.getPrompts().prompts, second.getPrompts().prompts);
+  assert.equal(first.getThemes().themes, second.getThemes().themes);
+  assert.equal(first.getAgentsFiles().agentsFiles, second.getAgentsFiles().agentsFiles);
+  assert.equal(first.getSystemPrompt(), second.getSystemPrompt());
+  const agentsFiles = first.getAgentsFiles().agentsFiles;
+  assert.equal(agentsFiles.length, 1);
+  assert.match(agentsFiles[0].content, /Resource cache fixture guidance/);
   // A live extension instance and its state must never reach a second worker.
   assert.notEqual(first.getExtensions(), second.getExtensions());
-  assert.notEqual(first.getSkills().skills, second.getSkills().skills);
   assert.deepEqual(second.getAppendSystemPrompt(), [roleBlock("w2", "inherit", harness.repo)]);
 });
 
-test("a worker loading only an allowlisted extension keeps its own base loader", async (t) => {
-  // An allowlist is not "no extensions": it names live instances, so nothing may be shared.
+test("workers that load an allowlisted extension share one static discovery result", async (t) => {
+  // An allowlist names per-worker extension instances, so only the static scan may be shared.
   const only = await mkdtemp(path.join(tmpdir(), "pi-swarm-cache-ext-"));
   t.after(() => rm(only, { recursive: true, force: true }));
   const extension = path.join(only, "extension.mjs");
@@ -314,12 +341,61 @@ test("a worker loading only an allowlisted extension keeps its own base loader",
   await spawnWorker(harness, "w2");
 
   const key = `${harness.repo}|${harness.agentDir}`;
-  assert.deepEqual(harness.loads, [key, key]);
+  assert.deepEqual(harness.loads, [key, `${key}|extensions`, `${key}|extensions`]);
   const first = loaderOf(harness, "w1");
   const second = loaderOf(harness, "w2");
   assert.equal(first.getExtensions().extensions.length, 1);
   assert.equal(second.getExtensions().extensions.length, 1);
   assert.notEqual(first.getExtensions(), second.getExtensions());
+  assert.equal(first.getSkills().skills, second.getSkills().skills);
+});
+
+test("a worker's append prompt is static entries, then extension entries, then its role block", async (t) => {
+  const harness = await createCacheHarness({
+    workerExtensions: "load",
+    appendPrompts: {
+      static: ["shared static instructions"],
+      extensions: ["extension instructions"],
+    },
+  });
+  t.after(harness.cleanup);
+
+  await spawnWorker(harness, "w1");
+
+  assert.deepEqual(loaderOf(harness, "w1").getAppendSystemPrompt(), [
+    "shared static instructions",
+    "extension instructions",
+    roleBlock("w1", "inherit", harness.repo),
+  ]);
+});
+
+test("an append file the shared base discovers is stated once", async (t) => {
+  const harness = await createCacheHarness({ workerExtensions: "load" });
+  t.after(harness.cleanup);
+  await writeFile(path.join(harness.agentDir, "APPEND_SYSTEM.md"), "global append guidance\n");
+
+  await spawnWorker(harness, "w1");
+
+  // The extension-only loader re-discovers the same file, so the composed prompt collapses it.
+  assert.deepEqual(loaderOf(harness, "w1").getAppendSystemPrompt(), [
+    "global append guidance\n",
+    roleBlock("w1", "inherit", harness.repo),
+  ]);
+});
+
+test("the role block states the shared swarm rules before its own identity", () => {
+  const block = workerSystemPrompt({
+    name: "w1",
+    role: "worker",
+    channels: [],
+    spawner: "coordinator",
+    workspace: { mode: "inherit", path: "/repo" },
+  });
+  const identity = block.indexOf('You are "w1"');
+  assert.ok(identity >= 0, block);
+  // The static rules are the same text for every worker, so they precede the per-worker fields.
+  assert.ok(block.indexOf("Call swarm_wait to park") < identity, block);
+  assert.ok(block.indexOf("Use post_message and read_board") < identity, block);
 });
 
 test("a reopened member reuses the base its swarm already loaded", async (t) => {
