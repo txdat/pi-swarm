@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type {
@@ -97,6 +97,30 @@ export async function exists(file: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * How many of this process's open descriptors resolve to `file`: 1 after a store commits its first
+ * post, 0 once it closed the handle, and undefined where `/proc/self/fd` cannot be read, so a case
+ * skips the count rather than failing on a platform it does not exist on.
+ *
+ * A handle kept open across an `unlink` still resolves to the removed inode, which reads back as
+ * `<path> (deleted)`, so it counts too: a store that forgot its handle instead of closing it cannot
+ * hide behind the removal.
+ */
+export async function countDescriptors(file: string): Promise<number | undefined> {
+  let entries: string[];
+  try {
+    entries = await readdir("/proc/self/fd");
+  } catch {
+    return undefined;
+  }
+  const resolved = await realpath(file).catch(() => file);
+  const targets = await Promise.all(
+    entries.map((entry) => readlink(path.join("/proc/self/fd", entry)).catch(() => undefined)),
+  );
+  const wanted = new Set([file, resolved, `${file} (deleted)`, `${resolved} (deleted)`]);
+  return targets.filter((target) => target !== undefined && wanted.has(target)).length;
 }
 
 export function postSeqs(result: ReadBoardResult): number[] {
