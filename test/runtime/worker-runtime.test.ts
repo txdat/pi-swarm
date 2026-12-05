@@ -885,6 +885,72 @@ test("a name that fails mid-batch rolls back only its own workspace and session"
   assert.deepEqual(posts.map((post) => post.text).sort(), ["@team-1 work", "@team-3 work"]);
 });
 
+test("a failing batch starts no further names and reports the lowest index", async (t) => {
+  // Three gates: the first holds the pool's whole first round at its session creation, so the batch
+  // cannot advance while the test watches; the second lets the higher-index failure happen first;
+  // the third holds the names that succeed until both failures are recorded, so "no name starts
+  // after a failure" is decided rather than raced.
+  let openFirstRound: () => void = () => undefined;
+  let openLowIndex: () => void = () => undefined;
+  let openRest: () => void = () => undefined;
+  const firstRound = new Promise<void>((resolve) => {
+    openFirstRound = resolve;
+  });
+  const lowIndex = new Promise<void>((resolve) => {
+    openLowIndex = resolve;
+  });
+  const rest = new Promise<void>((resolve) => {
+    openRest = resolve;
+  });
+  const harness = await createSpawnHarness({
+    maxLiveWorkers: 8,
+    beforeSession: async (name) => {
+      await firstRound;
+      // team-4 is the third name and fails first; team-2 is the first and fails after it, so a batch
+      // that reported whichever rejection arrived first would name the wrong worker.
+      if (name === "team-4") throw new Error("team-4 failed first");
+      if (name === "team-2") {
+        await lowIndex;
+        throw new Error("team-2 failed later");
+      }
+      await rest;
+    },
+  });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("one"), fauxAssistantMessage("three")]);
+
+  const adding = add(harness, { name: "team", n: 6, brief: "work" });
+  await waitFor(
+    () => harness.sessionsInFlight,
+    (open) => open === SPAWN_BOUND,
+    `${SPAWN_BOUND} spawns in flight`,
+  );
+  openFirstRound();
+  // A failed name leaves the roster as its spawn rolls back; the batch records the failure right
+  // after that, so waiting for each row is what orders the two failures.
+  await waitFor(
+    () => harness.roster.get("team-4"),
+    (row) => row === undefined,
+    "team-4's rollback",
+  );
+  openLowIndex();
+  await waitFor(
+    () => harness.roster.get("team-2"),
+    (row) => row === undefined,
+    "team-2's rollback",
+  );
+  openRest();
+
+  // Two names failed; the batch reports the lowest index, which is not the first rejection.
+  await assert.rejects(adding, /worker "team-2" could not start a session: team-2 failed later/);
+  // The pool's first round was the whole batch's spawn set: names 5 and 6 never started.
+  assert.deepEqual([...harness.sessionCreations].sort(), ["team-1", "team-3"]);
+  assert.deepEqual(
+    (await status(harness)).members.map((member) => member.name),
+    ["coordinator", "team-1", "team-3"],
+  );
+});
+
 test("each member of a batch is briefed exactly once", async (t) => {
   const harness = await createSpawnHarness({ maxLiveWorkers: 8 });
   t.after(harness.cleanup);
