@@ -25,10 +25,6 @@ const boardRow = (harness: SpawnHarness, name: string) => {
   return found;
 };
 
-/** How many roster writes the harness recorded for one member. */
-const writeCount = (harness: SpawnHarness, name: string): number =>
-  harness.rosterUpdates.filter((written) => written === name).length;
-
 test("a worker idle past the timeout is suspended and keeps its session file", async (t) => {
   const harness = await createSpawnHarness({ idleTimeoutMs: 20 });
   t.after(harness.cleanup);
@@ -266,7 +262,7 @@ test("a mention landing inside the suspension's state write leaves the worker li
   // one before the re-verification and every busy predicate is clear again by then.
   const update = harness.roster.update.bind(harness.roster);
   let fired = false;
-  let writesBeforeStop = 0;
+  let stoppedLanded = false;
   harness.roster.update = async (name, patch) => {
     if (!fired && name === "w1" && patch.state === "stopped") {
       fired = true;
@@ -278,23 +274,24 @@ test("a mention landing inside the suspension's state write leaves the worker li
       );
       await idle(harness, "w1");
       await awaitRow(harness, "w1", (member) => member.state === "waiting");
-      writesBeforeStop = writeCount(harness, "w1");
+      const stopped = await update(name, patch);
+      stoppedLanded = true;
+      return stopped;
     }
     return update(name, patch);
   };
 
   await waitFor(
-    () => fired,
-    (reached) => reached,
+    () => stoppedLanded,
+    (landed) => landed,
     "the suspension's stopped write",
   );
-  // The suspension's own write and the repair it owes are the next two writes of the member.
+  // That write left the row `stopped` over a live member, so only the repair owes a `waiting` one.
   await waitFor(
-    () => writeCount(harness, "w1"),
-    (count) => count >= writesBeforeStop + 2,
-    "the repair after the suspension",
+    () => harness.roster.get("w1")?.state,
+    (state) => state === "waiting",
+    "the repaired row",
   );
-  assert.equal(harness.roster.get("w1")?.state, "waiting");
 
   // The park a `swarm_wait({ since: 2 })` would leave, armed here so the second mention has a route.
   await harness.runtime.wait("w1", 2);
