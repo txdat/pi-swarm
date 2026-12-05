@@ -66,7 +66,13 @@ test("a mention revives a worker suspended for idling", async (t) => {
   );
   const [first, revived] = harness.sessionsFor("w1");
   assert.equal(revived.sessionFile, first.sessionFile);
-  // The conversation continues where the suspended session left it.
+  // The conversation continues where the suspended session left it. A prompt's own user message is
+  // appended once its run starts, so the transcript is the effect to wait for, not the dispatch.
+  await waitFor(
+    () => transcriptText(revived, "user"),
+    (lines) => lines.length === 2,
+    "the wake in the revived transcript",
+  );
   assert.deepEqual(transcriptText(revived, "user"), [
     "remember the plan",
     "#2 coordinator in main: @w1 resume the plan",
