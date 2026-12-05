@@ -10,6 +10,72 @@ heading.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-05
+
+### Added
+
+- **`workerExtensions` takes an allowlist:** the setting (in `<agentDir>/pi-swarm.json` and in
+  `SwarmExtensionOptions`) now accepts `"load"`, `"none"`, or an array of extension paths. An array
+  maps to `noExtensions: true` plus `additionalExtensionPaths`, so a worker skips host-wide extension
+  discovery while still loading exactly the files it names — previously `"load"` re-evaluated every
+  host extension through jiti on each spawn, and `"none"` also dropped a globally registered
+  extension a worker needs. Entries are validated as non-empty strings, a leading `~/` is expanded,
+  and an unusable value keeps the default with one warning.
+- **`idleTimeoutMs` suspends a long-idle worker:** a worker that stays `waiting` past the timeout has
+  its session disposed, its row moved to `stopped` (freeing its live-worker slot), and its
+  conversation kept on disk; the next `@mention` revives it with that conversation through the
+  existing revival path. A non-negative integer in milliseconds, default never, where `0` also means
+  never. Nothing is suspended while dispatching, streaming, recovering a failed turn, holding a
+  queued wake, or as a monitor, and `kill` and shutdown are unaffected.
+
+### Changed
+
+- **Board reads no longer cost the whole board:** `recentPosts()` and a tail `readBoard()` walk the
+  posts backwards and stop once they have `limit` visible ones, and a `since` window or `wait()` starts
+  from a binary search over the monotonic `seq`. Every 1 s overlay refresh used to filter the entire
+  board; results, visibility, mention matching, and the `readSeq` update are unchanged.
+- **The `/swarm` overlay stops re-parsing session files:** a live member's transcript comes from its
+  in-memory session (no file opened at all), a stopped member's from an async bounded tail read
+  instead of a synchronous whole-file parse, and `plan.json` is re-read only when its
+  `mtimeMs:size` moves. A streaming worker's tick used to pay a full JSONL parse per second.
+- **Fewer durable writes per spawn:** the board now owns each member's `readSeq` and `lastPostSeq`, so
+  a post and a read cost no `roster.json` write and `fsync`; `BoardStore` keeps one append handle
+  instead of opening and closing one per post, and `RosterStore` creates `<swarmDir>` only when an
+  open proves it missing. A spawn commits 3 durable writes instead of 5.
+- **A batch's workers spawn concurrently:** `swarm(add)` with `n` or `tasks` runs its names through a
+  pool of 4 spawns, so Git workspace creation and resource-loader reloads overlap instead of
+  multiplying by the batch size. Results keep the input order, briefs are posted exactly once in that
+  order, a failed name still rolls back only itself, and the batch-wide live-worker cap is checked
+  before the first workspace exists.
+- **Architecture document:** `CT-1` now states that the board is the sole owner of a member's
+  `readSeq`/`lastPostSeq`, how its reads are bounded, and the ascending-`seq` load rule; `CT-2` adds
+  batch concurrency and brief order, the kill inside a spawn window, tracked session event handlers,
+  and the idle suspension; `CT-4`/`DC-4` state `workerExtensions`' three forms, `idleTimeoutMs`, the
+  overlay's two transcript sources and its `plan.json` gate, and handler draining on shutdown; each
+  `DC` names the tests that pin its share. `AGENTS.md` and `README.md` follow.
+
+### Fixed
+
+- **A member killed while it was spawning is no longer resurrected:** a `kill` that landed between the
+  spawn's session creation and its `working` row used to be overwritten by that row, leaving a
+  "live" member with a disposed session and a leaked Git worktree. The spawn now re-reads the row it
+  owns at three points and, when the member is gone, disposes the session exactly once, cleans the
+  workspace `kill` could not reach, and rejects with `worker "<name>" was killed while starting`.
+- **A board whose `seq`s do not ascend is rejected at open:** `board.jsonl` is now validated on load,
+  naming the line and the offending `seq`, instead of letting the next append reuse a `seq` and lose a
+  parked member's wake. The existing load-error path moves the file to `board.jsonl.bak`, reports it
+  once, and starts an empty board.
+- **A session event handler's writes are waited for and its failure is reported:** the handler started
+  by a session event ran detached, so a failed row write inside a settle escaped as an unhandled
+  rejection — a host-process exit — and `dispose()` returned while that write was still in flight.
+  `dispose()` and `shutdown()` now drain in-flight handlers (shutdown before it marks surviving members
+  `stopped`), and a failed handler is reported to the member's spawner instead of escaping.
+
+### Note
+
+- A `roster.json` written by this version is rejected by the previous version's parser (which
+  quarantines it to `.bak` and starts from an empty roster), so downgrading restores no live rows.
+
 ## [0.2.2] - 2026-12-04
 
 ### Changed
