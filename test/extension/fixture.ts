@@ -26,6 +26,7 @@ import {
 import type { WatchdogScheduler } from "../../src/extension/watchdog.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
 import type { SessionRequest } from "../../src/runtime/worker-runtime.ts";
+import type { WorkerExtensions } from "../../src/runtime/worker-session.ts";
 
 export interface UiCalls {
   notify: [string, string | undefined][];
@@ -92,6 +93,12 @@ export interface ExtensionHarnessOptions {
    * after that assignment.
    */
   beforeSession?: (request: SessionRequest) => Promise<void> | void;
+  /**
+   * The extensions worker sessions load; defaults to `"none"`, since a bare harness mounts none.
+   * A test that allowlists a file under the harness's own `base` sets this after
+   * `createExtensionHarness` resolves, because that path exists only then.
+   */
+  workerExtensions?: WorkerExtensions;
 }
 
 export interface ExtensionHarness {
@@ -238,7 +245,6 @@ export async function createExtensionHarness(
     agentDir,
     modelRuntime,
     createSession,
-    workerExtensions: "none",
   };
 
   const start = async (
@@ -319,6 +325,7 @@ export async function createExtensionHarness(
     );
     createSwarmExtension(api, {
       ...options,
+      workerExtensions: harnessOptions.workerExtensions ?? "none",
       ...(startOptions.shutdownTimeoutMs === undefined
         ? {}
         : { shutdownTimeoutMs: startOptions.shutdownTimeoutMs }),

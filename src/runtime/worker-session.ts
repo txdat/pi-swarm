@@ -100,6 +100,26 @@ export const settleForkedLeaf = (manager: SessionManager): string[] => {
   return settled;
 };
 
+/**
+ * How a worker session loads extensions: every extension the host would discover (`"load"`), none
+ * of them (`"none"`), or only the files an allowlist names.
+ */
+export type WorkerExtensions = "load" | "none" | string[];
+
+/** The `DefaultResourceLoader` extension options one `WorkerExtensions` value maps to. */
+export interface WorkerExtensionLoaderOptions {
+  noExtensions: boolean;
+  additionalExtensionPaths?: string[];
+}
+
+/** The loader's extension options for a worker session's `workerExtensions` setting. */
+export const workerExtensionLoaderOptions = (
+  workerExtensions: WorkerExtensions | undefined,
+): WorkerExtensionLoaderOptions => {
+  void workerExtensions;
+  throw new Error("workerExtensionLoaderOptions is not implemented");
+};
+
 /** The runtime-wide settings every worker session this swarm opens shares. */
 export interface WorkerSessionConfig {
   agentDir: string;

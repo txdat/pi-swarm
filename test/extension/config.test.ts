@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadUserSettings, resolveSettings, USER_CONFIG_FILE } from "../../src/extension/config.ts";
@@ -138,10 +138,85 @@ test("a value of the wrong type is reported and dropped", async (t) => {
     [
       'ignoring "maxLiveWorkers": expected a positive integer',
       'ignoring "shutdownTimeoutMs": expected a positive integer',
-      'ignoring "workerExtensions": expected "load" or "none"',
+      `ignoring "workerExtensions": expected "load", "none", or an array of non-empty extension paths`,
       'ignoring "watchdog.intervalMs": expected a positive integer',
     ],
   );
+});
+
+test("a workerExtensions allowlist is trimmed and home-expanded", async (t) => {
+  const allowlist = await agentDirWith(
+    JSON.stringify({ maxLiveWorkers: 3, workerExtensions: ["~/ext/one.js", " /opt/two.js "] }),
+  );
+  t.after(allowlist.cleanup);
+  const empty = await agentDirWith(JSON.stringify({ workerExtensions: [] }));
+  t.after(empty.cleanup);
+  const none = await agentDirWith(JSON.stringify({ workerExtensions: "none" }));
+  t.after(none.cleanup);
+
+  const loaded = await loadUserSettings(allowlist.dir);
+  const expected = [path.join(homedir(), "ext/one.js"), "/opt/two.js"];
+  assert.deepEqual(loaded.warnings, []);
+  assert.deepEqual(loaded.settings, { maxLiveWorkers: 3, workerExtensions: expected });
+
+  // Resolution keeps the normalized array as it stands, and a host keyword still wins over it.
+  assert.deepEqual(resolveSettings({}, loaded.settings), {
+    maxLiveWorkers: 3,
+    workerExtensions: expected,
+  });
+  assert.deepEqual(resolveSettings({ workerExtensions: "load" }, loaded.settings), {
+    maxLiveWorkers: 3,
+    workerExtensions: "load",
+  });
+
+  // An empty allowlist is a value of its own: it loads no extension instead of the host's.
+  const emptyLoaded = await loadUserSettings(empty.dir);
+  assert.deepEqual(emptyLoaded, { settings: { workerExtensions: [] }, warnings: [] });
+  assert.deepEqual(resolveSettings({}, emptyLoaded.settings), { workerExtensions: [] });
+
+  const noneLoaded = await loadUserSettings(none.dir);
+  assert.deepEqual(noneLoaded, { settings: { workerExtensions: "none" }, warnings: [] });
+  assert.deepEqual(resolveSettings({}, noneLoaded.settings), { workerExtensions: "none" });
+});
+
+test("a workerExtensions array with an empty entry is dropped whole", async (t) => {
+  const badEntry = await agentDirWith(
+    JSON.stringify({
+      maxLiveWorkers: 3,
+      shutdownTimeoutMs: 1500,
+      workerExtensions: ["/opt/one.js", "   "],
+    }),
+  );
+  t.after(badEntry.cleanup);
+  const notArray = await agentDirWith(JSON.stringify({ workerExtensions: {} }));
+  t.after(notArray.cleanup);
+
+  const unusable = `${USER_CONFIG_FILE}: ignoring "workerExtensions": expected "load", "none", or an array of non-empty extension paths`;
+  const loaded = await loadUserSettings(badEntry.dir);
+  // The bad entry costs the whole value, never just itself, and the file's other keys still apply.
+  assert.deepEqual(loaded.settings, { maxLiveWorkers: 3, shutdownTimeoutMs: 1500 });
+  assert.deepEqual(loaded.warnings, [unusable]);
+
+  const rejected = await loadUserSettings(notArray.dir);
+  assert.deepEqual(rejected.settings, {});
+  assert.deepEqual(rejected.warnings, [unusable]);
+});
+
+test("a host's workerExtensions value is home-expanded, and an unusable one falls back", () => {
+  const expected = [path.join(homedir(), "ext/host.js")];
+  assert.deepEqual(resolveSettings({ workerExtensions: [" ~/ext/host.js "] }, {}), {
+    workerExtensions: expected,
+  });
+  // An empty allowlist the host passes is a value, so the file's keyword does not win over it.
+  assert.deepEqual(resolveSettings({ workerExtensions: [] }, { workerExtensions: "load" }), {
+    workerExtensions: [],
+  });
+  // An unusable host value has no warning channel here, so only its fallback is observable.
+  assert.deepEqual(
+    resolveSettings({ workerExtensions: ["", "/opt/two.js"] }, { workerExtensions: "none" }),
+    { workerExtensions: "none" },
+  );
+  assert.deepEqual(resolveSettings({ workerExtensions: [""] }, {}), {});
 });
 
 test("a bad user file is reported where the user can see it and the swarm still binds", async (t) => {
