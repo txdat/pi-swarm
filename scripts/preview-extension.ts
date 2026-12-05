@@ -31,11 +31,14 @@ const baseDir = path.join(workdir, "repo");
 const sessionFileWith = (texts: readonly string[]): string => {
   const manager = SessionManager.create(baseDir, path.join(workdir, "sessions"));
   for (const [index, text] of texts.entries()) {
-    manager.appendMessage({
-      role: index % 3 === 2 ? "assistant" : "user",
-      content: text,
-      timestamp: Date.now(),
-    });
+    // The message union is discriminated, so each role gets its own literal: a widened `role` field
+    // is what the union rejects. An assistant message carries the fields only its provider sets.
+    const timestamp = Date.now();
+    manager.appendMessage(
+      index % 3 === 2
+        ? fauxAssistantMessage(text, { timestamp })
+        : { role: "user", content: text, timestamp },
+    );
   }
   const file = manager.getSessionFile();
   if (file === undefined) throw new Error("the preview session has no file");
@@ -58,8 +61,6 @@ const member = (
   depth: role === "coordinator" ? 0 : 1,
   sessionFile,
   workspaceRecord: null,
-  readSeq: 0,
-  lastPostSeq: 0,
   parkedOn: null,
 });
 
@@ -114,11 +115,32 @@ const plan: PlanView = {
   ],
 };
 
+/**
+ * The board stamps each post with an ISO time. The fake posts step a second per seq, so the preview's
+ * timestamps stay ordered however many the ticker appends.
+ */
+const postedAt = (seq: number): string => new Date(Date.UTC(2025, 0, 1) + seq * 1_000).toISOString();
+
 const posts: BoardPost[] = [
-  { seq: 9, member: "scout", channel: "main", text: "three stale fixtures found", mentions: [] },
-  { seq: 10, member: "auditor", channel: "main", text: "split pane baseline captured", mentions: [] },
+  {
+    seq: 9,
+    ts: postedAt(9),
+    member: "scout",
+    channel: "main",
+    text: "three stale fixtures found",
+    mentions: [],
+  },
+  {
+    seq: 10,
+    ts: postedAt(10),
+    member: "auditor",
+    channel: "main",
+    text: "split pane baseline captured",
+    mentions: [],
+  },
   {
     seq: 11,
+    ts: postedAt(11),
     member: "writer",
     channel: "docs",
     text: "guide outline ready\nScreenshot: /tmp/swarm-preview.png | nested groups after the fix",
@@ -153,6 +175,7 @@ export default function previewCommand(pi: ExtensionAPI): void {
         const seq = (posts.at(-1)?.seq ?? 0) + 1;
         posts.push({
           seq,
+          ts: postedAt(seq),
           member: seq % 2 === 0 ? "auditor" : "writer",
           channel: "main",
           text: `preview tick #${seq}: the overlay refreshes on the board signal`,
