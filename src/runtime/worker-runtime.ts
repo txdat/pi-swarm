@@ -943,16 +943,19 @@ export class WorkerRuntime {
    */
   #armPark(member: string, posts: readonly BoardPost[]): boolean {
     const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
-    return this.#armParkAt(member, since, true);
+    return this.#armParkAt(member, since);
   }
 
   /**
-   * Arm one park at `since` in `mentionsOnly` mode and hand over anything newer the member is unread
-   * on, so a post that landed while it had no subscription is not lost. Returns whether the park was
-   * armed: an unread post that is handed over leaves no park behind for the caller to clear.
+   * Arm a mentions park at `since` and hand over anything newer the member is unread on, so a post
+   * that landed while it had no subscription is not lost. Returns whether the park was armed: an
+   * unread post that is handed over leaves no park behind for the caller to clear. Both callers arm
+   * the same park — a member that just settled, and one a suspension found holding none — so there
+   * is no mode to pass: a park the member made for itself never reaches this helper, which is what
+   * keeps its own point and mode.
    */
-  #armParkAt(member: string, since: number, mentionsOnly: boolean): boolean {
-    const armed = this.board.wait({ member, since, mentionsOnly });
+  #armParkAt(member: string, since: number): boolean {
+    const armed = this.board.wait({ member, since, mentionsOnly: true });
     if (armed.status === "unread") {
       // A mention that landed while the revival was running is unread at `since`; hand it over so the
       // member hears it instead of the board leaving the member with no subscription.
@@ -1054,7 +1057,7 @@ export class WorkerRuntime {
     // `stopped` member, so arming after the write would leave a window in which a mention is neither
     // an observer target nor a park's. A park the member made for itself is left exactly as it is,
     // mode and point, so an explicit `mentions_only: false` wait keeps its reach.
-    if (this.#parkedAt(name) === null) this.#armParkAt(name, this.#visibleHead(name), true);
+    if (this.#parkedAt(name) === null) this.#armParkAt(name, this.#visibleHead(name));
     const parkedOn = this.#parkedAt(name) ?? this.#visibleHead(name);
     await this.roster.update(name, { state: "stopped", parkedOn, sessionFile });
 
@@ -1071,7 +1074,7 @@ export class WorkerRuntime {
       // is and record the park point this leaves armed, so the roster and the board agree and a
       // restore re-parks where the member already is. Nothing else is written.
       const state: RosterState = isBusy(live) ? "working" : "waiting";
-      if (this.#parkedAt(name) === null) this.#armParkAt(name, this.#visibleHead(name), true);
+      if (this.#parkedAt(name) === null) this.#armParkAt(name, this.#visibleHead(name));
       await this.roster.update(name, {
         state,
         parkedOn: this.#parkedAt(name) ?? this.#visibleHead(name),
@@ -1083,10 +1086,18 @@ export class WorkerRuntime {
     live.unsubscribe();
     this.#clearIdleTimeout(live);
     this.#live.delete(name);
+    // A mention that lands between this removal and the abort's resolution finds no live entry, so
+    // it revives the member and opens a second session on the same file while this one is still
+    // aborting. The aborting session is idle by then, so no wrong result follows: what the old
+    // session may still append after the new one's snapshot is left for the next reopen to show, and
+    // closing that window would need the disposal to hold the section against a revival.
     await live.session.abort().catch(() => undefined);
-    // The entry left `#live` before the abort, so no other path — `kill`, `shutdown`, another
-    // suspension — can reach this session any more, whether or not Pi's teardown began meanwhile:
-    // this call is its only owner, and leaving it undisposed would keep it and its loader alive.
+    // The removal above is the claim: every other owner — `kill`, `dispose`, `shutdown`, another
+    // suspension — reaches a session only through `#live`, and this entry left that map in the same
+    // synchronous block that marked it disposed, so no other owner can reach this session now and
+    // this call is its only one. Re-reading `#closed` here would leak instead of protect: a teardown
+    // that began during this abort already dropped the entry from its own snapshot, so a `#closed`
+    // branch would skip the one dispose that can still run.
     live.session.dispose();
   }
 
