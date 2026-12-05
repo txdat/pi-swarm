@@ -25,6 +25,8 @@ import { SwarmError } from "./errors.ts";
 import { DEFAULT_MAX_LIVE_WORKERS, liveWorkerCount } from "./live-workers.ts";
 import type { RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import {
+  type BaseResourceLoaderFactory,
+  ResourceLoaderCache,
   reopenWorkerSession,
   type SessionFactory,
   startWorkerSession,
@@ -64,6 +66,11 @@ export interface WorkerRuntimeOptions {
   idleTimeoutMs?: number;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
+  /**
+   * Builds one base loader; the default is the real `DefaultResourceLoader`. A test replaces it to
+   * count what one swarm's discovery costs.
+   */
+  createBaseLoader?: BaseResourceLoaderFactory;
 }
 
 /**
@@ -214,6 +221,15 @@ export class WorkerRuntime {
   private readonly workspace: WorkspaceManager;
   /** The settings every worker session this runtime opens shares. */
   private readonly sessions: WorkerSessionConfig;
+  /**
+   * The static discovery result every worker sharing a `(cwd, agentDir)` reuses, one scan per key.
+   * It belongs to this runtime, which is one `SwarmSession`'s: Pi's `/reload` emits
+   * `session_shutdown` and then `session_start` (`src/extension/index.ts`), and `session_start`
+   * opens a new `SwarmSession` with a new `WorkerRuntime`, so a reload starts from an empty cache
+   * rather than serving the discovery it was meant to redo. `dispose()` and `shutdown()` clear it
+   * for the teardown that no reopen follows.
+   */
+  private readonly resources: ResourceLoaderCache;
   #live = new Map<string, LiveWorker>();
   /**
    * The last revival of each member. An unsettled one is shared by every mention that arrives while
@@ -238,6 +254,7 @@ export class WorkerRuntime {
     this.roster = options.roster;
     this.board = options.board;
     this.workspace = options.workspace;
+    this.resources = new ResourceLoaderCache();
     this.sessions = {
       agentDir,
       modelRuntime,
@@ -246,6 +263,8 @@ export class WorkerRuntime {
       workerExtensions: options.workerExtensions,
       customTools: options.customTools,
       createSession: options.createSession,
+      createBaseLoader: options.createBaseLoader,
+      resourceCache: this.resources,
     };
   }
 
@@ -800,6 +819,9 @@ export class WorkerRuntime {
     // Every subscription is gone, so no handler can start; the ones still running wrote their rows
     // after the sessions reported idle, and a caller that closes the swarm directory waits for them.
     await this.#settleHandlers();
+    // The scan is a cache of the disk, not state a member owns, so it goes with the sessions that
+    // read it: a spawn after this dispose discovers the disk again.
+    this.resources.clear();
   }
 
   /**
@@ -875,6 +897,9 @@ export class WorkerRuntime {
       // reported; losing one `stopped` marker only means the next start re-marks the row.
       await this.roster.update(member.name, { state: "stopped" }).catch(() => undefined);
     }
+    // Nothing can spawn or revive after `#closed`, so the cache has no reader left; dropping it
+    // keeps a torn-down swarm from holding the discovery, and its scanner, alive.
+    this.resources.clear();
   }
 
   #resolveModel(ref: string): WorkerModel {
