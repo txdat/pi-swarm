@@ -28,6 +28,7 @@ export interface BoardFixture {
    */
   lookups: { members: number };
   open: (overrides?: Partial<BoardStoreOptions>) => Promise<BoardStore>;
+  /** Closes every store `open` returned and removes the fixture's directory. */
   cleanup: () => Promise<void>;
 }
 
@@ -54,14 +55,19 @@ export async function createBoardFixture(
   const members = options.members ?? [coordinator()];
   const wakes: WakeCall[] = [];
   const lookups = { members: 0 };
+  // The append handle a store holds open outlives its test unless the store is closed, and a
+  // handle left to the collector is what raises "closing file descriptor on garbage collection".
+  // The fixture closes every store it opened, so a test that closes its own store early needs no
+  // extra hook and one that forgets cannot leak a descriptor past the cleanup.
+  const stores: BoardStore[] = [];
   return {
     swarmDir,
     boardFile,
     members,
     wakes,
     lookups,
-    open: (overrides: Partial<BoardStoreOptions> = {}) =>
-      BoardStore.open({
+    open: async (overrides: Partial<BoardStoreOptions> = {}) => {
+      const store = await BoardStore.open({
         swarmDir,
         members: () => {
           lookups.members += 1;
@@ -70,8 +76,14 @@ export async function createBoardFixture(
         onWake: (wakeMember, posts) =>
           wakes.push({ member: wakeMember, posts, at: performance.now() }),
         ...overrides,
-      }),
-    cleanup: () => rm(swarmDir, { recursive: true, force: true }),
+      });
+      stores.push(store);
+      return store;
+    },
+    cleanup: async () => {
+      await Promise.all(stores.map((store) => store.close()));
+      await rm(swarmDir, { recursive: true, force: true });
+    },
   };
 }
 
