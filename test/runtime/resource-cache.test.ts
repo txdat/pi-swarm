@@ -119,6 +119,8 @@ async function createCacheHarness(
         state: member.state,
         model: member.model,
         channels: [...member.channels],
+        spawner: member.spawner,
+        depth: member.depth,
       })),
     onWake: (member, posts) => {
       void runtime?.wake(member, posts);

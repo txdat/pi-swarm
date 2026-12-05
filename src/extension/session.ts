@@ -95,7 +95,8 @@ export const swarmDirFor = (agentDir: string, sessionId: string): string =>
 /**
  * The board's view of one roster member. The state is the roster's own, untranslated, so a row
  * reports the same state `swarm({ action: "status" })` reports for that member at that moment,
- * `spawning` included; no member state is derived here.
+ * `spawning` included; no member state is derived here. The spawner and depth travel with it, so the
+ * board's one projection can report the spawn tree from either table.
  */
 const boardMember = (member: RosterMember) => ({
   name: member.name,
@@ -103,6 +104,8 @@ const boardMember = (member: RosterMember) => ({
   state: member.state,
   model: member.model,
   channels: [...member.channels],
+  spawner: member.spawner,
+  depth: member.depth,
 });
 
 /** Move one unreadable state file aside so a clean store can be opened without losing the bytes. */
@@ -241,10 +244,13 @@ export class SwarmSession {
     // the runtime read the roster, so a mention is what revives it, never a stale `working` row.
     // The states healed are the ones that hold a worker slot: no session backs a row at open, so a
     // `spawning` row left by a crash is as live as a `working` one and must free its slot too.
+    // The park point is cleared in the same write: the board this run opened holds no park for a
+    // crashed member, and a point left on the row would have the restore below re-park the member
+    // behind a mention its park already consumed, delivering it twice.
     for (const member of roster.members()) {
       if (member.role === COORDINATOR) continue;
       if (!LIVE_WORKER_STATES.has(member.state)) continue;
-      await roster.update(member.name, { state: "stopped" });
+      await roster.update(member.name, { state: "stopped", parkedOn: null });
     }
 
     let runtime: WorkerRuntime | undefined;
@@ -267,9 +273,10 @@ export class SwarmSession {
         // what stops the observer handing the same post to this member a second time.
         for (const post of posts) delivered.set(member, Math.max(deliveredFor(member), post.seq));
         if (member === COORDINATOR) {
-          // The board consumed this member's wait before calling us, so one post is one wake; the
-          // park point is cleared so the next restore does not re-park behind an answered post.
-          void roster.update(COORDINATOR, { parkedOn: null }).catch(() => undefined);
+          // The board consumed this member's wait before calling us, so one post is one wake. The
+          // board is the park's only owner, so its consumed subscription is the whole record of that
+          // hand-over: no roster row is cleared here, and the next restore parks the coordinator at
+          // the point `parkCoordinator` arms after this turn.
           options.wakeCoordinator(posts);
           return;
         }
@@ -400,9 +407,9 @@ export class SwarmSession {
         ? {}
         : { coordinatorSessionFile: options.coordinatorSessionFile }),
       setCoordinatorModel: options.setCoordinatorModel,
-      // The status rows report each member's counters from the board, which owns them: the roster
-      // holds no copy that a restart could make disagree with the board's own table.
-      counters: (name) => board.counters(name),
+      // The status table `swarm({ action: "status" })` reports is the board's own projection, so the
+      // two tables a coordinator reads are one row type assembled in one place.
+      memberTable: () => board.memberTable(),
       ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
     });
 
@@ -445,9 +452,10 @@ export class SwarmSession {
   async parkCoordinator(): Promise<void> {
     if (this.#coordinatorParked()) return;
     const since = visibleHead(this.board, COORDINATOR);
-    // A wait at the visible head has nothing unread behind it, so it always parks.
+    // A wait at the visible head has nothing unread behind it, so it always parks. The board is the
+    // only record of that park: the settle costs no `roster.json` write, and both status tables
+    // report the point from the subscription itself.
     this.board.wait({ member: COORDINATOR, since, mentionsOnly: true });
-    await this.roster.update(COORDINATOR, { parkedOn: since }).catch(() => undefined);
   }
 
   /**

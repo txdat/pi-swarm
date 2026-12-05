@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import type { RosterRow } from "../../src/board/board-store.ts";
 import { SwarmError } from "../../src/runtime/errors.ts";
 import { expandNames, validateName } from "../../src/runtime/names.ts";
 import type { ModelRef, SwarmStatus } from "../../src/runtime/orchestrator.ts";
@@ -35,58 +36,62 @@ test("status lists every live member for any known caller", async () => {
     await store.update("h1", { state: "killed" });
     const before = await readFile(fixture.rosterFile);
 
+    // The table the board projects for the same swarm: a member the roster's own row reports with
+    // no park and no counters, and a park point and post time the roster does not hold.
+    const rows: RosterRow[] = [
+      {
+        name: "coordinator",
+        role: "coordinator",
+        state: "working",
+        model: "anthropic/claude-sonnet-4",
+        channels: ["main"],
+        spawner: null,
+        depth: 0,
+        parkedOn: null,
+        parkedMode: null,
+        readSeq: 0,
+        lastPostSeq: 0,
+        lastPostTs: null,
+      },
+      {
+        name: "w1",
+        role: "worker",
+        state: "waiting",
+        model: "openai/gpt-5",
+        channels: ["main"],
+        spawner: "coordinator",
+        depth: 1,
+        parkedOn: 5,
+        parkedMode: "mentions",
+        readSeq: 3,
+        lastPostSeq: 5,
+        lastPostTs: "2025-01-01T00:00:00.000Z",
+      },
+      {
+        name: "m1",
+        role: "monitor",
+        state: "spawning",
+        model: null,
+        channels: ["main"],
+        spawner: "coordinator",
+        depth: 1,
+        parkedOn: null,
+        parkedMode: null,
+        readSeq: 0,
+        lastPostSeq: 0,
+        lastPostTs: null,
+      },
+    ];
+
     const orchestrator = await SwarmOrchestrator.open({
       swarmDir: fixture.swarmDir,
       availableModels: noModels,
-      // The counters belong to the board, so the status rows project them from it instead of
-      // reading the roster, which no longer holds them.
-      counters: (name) => ({
-        readSeq: name === "w1" ? 3 : 0,
-        lastPostSeq: name === "w1" ? 5 : 0,
-      }),
+      // The board's table is the one `status` reports, verbatim: it owns each member's park point
+      // and both counters, and a row carries the same fields `read_board({ status: true })` does.
+      // The park point below is not the roster's `3`, so a row assembled from the roster shows up.
+      memberTable: () => ({ members: rows, killedCount: 1 }),
     });
-    const expected: SwarmStatus = {
-      title: "Swarm A",
-      killedCount: 1,
-      members: [
-        {
-          name: "coordinator",
-          role: "coordinator",
-          state: "working",
-          model: "anthropic/claude-sonnet-4",
-          channels: ["main"],
-          spawner: null,
-          depth: 0,
-          parkedOn: null,
-          readSeq: 0,
-          lastPostSeq: 0,
-        },
-        {
-          name: "w1",
-          role: "worker",
-          state: "waiting",
-          model: "openai/gpt-5",
-          channels: ["main"],
-          spawner: "coordinator",
-          depth: 1,
-          parkedOn: 3,
-          readSeq: 3,
-          lastPostSeq: 5,
-        },
-        {
-          name: "m1",
-          role: "monitor",
-          state: "spawning",
-          model: null,
-          channels: ["main"],
-          spawner: "coordinator",
-          depth: 1,
-          parkedOn: null,
-          readSeq: 0,
-          lastPostSeq: 0,
-        },
-      ],
-    };
+    const expected: SwarmStatus = { title: "Swarm A", killedCount: 1, members: rows };
 
     for (const caller of ["coordinator", "w1", "m1"]) {
       assert.deepEqual(await orchestrator.status(caller), expected, `status(${caller})`);

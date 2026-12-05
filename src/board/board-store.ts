@@ -16,6 +16,10 @@ export interface BoardMember {
   state: MemberState;
   model: string | null;
   channels: string[];
+  /** The member that spawned this one, `null` for the coordinator. */
+  spawner: string | null;
+  /** How many spawns below the coordinator this member sits. */
+  depth: number;
 }
 
 export interface BoardPost {
@@ -38,12 +42,82 @@ export interface RosterRow {
   state: MemberState;
   role: MemberRole;
   model: string | null;
+  spawner: string | null;
+  depth: number;
   parkedOn: number | null;
   parkedMode: "mentions" | "anything" | null;
   readSeq: number;
   lastPostSeq: number;
   lastPostTs: string | null;
   channels: string[];
+}
+
+/**
+ * Everything one member's status row reports that the board owns: the live park and the three post
+ * counters. `roster.json` holds none of it, so no second copy can disagree with the board's own
+ * state, and one projection reads them all for both tables a coordinator reads.
+ */
+export interface MemberBoardState {
+  parkedOn: number | null;
+  parkedMode: "mentions" | "anything" | null;
+  readSeq: number;
+  lastPostSeq: number;
+  lastPostTs: string | null;
+}
+
+/** The state a member the board holds nothing for reports: no park and zero counters. */
+export const NO_BOARD_STATE: MemberBoardState = {
+  parkedOn: null,
+  parkedMode: null,
+  readSeq: 0,
+  lastPostSeq: 0,
+  lastPostTs: null,
+};
+
+/** One member's status row plus the count of the members both tables omit and only count. */
+export interface MemberTable {
+  members: RosterRow[];
+  killedCount: number;
+}
+
+/**
+ * One member's status row, from the roster fields the provider reports and the state the board owns.
+ * Every table a coordinator reads projects through here, so the field set is decided once: a row
+ * cannot gain a field on one table and miss it on the other.
+ */
+export function projectMember(member: BoardMember, state: MemberBoardState): RosterRow {
+  return {
+    name: member.name,
+    state: member.state,
+    role: member.role,
+    model: member.model,
+    spawner: member.spawner,
+    depth: member.depth,
+    parkedOn: state.parkedOn,
+    parkedMode: state.parkedMode,
+    readSeq: state.readSeq,
+    lastPostSeq: state.lastPostSeq,
+    lastPostTs: state.lastPostTs,
+    channels: [...member.channels],
+  };
+}
+
+/**
+ * The status table for one set of roster members: the one projection both `read_board({ status:
+ * true })` and `swarm({ action: "status" })` report. A killed member keeps its row out of the table
+ * and is only counted, the rule both tables apply, so a member that posted and then died leaves both
+ * instead of lingering in either.
+ */
+export function memberTable(
+  members: readonly BoardMember[],
+  state: (name: string) => MemberBoardState,
+): MemberTable {
+  return {
+    members: members
+      .filter((member) => member.state !== "killed")
+      .map((member) => projectMember(member, state(member.name))),
+    killedCount: members.filter((member) => member.state === "killed").length,
+  };
 }
 
 /**
@@ -58,7 +132,7 @@ export interface MemberCounters {
 
 export type ReadBoardResult =
   | { kind: "posts"; posts: BoardPost[] }
-  | { kind: "roster"; members: RosterRow[]; killedCount: number };
+  | ({ kind: "roster" } & MemberTable);
 
 export type WaitResult =
   | { status: "unread"; posts: BoardPost[] }
@@ -379,10 +453,37 @@ export class BoardStore {
    * roster: a member the board does not report reads as 0, as its status row already does.
    */
   counters(name: string): MemberCounters {
+    const { readSeq, lastPostSeq } = this.#boardState(name);
+    return { readSeq, lastPostSeq };
+  }
+
+  /**
+   * One member's live park and post counters, read from the stores that own them: the park
+   * subscriptions, the read positions, and the durable lines' newest post per member. This is the
+   * one reader of that state, so the row `memberTable()` projects and the numbers `counters()`
+   * answers cannot describe different moments.
+   */
+  #boardState(name: string): MemberBoardState {
+    // The park's mode and point come from the one subscription, so they clear together when a wake
+    // consumes it and can never describe different parks.
+    const park = this.#waits.get(name);
     return {
+      parkedOn: park?.since ?? null,
+      parkedMode: park === undefined ? null : park.mentionsOnly ? "mentions" : "anything",
       readSeq: this.#readSeq.get(name) ?? 0,
       lastPostSeq: this.#lastPostSeq.get(name) ?? 0,
+      lastPostTs: this.#lastPostTs.get(name) ?? null,
     };
+  }
+
+  /**
+   * The live member table: one row per member the provider reports, minus the killed ones, each
+   * projected from its roster fields and the state this store owns. It is the table
+   * `read_board({ status: true })` returns and the one `swarm({ action: "status" })` reports, so the
+   * two can neither gain nor lose a field apart from each other.
+   */
+  memberTable(): MemberTable {
+    return memberTable(this.members(), (name) => this.#boardState(name));
   }
 
   /**
@@ -591,33 +692,9 @@ export class BoardStore {
   }
 
   #roster(): ReadBoardResult {
-    const reported = this.members();
-    const members = reported
-      // A killed member keeps its row out of the live table but stays in the provider's list, so
-      // its mention still warns and the count below stays accurate after the filter.
-      .filter((target) => target.state !== "killed")
-      .map((target): RosterRow => {
-        // The park's mode and point come from the one subscription, so they clear together when a
-        // wake consumes it and can never describe different parks.
-        const park = this.#waits.get(target.name);
-        return {
-          name: target.name,
-          state: target.state,
-          role: target.role,
-          model: target.model,
-          parkedOn: park?.since ?? null,
-          parkedMode: park === undefined ? null : park.mentionsOnly ? "mentions" : "anything",
-          readSeq: this.#readSeq.get(target.name) ?? 0,
-          lastPostSeq: this.#lastPostSeq.get(target.name) ?? 0,
-          lastPostTs: this.#lastPostTs.get(target.name) ?? null,
-          channels: [...target.channels],
-        };
-      });
-    return {
-      kind: "roster",
-      members,
-      killedCount: reported.filter((target) => target.state === "killed").length,
-    };
+    // One projection for both tables: the park point, its mode, and the counters come from the
+    // board's own state, and the roster contributes only the fields it owns.
+    return { kind: "roster", ...this.memberTable() };
   }
 
   #member(name: string): BoardMember | undefined {
