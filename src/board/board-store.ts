@@ -397,7 +397,8 @@ export class BoardStore {
 
   async #load(): Promise<void> {
     // Reading only: open() creates no file and no directory, so a failed first append leaves no
-    // board behind. A malformed line ends the monotonic sequence and is the caller's to back up.
+    // board behind. A malformed line, or one whose seq does not ascend, ends the load and is the
+    // caller's to back up.
     let contents: string;
     try {
       contents = await readFile(this.boardFile, "utf8");
@@ -417,6 +418,17 @@ export class BoardStore {
       }
       if (typeof (parsed as BoardPost).seq !== "number") {
         throw new Error(`malformed board line ${index + 1} in ${this.boardFile}: no numeric seq`);
+      }
+      // The seqs ascend because only this store writes the board, and #append assigns each seq from
+      // #nextSeq = the last seq + 1. A read locates its window by seq, so a file whose seqs do not
+      // ascend is one this store did not write: it is rejected here rather than silently misread,
+      // and the caller's own load-error path backs it up and starts an empty board.
+      const previous = posts.at(-1)?.seq;
+      const seq = (parsed as BoardPost).seq;
+      if (previous !== undefined && seq <= previous) {
+        throw new Error(
+          `malformed board line ${index + 1} in ${this.boardFile}: seq ${seq} must ascend above the previous line's ${previous}`,
+        );
       }
       posts.push(parsed as BoardPost);
     });
