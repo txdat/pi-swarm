@@ -10,6 +10,61 @@ heading.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-05
+
+### Added
+
+- **The coordinator reads every board channel:** as a monitor and `agy`'s coordinator already do, it now
+  sees posts on a channel it was never assigned — in `read_board`, the recent tail, `swarm_wait`, the
+  park dispatch, and the `/swarm` feed — and a worker that posts `@coordinator` on its own channel is
+  no longer reported as undelivered. Its roster row keeps `channels: ["main"]`, because reach is
+  decided by role, not by a channel list.
+- **Both status tables report one row:** `read_board({ status: true })` and
+  `swarm({ action: "status" })` now read one `memberTable` projection, so neither can carry a state,
+  a park, a park mode, or a counter the other lacks, and each row adds the member's `spawner` and
+  `depth` to its role, state, model, channels, park and counters.
+- **A killed member's stuck workspace is retried at swarm open:** a `kill` that cannot remove a
+  managed workspace records `cleanupPending: true`, and opening the swarm now retries that removal and
+  then clears only that flag, instead of leaving the directory and its Git worktree registration on
+  disk for the life of the session directory.
+
+### Changed
+
+- **`read_board` hands back less:** its default window is 10 posts instead of 20, a `seqs` read
+  binary-searches the monotonic `seq` instead of filtering the whole board, and `read_board` and
+  `swarm_wait` project each post to the four fields they use — `seq`, member, channel and text — never
+  the stored timestamp or mention list. The tool description and a worker's role block state the
+  window, the `since` cursor, and that a post a wake already showed needs no second read.
+- **Static resource discovery is shared between workers:** one base loader per `(cwd, agentDir)` scans
+  context files, skills, prompts and themes once and sorts them, so workers that load extensions no
+  longer re-scan the static files per spawn, and the extension allowlist is deduped by first
+  occurrence. A prompt is composed static layer, then extension layer, then role block, and the role
+  block states the shared swarm rules before the member's own identity lines.
+- **A quit removes the swarm session directory:** a clean quit prunes the managed workspaces its
+  roster still records — skipping a path already gone — and then removes
+  `<agentDir>/swarm/<session id>`, so the next Pi start begins a new swarm. `reload`, `new`, `resume`
+  and `fork` keep the directory for the next `session_start` in the same process, and a failed
+  removal is swallowed: a directory left behind is one a later quit removes.
+- **`roster.json` no longer mirrors a live member's park:** the board owns each member's live park and
+  post counters alone, so parking, a hand-over, a model switch, a failed turn and a revival cost no
+  roster write, and `roster.json` records a park point only on a `stopped` row, written by an idle
+  suspension or a graceful shutdown. A row that `session_start` heals after a crash carries none, so
+  the restore re-parks its member at the head it may see instead of re-delivering a mention an
+  earlier park already consumed.
+
+### Fixed
+
+- **A failed spawn keeps an unremovable workspace recorded:** when a spawn fails after preparing a
+  managed workspace and its rollback cannot remove it, the roster row now survives as a killed member
+  carrying `cleanupPending: true` — the pair a `kill` writes — so the open-time retry and a quit can
+  still prune it. The row used to be dropped, which left its Git registration behind for every later
+  quit.
+
+### Note
+
+- No behavior change from splitting `WorkerRuntime` into modules over one `RuntimeCore`: the class
+  keeps its public API, and the moved bodies are unchanged.
+
 ## [0.2.4] - 2026-12-05
 
 ### Note
