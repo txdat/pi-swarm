@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
 import { test } from "node:test";
 import {
   coordinator,
@@ -20,16 +21,16 @@ test("read modes return the recent tail, the since window, and exact seqs in asc
     await store.postMessage({ member: "coordinator", text: `m${seq}` });
   }
 
-  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator" })), range(6, 25));
-  assert.equal(postSeqs(store.readBoard({ member: "coordinator" })).length, 20);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", since: 5 })), range(6, 25));
+  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator" })), range(16, 25));
+  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", since: 5 })), range(6, 15));
   assert.deepEqual(
     postSeqs(store.readBoard({ member: "coordinator", since: 5, limit: 2 })),
     [6, 7],
   );
+  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", limit: 100 })), range(1, 25));
+  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", limit: 0 })), []);
   assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", seqs: [3, 7, 99] })), [3, 7]);
   assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", seqs: [7, 3, 7] })), [3, 7]);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", limit: 3 })), [23, 24, 25]);
 });
 
 test("the recent tail and the since window count visible posts only", async (t) => {
@@ -45,7 +46,7 @@ test("the recent tail and the since window count visible posts only", async (t) 
   }
 
   const evenSeqs = range(2, 30).filter((seq) => seq % 2 === 0);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w" })), evenSeqs);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 30 })), evenSeqs);
   assert.deepEqual(
     postSeqs(store.readBoard({ member: "w", since: 9, limit: 4 })),
     [10, 12, 14, 16],
@@ -383,4 +384,95 @@ test("the tail and since walks hold at the board's edges", async (t) => {
   assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0, limit: -3 })), []);
   assert.deepEqual(store.recentPosts("w", 0), []);
   assert.deepEqual(store.recentPosts("w", -3), []);
+});
+
+test("a seqs read locates the posts it names through the binary search", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w")] });
+  t.after(fx.cleanup);
+  // A board whose seqs are neither contiguous from 1 nor evenly spaced in a channel, so a read that
+  // indexes by position instead of searching by seq lands on the wrong post.
+  const lines = range(1001, 1201)
+    .filter((seq) => seq % 2 === 1)
+    .map((seq) =>
+      JSON.stringify({
+        seq,
+        ts: "2025-01-01T00:00:00.000Z",
+        member: "coordinator",
+        channel: seq === 1201 ? "ops" : "main",
+        text: `p${seq}`,
+        mentions: [],
+      }),
+    );
+  await writeFile(fx.boardFile, `${lines.join("\n")}\n`);
+  const store = await fx.open();
+
+  assert.deepEqual(
+    postSeqs(store.readBoard({ member: "w", seqs: [1199, 1003, 1007, 1007] })),
+    [1003, 1007, 1199],
+  );
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", seqs: [1201] })), []);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", seqs: [999] })), []);
+  assert.deepEqual(
+    postSeqs(store.readBoard({ member: "coordinator", seqs: [1003, 1201], channel: "main" })),
+    [1003],
+  );
+
+  // The result of the search and the result of a filter are the same posts, so the branch itself is
+  // what a cost assertion has to read: it opens with the seqs arm and closes before the else arm.
+  const source = await readFile(new URL("../../src/board/board-store.ts", import.meta.url), "utf8");
+  const start = source.indexOf("if (input.seqs !== undefined) {");
+  assert.ok(start >= 0, "board-store.ts holds the seqs branch");
+  const end = source.indexOf("} else {", start);
+  assert.ok(end > start, "the seqs branch closes before the else arm");
+  const branch = source.slice(start, end);
+  assert.ok(branch.includes("#firstIndexAfter("), `the seqs branch searches: ${branch}`);
+  for (const scan of [
+    ".filter(",
+    ".find(",
+    ".forEach(",
+    ".map(",
+    ".some(",
+    ".reduce(",
+    "of this.#posts",
+  ]) {
+    assert.ok(!branch.includes(scan), `the seqs branch holds no ${scan}: ${branch}`);
+  }
+});
+
+test("the CT-1 clause, AGENTS.md, and README state the read window, the post fields, and the seq lookup", async () => {
+  const document = await readFile(
+    new URL("../../docs/architecture/0_pi-swarm-extension.html", import.meta.url),
+    "utf8",
+  );
+  const signature = "<code>read_board({ since?, limit?, seqs?, channel?, status? })</code>";
+  const start = document.indexOf(signature);
+  assert.ok(start >= 0, "the contract states read_board's signature");
+  const end = document.indexOf("</li>", start);
+  assert.ok(end > start, "the signature opens the read_board clause");
+  const clause = document.slice(start, end);
+
+  assert.equal(
+    clause.split("default 10").length - 1,
+    2,
+    `both read windows default to 10: ${clause}`,
+  );
+  assert.ok(!clause.includes("default 20"), `no stale 20-post window: ${clause}`);
+  assert.ok(clause.includes("a <code>seqs</code> lookup"), `the seqs read is named: ${clause}`);
+  assert.ok(clause.includes("hands the model only each post"), `the post fields: ${clause}`);
+  assert.ok(
+    clause.includes("never the timestamp or the mention list"),
+    `the dropped fields: ${clause}`,
+  );
+
+  const agents = await readFile(new URL("../../AGENTS.md", import.meta.url), "utf8");
+  assert.ok(
+    agents.includes("tail/`since`/`seqs` reads bounded by the result"),
+    "the AGENTS.md CT-1 bullet names the seqs read among the bounded ones",
+  );
+
+  const readme = await readFile(new URL("../../README.md", import.meta.url), "utf8");
+  assert.ok(
+    readme.includes("`seqs` lookup costs its result"),
+    "the README board bullet names the seqs read among the ones that cost their result",
+  );
 });

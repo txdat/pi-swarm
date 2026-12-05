@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
+import type { BoardPost, ReadBoardResult, WaitResult } from "../board/board-store.ts";
 import type { SwarmOrchestrator } from "./orchestrator.ts";
 import type { WorkerRuntime } from "./worker-runtime.ts";
 
@@ -60,6 +61,33 @@ const result = (value: unknown) => ({
   ],
   details: undefined,
 });
+
+/**
+ * One post as a caller uses it: its place on the board, its author, its channel, and its text. The
+ * stored `ts` and `mentions` are the board's own — it keeps them for its status table and its wake
+ * routing — and a result lives in the caller's transcript, re-sent on every later turn, so both are
+ * dropped rather than carried there.
+ */
+const postView = (post: BoardPost) => ({
+  seq: post.seq,
+  member: post.member,
+  channel: post.channel,
+  text: post.text,
+});
+
+/**
+ * One read's result: the posts branch hands each post's four used fields in the same `kind`/`posts`
+ * envelope, and the roster table is reported exactly as the board built it.
+ */
+const readView = (read: ReadBoardResult): unknown =>
+  read.kind === "posts" ? { kind: "posts", posts: read.posts.map(postView) } : read;
+
+/**
+ * One wait's result: the unread posts are the same posts a read hands back and are narrowed the
+ * same way, while the parked object carries no posts and stays the documented JSON.
+ */
+const waitView = (wait: WaitResult): unknown =>
+  wait.status === "unread" ? { status: "unread", posts: wait.posts.map(postView) } : wait;
 
 /**
  * The four tools a worker session receives through `customTools`. Each closes over the member the
@@ -128,17 +156,19 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "read_board",
     label: "Read Board",
     description:
-      "Read board posts visible to the calling member, or the roster table with status: true.",
+      "Read board posts visible to the calling member: the 10 newest visible posts when `since` is omitted, otherwise the oldest up to `limit` (default 10) visible posts after `since`, or exactly the posts `seqs` names; with status: true, the roster table instead. Pass `since` as the last `#seq` you saw, and do not read a post a wake already showed you: the wake line `#<seq> <member> in <channel>: <text>` already carries it.",
     parameters: readParameters,
     execute: async (_toolCallId, params) =>
       result(
-        runtime.read(caller, {
-          ...(params.since === undefined ? {} : { since: params.since }),
-          ...(params.limit === undefined ? {} : { limit: params.limit }),
-          ...(params.seqs === undefined ? {} : { seqs: params.seqs }),
-          ...(params.channel === undefined ? {} : { channel: params.channel }),
-          ...(params.status === undefined ? {} : { status: params.status }),
-        }),
+        readView(
+          runtime.read(caller, {
+            ...(params.since === undefined ? {} : { since: params.since }),
+            ...(params.limit === undefined ? {} : { limit: params.limit }),
+            ...(params.seqs === undefined ? {} : { seqs: params.seqs }),
+            ...(params.channel === undefined ? {} : { channel: params.channel }),
+            ...(params.status === undefined ? {} : { status: params.status }),
+          }),
+        ),
       ),
   };
 
@@ -149,7 +179,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
       "Park until a post after `since` mentions this member (mentions_only, default true). Returns immediately with the unread posts or a parked status; never holds the turn open.",
     parameters: waitParameters,
     execute: async (_toolCallId, params) =>
-      result(await runtime.wait(caller, params.since, params.mentions_only)),
+      result(waitView(await runtime.wait(caller, params.since, params.mentions_only))),
   };
 
   return [swarm, postMessage, readBoard, swarmWait];

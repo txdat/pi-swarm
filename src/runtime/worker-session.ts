@@ -60,7 +60,8 @@ Your spawner is "${context.spawner ?? "unknown"}"; report completion and blocker
 You are subscribed to channels: ${channels}.
 Your workspace is "${workspace.mode}" at ${workspace.path}.
 Call swarm_wait to park until a post mentions you instead of ending a turn that has no work left;
-a wake arrives as a board post. Use post_message and read_board to coordinate with the swarm.
+a wake arrives as a board post. A wake shows you the post that reached you as "#<seq> <member> in <channel>: <text>", so pass that #seq as the since cursor to read_board when you read the board, and do not read a post a wake already showed you.
+Use post_message and read_board to coordinate with the swarm.
 </swarm_worker>`;
 }
 
