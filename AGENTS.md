@@ -6,10 +6,10 @@
 
 The system design contract lives in [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html). Read it before planning or implementing any contract; an `approved` document is frozen, so a change needs the user to return it to `draft` first:
 
-- **`CT-1` (`src/board/`)**: `BoardStore` — serialized JSONL (`board.jsonl`), `post_message({ text, channel? })`, `read_board({ since?, limit?, seqs?, channel?, status? })`, `swarm_wait({ since, mentions_only? })`, `@mention`/channel visibility, settle-and-prompt park subscriptions.
-- **`CT-2` (`src/runtime/`)**: `SwarmOrchestrator` & `WorkerRuntime` — in-process Pi SDK (`createAgentSession`), `swarm` actions (`add`/`n`/`tasks`/`fork`/`channels`/`role`, `status`, `models`, `model`, `kill`, `title`), helper authorization & survival across spawner kill, `globalThis`-anchored recursion guard, clean-leaf `SessionManager.forkFrom`, `stopped` worker revival.
+- **`CT-1` (`src/board/`)**: `BoardStore` — serialized JSONL (`board.jsonl`), `post_message({ text, channel? })`, `read_board({ since?, limit?, seqs?, channel?, status? })`, `swarm_wait({ since, mentions_only? })`, `@mention`/channel visibility, settle-and-prompt park subscriptions, strictly ascending `seq` enforced at load, tail/`since` reads bounded by the result rather than the board, and the one owner of each member's `readSeq`/`lastPostSeq` (they are not in `roster.json`).
+- **`CT-2` (`src/runtime/`)**: `SwarmOrchestrator` & `WorkerRuntime` — in-process Pi SDK (`createAgentSession`), `swarm` actions (`add`/`n`/`tasks`/`fork`/`channels`/`role`, `status`, `models`, `model`, `kill`, `title`), a batch's spawns under `SPAWN_CONCURRENCY` with briefs in input order (`SpawnBriefOrder`), a kill inside the spawn window ending that spawn instead of resurrecting it, helper authorization & survival across spawner kill, `globalThis`-anchored recursion guard, clean-leaf `SessionManager.forkFrom`, `stopped` worker revival & the `idleTimeoutMs` suspension that feeds it.
 - **`CT-3` (`src/workspace/`)**: `WorkspaceManager` — `inherit` (no-op cleanup), `share` (`git worktree add --detach HEAD`), `branch` (`git clone --local`), unborn `HEAD` check, containment-checked cleanup.
-- **`CT-4` (`src/extension/`, `src/ui/`, `skills/`)**: `PiSwarmExtension` — `session_start`/`session_shutdown` durability & grace-deadline disposal (default 5 s), `<agentDir>/pi-swarm.json` settings (`maxLiveWorkers`, `workerExtensions`, `shutdownTimeoutMs`, `idleTimeoutMs`, `watchdog.intervalMs`), `pi.setActiveTools` lazy activation, `/swarm` TUI widget & overlay (`plan.json` `threads`, clickable `Screenshot:` paths, headless guard), bundled `skills/swarm-pane/SKILL.md` & `skills/swarm-monitor/SKILL.md`, dormant/resume watchdog timer.
+- **`CT-4` (`src/extension/`, `src/ui/`, `skills/`)**: `PiSwarmExtension` — `session_start`/`session_shutdown` durability & grace-deadline disposal (default 5 s), `<agentDir>/pi-swarm.json` settings (`maxLiveWorkers`, `workerExtensions` as `"load" | "none" | string[]`, `shutdownTimeoutMs`, `idleTimeoutMs`, `watchdog.intervalMs`), `pi.setActiveTools` lazy activation, `/swarm` TUI widget & overlay (`plan.json` `threads` behind an `mtimeMs:size` cache, a live member's transcript from memory and a stopped member's from a bounded file tail, clickable `Screenshot:` paths, headless guard), bundled `skills/swarm-pane/SKILL.md` & `skills/swarm-monitor/SKILL.md`, dormant/resume watchdog timer.
 
 ## Stack & Toolchain Constraints
 
@@ -31,11 +31,12 @@ The system design contract lives in [`docs/architecture/0_pi-swarm-extension.htm
 5. **Clean-leaf `forkFrom`:** Fail fast if source `getSessionFile()` is `undefined` (`--no-session`). If the forked branch ends with an unresolved `toolCall`, append a synthetic `toolResult` before prompting the worker.
 6. **Runtime `model` switch:** Omitted `name` always resolves to the **caller**. Worker self-switch calls `workerSession.setModel(model)` + updates `roster.json` and returns in the tool result without changing state or calling `prompt(...)`.
 7. **Headless safety:** Skip all `ctx.ui.setWidget`, `ctx.ui.setStatus`, and `ctx.ui.custom` calls when `ctx.mode !== "tui"`.
+8. **Tracked session events:** Never start a session event handler detached (`void this.#onEvent(...)`). Every subscription goes through `WorkerRuntime.#observe`, which keeps the handler's promise for `dispose()`/`shutdown()` to drain and reports a failure instead of letting an unhandled rejection end the host process.
 
 ## Repository Layout
 
 ```text
-docs/architecture/0_pi-swarm-extension.html   # Approved architecture (CT-1..CT-4, DC-1..DC-4)
+docs/architecture/0_pi-swarm-extension.html   # Architecture contract (CT-1..CT-4, DC-1..DC-4)
 src/
   board/        # CT-1: BoardStore (DC-1)
   workspace/    # CT-3: WorkspaceManager (DC-2)

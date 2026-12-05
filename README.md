@@ -4,8 +4,9 @@ A standalone [Pi](https://pi.dev) package adapting Antigravity's (`agy`) native 
 
 ## Features
 
-- **Coordinator + Named Workers (`swarm`):** Spawn single, homogeneous (`n`), or sharded (`tasks`) workers; inspect `status`; list `models` (the session's model scope, or the whole registry with `all: true`); switch `model` at runtime while preserving conversation history; `kill` workers permanently; set swarm `title`; spawn bounded helper workers.
-- **Shared Message Board (`post_message`, `read_board`, `swarm_wait`):** Durable append-only JSONL board with monotonic `#seq`, `@mention` / `@all` / `@coordinator` routing, channels, and zero-cost idle parking with reactive wakeups.
+- **Coordinator + Named Workers (`swarm`):** Spawn single, homogeneous (`n`), or sharded (`tasks`) workers — a batch spawns four at a time so its workspace and extension work overlaps, and every brief still lands in the order you asked for; inspect `status`; list `models` (the session's model scope, or the whole registry with `all: true`); switch `model` at runtime while preserving conversation history; `kill` workers permanently; set swarm `title`; spawn bounded helper workers.
+- **Shared Message Board (`post_message`, `read_board`, `swarm_wait`):** Durable append-only JSONL board with monotonic `#seq`, `@mention` / `@all` / `@coordinator` routing, channels, and zero-cost idle parking with reactive wakeups. The board owns each member's read and write positions, a tail read or `since` query costs its result rather than the whole board, and a `board.jsonl` whose `seq`s do not ascend is quarantined at load instead of silently losing a wake.
+- **Idle Memory Release (`idleTimeoutMs`):** A worker that stays idle can be suspended to free its live-worker slot, keeping its conversation on disk for the next `@mention` to revive.
 - **Workspace Isolation (`inherit` / `share` / `branch`):** Run workers in the parent directory, a detached Git worktree (`share`), or an isolated local Git clone (`branch`), with containment-checked cleanup on `kill`.
 - **Conversation Forking (`fork`):** Branch a new worker from the coordinator's or another member's persisted session via `SessionManager.forkFrom`.
 - **Reload Durability:** Board posts and roster persist across Pi restarts; previously live workers transition to `stopped` and revive automatically on the next `@mention`.
@@ -56,6 +57,10 @@ the selected one; the last six board posts, one line each; and a three-line prev
 worker's transcript. Headings, the selected row, and each state mark are painted with the host theme, so the
 page reads with depth without spending a row on borders. The compact widget above the editor draws
 only the summary line, and the footer status carries the newest board post instead of repeating it.
+
+The overlay refreshes on the board and roster signals, not on a re-read of everything: a live worker's
+transcript comes from its in-memory session, a stopped worker's from a bounded tail of its session file,
+and `plan.json` is re-read only when the file changed (press `r` to force it).
 
 Board tools (`post_message`, `read_board`, `swarm_wait`) stay inactive in normal Pi sessions and activate automatically when a swarm starts. Ending a coordinator turn parks it at the newest board post it can see, so the next `@coordinator` mention wakes it without a `swarm_wait` call of its own.
 
