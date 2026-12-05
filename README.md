@@ -67,6 +67,7 @@ Every option has a working default, so nothing has to be configured. A host or a
 {
   "maxLiveWorkers": 4,
   "shutdownTimeoutMs": 5000,
+  "idleTimeoutMs": 900000,
   "workerExtensions": ["~/extensions/worker-only.ts"],
   "watchdog": { "intervalMs": 60000 }
 }
@@ -74,6 +75,7 @@ Every option has a working default, so nothing has to be configured. A host or a
 
 - `maxLiveWorkers` — live workers one swarm may hold at once; a positive integer, default `8`.
 - `shutdownTimeoutMs` — the grace deadline a worker session gets before it is force-disposed; a positive integer, default `5000`.
+- `idleTimeoutMs` — how long a worker may stay idle in `waiting` before its session is disposed and the member is suspended as `stopped`, freeing its live-worker slot while its conversation stays on disk for the next `@mention` to revive it; a non-negative integer in milliseconds, default never, and `0` also means never. Monitors are never suspended, because the stall watchdog prompts only a live one.
 - `workerExtensions` — whether worker sessions load the host's other extensions: `"load"` (default) loads every one the host would discover, `"none"` loads none, and an array of paths loads only those files and nothing the host would discover. An empty array loads none. Each entry is trimmed, a leading `~/` is expanded, and an entry that is not a non-empty string makes the whole value unusable, so the default applies. A shared extension needs an absolute or `~/` path, because a relative one resolves against each worker session's own working directory, which differs for a `share` or `branch` worker. `"none"` — or an allowlist that leaves it out — keeps a second control plane, such as a globally registered orchestrator entry, out of every worker.
 - `watchdog.intervalMs` — the stall watchdog's tick interval; a positive integer, default `60000`.
 

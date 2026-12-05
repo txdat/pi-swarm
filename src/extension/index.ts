@@ -54,6 +54,12 @@ export interface SwarmExtensionOptions {
   shutdownTimeoutMs?: number;
   /** The live workers one swarm may hold at once; defaults to 8. */
   maxLiveWorkers?: number;
+  /**
+   * How long a worker may stay `waiting` before its session is disposed and the member is moved to
+   * `stopped`, freeing its live-worker slot and keeping its conversation for a later mention; in
+   * milliseconds, where `0` and an absent value both mean never, which is the default.
+   */
+  idleTimeoutMs?: number;
   /** The stall watchdog's interval and timer seam; defaults leave the production values. */
   watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
 }
@@ -392,6 +398,7 @@ export const createSwarmExtension = (
         ...(settings.maxLiveWorkers === undefined
           ? {}
           : { maxLiveWorkers: settings.maxLiveWorkers }),
+        ...(settings.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: settings.idleTimeoutMs }),
         shutdownTimeoutMs: settings.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
         notify: (message, type) => notifyTui(ctx, message, type),
         wakeCoordinator: (posts) =>

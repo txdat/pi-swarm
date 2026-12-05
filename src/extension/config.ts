@@ -11,6 +11,11 @@ export interface UserSettings {
   maxLiveWorkers?: number;
   workerExtensions?: WorkerExtensions;
   shutdownTimeoutMs?: number;
+  /**
+   * How long a worker may stay `waiting` before its session is disposed and it is suspended; in
+   * milliseconds, any non-negative integer, where `0` and an absent key both mean never.
+   */
+  idleTimeoutMs?: number;
   watchdog?: { intervalMs?: number };
 }
 
@@ -19,6 +24,8 @@ export interface ResolvedSettings {
   maxLiveWorkers?: number;
   workerExtensions?: WorkerExtensions;
   shutdownTimeoutMs?: number;
+  /** The idle timeout in milliseconds; `0` or absent never suspends a worker. */
+  idleTimeoutMs?: number;
   watchdogIntervalMs?: number;
 }
 
@@ -32,6 +39,7 @@ const TOP_LEVEL_KEYS = new Set([
   "maxLiveWorkers",
   "workerExtensions",
   "shutdownTimeoutMs",
+  "idleTimeoutMs",
   "watchdog",
 ]);
 const WATCHDOG_KEYS = new Set(["intervalMs"]);
@@ -43,6 +51,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const isPositiveInteger = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value > 0;
+
+const isNonNegativeInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0;
 
 const unknownKey = (key: string): string => `${USER_CONFIG_FILE}: ignoring "${key}": unknown key`;
 
@@ -99,6 +110,24 @@ const positiveInteger = (
 };
 
 /**
+ * One value the file may set to any non-negative integer, `0` included. Every other duration
+ * rejects `0`, but `0` is how a host or a user spells "never" here, so this key gets a reader of
+ * its own instead of a widened `positiveInteger` that would accept `0` for every duration.
+ */
+const nonNegativeInteger = (
+  source: Record<string, unknown>,
+  key: string,
+  warnings: string[],
+  label = key,
+): number | undefined => {
+  const value = source[key];
+  if (value === undefined) return undefined;
+  if (isNonNegativeInteger(value)) return value;
+  warnings.push(wrongType(label, "a non-negative integer"));
+  return undefined;
+};
+
+/**
  * Every setting the document sets. One unreadable value costs only itself: the extension has a
  * working default for each, so a typo must not keep the other settings out of the run, and the
  * warning names the key so the user can find it.
@@ -110,6 +139,7 @@ const parseSettings = (document: Record<string, unknown>, warnings: string[]): U
 
   const maxLiveWorkers = positiveInteger(document, "maxLiveWorkers", warnings);
   const shutdownTimeoutMs = positiveInteger(document, "shutdownTimeoutMs", warnings);
+  const idleTimeoutMs = nonNegativeInteger(document, "idleTimeoutMs", warnings);
 
   const extensions = document.workerExtensions;
   let workerExtensions: UserSettings["workerExtensions"];
@@ -140,6 +170,7 @@ const parseSettings = (document: Record<string, unknown>, warnings: string[]): U
     ...(maxLiveWorkers === undefined ? {} : { maxLiveWorkers }),
     ...(workerExtensions === undefined ? {} : { workerExtensions }),
     ...(shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs }),
+    ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),
     ...(intervalMs === undefined ? {} : { watchdog: { intervalMs } }),
   };
 };
@@ -189,11 +220,13 @@ export const resolveSettings = (explicit: UserSettings, file: UserSettings): Res
   const workerExtensions =
     workerExtensionsValue(explicit.workerExtensions) ?? file.workerExtensions;
   const shutdownTimeoutMs = explicit.shutdownTimeoutMs ?? file.shutdownTimeoutMs;
+  const idleTimeoutMs = explicit.idleTimeoutMs ?? file.idleTimeoutMs;
   const watchdogIntervalMs = explicit.watchdog?.intervalMs ?? file.watchdog?.intervalMs;
   return {
     ...(maxLiveWorkers === undefined ? {} : { maxLiveWorkers }),
     ...(workerExtensions === undefined ? {} : { workerExtensions }),
     ...(shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs }),
+    ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),
     ...(watchdogIntervalMs === undefined ? {} : { watchdogIntervalMs }),
   };
 };
