@@ -359,17 +359,13 @@ export class WorkerRuntime {
   }
 
   async wait(caller: string, since: number, mentionsOnly?: boolean): Promise<WaitResult> {
-    const result = this.board.wait({
+    // The board is the park's only owner: it records the subscription here and a status row reports
+    // it from that subscription, so a park costs no `roster.json` write.
+    return this.board.wait({
       member: caller,
       since,
       ...(mentionsOnly === undefined ? {} : { mentionsOnly }),
     });
-    if (result.status === "parked") {
-      await this.roster
-        .update(caller, { parkedOn: since } satisfies RosterPatch)
-        .catch(() => undefined);
-    }
-    return result;
   }
 
   /**
@@ -579,7 +575,7 @@ export class WorkerRuntime {
       workspace = await this.workspace.cleanup(name, member.workspaceRecord);
     }
 
-    const patch: RosterPatch = { state: "killed", parkedOn: null };
+    const patch: RosterPatch = { state: "killed" };
     if (workspace.status === "cleanup_pending" && member.workspaceRecord !== null) {
       patch.workspaceRecord = { ...member.workspaceRecord, cleanupPending: true };
     }
@@ -639,11 +635,12 @@ export class WorkerRuntime {
     // The session's own switch is the one that can refuse the model (missing credentials), so it
     // runs before the roster records a model the member is not actually running.
     await live.session.setModel(model);
-    // A resumed worker is no longer parked: the notice below is what it was waiting for.
-    const updated = await this.roster.update(name, {
-      model: ref,
-      ...(member.state === "waiting" ? { parkedOn: null } : {}),
-    });
+    // A resumed worker is no longer parked: the notice below is what it was waiting for. The board
+    // owns the park, so the drop is a board operation — dropping it keeps a status row from
+    // reporting a park the member no longer holds, and the post observer is what reaches a live
+    // member that holds none.
+    if (member.state === "waiting") this.board.unregisterWait(name);
+    const updated = await this.roster.update(name, { model: ref });
     if (member.state !== "waiting") return { model: ref, state: updated.state };
     await this.#dispatch(
       name,
@@ -663,7 +660,7 @@ export class WorkerRuntime {
     // that whole window: a post landing in it is dispatched to this handler and queued once the
     // session is back. The park is the one hand-over, exactly as it is on any other wake.
     const holdsPark = reviving && this.roster.get(member)?.state === "stopped";
-    const armed = holdsPark ? this.#armPark(member, posts) : false;
+    if (holdsPark) this.#armPark(member, posts);
     // The reopen is handed every post of this wake, so a failure is reported on each receipt that
     // is still open and no mention that shared the reopen is left looking delivered.
     if (reviving) await this.#revive(member, posts);
@@ -676,19 +673,19 @@ export class WorkerRuntime {
       if (this.roster.get(member)?.state === "stopped") this.#armPark(member, posts);
       return;
     }
-    // A live member is the post observer's to reach again, so the park armed for a revival window is
-    // dropped: a row must not report a member the swarm can prompt as still parked.
-    if (armed) this.board.unregisterWait(member);
+    // A hand-over consumes whatever park the member held, on every route: the board's own dispatch
+    // drops its subscription before calling this handler, the extension's post observer reaches a
+    // member no park caught, and a caller may hand posts over directly. A live member is the post
+    // observer's to reach from here on, so nothing may report it as still parked — neither table.
+    this.board.unregisterWait(member);
     target.pending.push(...posts);
     // A post handed over is taken, not only one the member read itself: recording the hand-over as
     // this member's read moves the board's position as the post is queued, so a status row reports
     // the delivery before the turn that takes it even starts, and a queued post of a member killed
     // mid-turn stays recorded. One writer of the read position, so the board's non-rewinding rule
-    // keeps living in one place.
+    // keeps living in one place. The park the board consumed to make this hand-over is gone with it,
+    // so no roster write records that either.
     this.read(member, { seqs: posts.map((post) => post.seq) });
-    void this.roster
-      .update(member, { parkedOn: null } satisfies RosterPatch)
-      .catch(() => undefined);
     void this.#flushWakes(member);
   }
 
@@ -888,9 +885,11 @@ export class WorkerRuntime {
   /**
    * Tear the whole pool down for a Pi session that is ending: abort every live session, wait for
    * them together against one deadline, then dispose them whether or not they settled, and persist
-   * every surviving member as `stopped` so the next `session_start` restores them. `parkedOn` is
-   * kept, because that is the point the restored member re-parks at. A session that hangs its abort
-   * is force-disposed at the deadline; Pi exit must never wait on it.
+   * every surviving member as `stopped` so the next `session_start` restores them. A `stopped` row is
+   * the one row that carries a park point, and it records where the member's board park sits right
+   * now (or none), so the restore re-parks that member exactly where it was and never re-delivers a
+   * mention its park already consumed. A session that hangs its abort is force-disposed at the
+   * deadline; Pi exit must never wait on it.
    */
   async shutdown(timeoutMs: number): Promise<void> {
     if (this.#closed) return;
@@ -925,8 +924,11 @@ export class WorkerRuntime {
     for (const member of this.roster.members()) {
       if (member.role === "coordinator" || member.state === "killed") continue;
       // The session is ending and the board is about to close, so a failed write has nowhere to be
-      // reported; losing one `stopped` marker only means the next start re-marks the row.
-      await this.roster.update(member.name, { state: "stopped" }).catch(() => undefined);
+      // reported; losing one `stopped` marker only means the next start re-marks the row. The park
+      // point is read before this write and replaced either way, so a stale point a live row still
+      // carried cannot survive the restart.
+      const parkedOn = this.#parkedAt(member.name);
+      await this.roster.update(member.name, { state: "stopped", parkedOn }).catch(() => undefined);
     }
     // Nothing can spawn or revive after `#closed`, so the cache has no reader left; dropping it
     // keeps a torn-down swarm from holding the discovery, and its scanner, alive.
@@ -1127,14 +1129,11 @@ export class WorkerRuntime {
       // A turn started inside the window — or a wake it still holds, or a recovery it is in — so the
       // member is live and the row must not read `stopped` over it: the post observer skips that row
       // and the member would be unreachable until a reload. Repair the row to what the live member
-      // is and record the park point this leaves armed, so the roster and the board agree and a
-      // restore re-parks where the member already is. Nothing else is written.
+      // is and record no park point: the board owns that, and a live row's point is a leftover of an
+      // earlier suspension that nothing reads.
       const state: RosterState = isBusy(live) ? "working" : "waiting";
       if (this.#parkedAt(name) === null) this.#armParkAt(name, this.#visibleHead(name));
-      await this.roster.update(name, {
-        state,
-        parkedOn: this.#parkedAt(name) ?? this.#visibleHead(name),
-      });
+      await this.roster.update(name, { state });
       return;
     }
 
@@ -1203,7 +1202,7 @@ export class WorkerRuntime {
       await live.session.abort().catch(() => undefined);
       await live.session.waitForIdle().catch(() => undefined);
       if (live.disposed) return;
-      await this.roster.update(name, { state: "waiting", parkedOn: null });
+      await this.roster.update(name, { state: "waiting" });
       await this.#report(name, `worker "${name}" failed and is waiting: ${message}`);
     } finally {
       live.failing = false;
