@@ -27,7 +27,12 @@ interface BoardRow {
 
 interface StatusResult {
   title: string | null;
-  members: { name: string; model: string | null }[];
+  members: {
+    name: string;
+    model: string | null;
+    readSeq: number;
+    lastPostSeq: number;
+  }[];
 }
 
 const fakeTui = (): TUI => ({ requestRender: () => undefined }) as unknown as TUI;
@@ -140,6 +145,50 @@ test("restoring a swarm parks each member at its visible head without moving its
   assert.equal(workerRow.parkedOn, 2);
   assert.equal(await rosterReadSeq(harness.swarmDir, "coordinator"), 1);
   assert.equal(await rosterReadSeq(harness.swarmDir, "w1"), 1);
+});
+
+test("after a restart both tables report the board's counters, not a legacy roster copy", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  // `<swarmDir>` does not exist before the start, so the legacy document is written raw: the
+  // fixture's roster writer is typed to rows that no longer carry the two counters.
+  await mkdir(harness.swarmDir, { recursive: true });
+  await writeFile(
+    path.join(harness.swarmDir, "roster.json"),
+    `${JSON.stringify(
+      {
+        title: null,
+        members: [
+          { ...coordinator({ model: harness.modelRef }), readSeq: 1, lastPostSeq: 2 },
+          { ...member("w1", { state: "stopped" }), readSeq: 1, lastPostSeq: 2 },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  await writeFile(
+    path.join(harness.swarmDir, "board.jsonl"),
+    boardFile([
+      boardLine({ seq: 1, member: "w1", channel: "main", text: "one" }),
+      boardLine({ seq: 2, member: "w1", channel: "main", text: "two" }),
+      boardLine({ seq: 3, member: "coordinator", channel: "main", text: "three" }),
+    ]),
+  );
+
+  const instance = await harness.start();
+  const counters = (row: { name: string; readSeq: number; lastPostSeq: number }) => ({
+    name: row.name,
+    readSeq: row.readSeq,
+    lastPostSeq: row.lastPostSeq,
+  });
+  const expected = [
+    { name: "coordinator", readSeq: 0, lastPostSeq: 3 },
+    { name: "w1", readSeq: 0, lastPostSeq: 2 },
+  ];
+
+  assert.deepEqual((await swarmStatus(instance)).members.map(counters), expected);
+  assert.deepEqual((await boardRows(instance)).map(counters), expected);
 });
 
 test("a coordinator swarm(model) switch moves the row through the host's model_select", async (t) => {

@@ -4,9 +4,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { SwarmError } from "../../src/runtime/errors.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
-import { coordinator, createSwarmFixture, readRoster } from "./fixture.ts";
+import { coordinator, createSwarmFixture, member, readRoster } from "./fixture.ts";
 
-test("a roster round-trips through its file", async () => {
+test("the roster's other fields round-trip and the file carries no counter", async () => {
   const fixture = await createSwarmFixture();
   try {
     const store = await RosterStore.open({
@@ -24,9 +24,7 @@ test("a roster round-trips through its file", async () => {
     await store.update("w1", {
       state: "waiting",
       model: "openai/gpt-5",
-      readSeq: 7,
-      lastPostSeq: 9,
-      parkedOn: 7,
+      parkedOn: 4,
       sessionFile: "/sessions/w1.jsonl",
       workspaceRecord,
     });
@@ -38,12 +36,71 @@ test("a roster round-trips through its file", async () => {
       document.members.map((member) => member.name),
       ["coordinator", "w1"],
     );
+    const persisted = document.members.find((member) => member.name === "w1");
+    assert.ok(persisted !== undefined);
+    assert.equal(persisted.state, "waiting");
+    assert.equal(persisted.model, "openai/gpt-5");
+    assert.deepEqual(persisted.channels, ["main"]);
+    assert.equal(persisted.sessionFile, "/sessions/w1.jsonl");
+    assert.deepEqual(persisted.workspaceRecord, workspaceRecord);
+    assert.equal(persisted.parkedOn, 4);
+
+    const text = await readFile(fixture.rosterFile, "utf8");
+    assert.equal(text.includes("readSeq"), false, text);
+    assert.equal(text.includes("lastPostSeq"), false, text);
 
     const reopened = await RosterStore.open({ swarmDir: fixture.swarmDir });
     assert.equal(reopened.title, "Swarm A");
     assert.deepEqual(reopened.members(), store.members());
     assert.deepEqual(reopened.get("w1"), store.get("w1"));
     assert.deepEqual(await readdir(fixture.swarmDir), ["roster.json"]);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("a legacy roster file opens and its next write drops the counters", async () => {
+  const fixture = await createSwarmFixture();
+  try {
+    // `<swarmDir>` does not exist before the open, so the legacy document is written raw: the
+    // store's own writer no longer offers the two counters.
+    await mkdir(fixture.swarmDir, { recursive: true });
+    await writeFile(
+      fixture.rosterFile,
+      `${JSON.stringify(
+        {
+          title: null,
+          members: [
+            { ...coordinator({ model: "anthropic/claude-sonnet-4" }), readSeq: 1, lastPostSeq: 2 },
+            {
+              ...member("w1", { model: "openai/gpt-5" }),
+              readSeq: 1,
+              lastPostSeq: 2,
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+
+    const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
+    const opened = store.get("w1");
+    assert.ok(opened !== undefined);
+    assert.equal("readSeq" in opened, false, JSON.stringify(opened));
+    assert.equal("lastPostSeq" in opened, false, JSON.stringify(opened));
+    assert.equal(opened.name, "w1");
+    assert.equal(opened.state, "working");
+    assert.equal(opened.model, "openai/gpt-5");
+
+    await store.update("w1", { state: "waiting" });
+    const text = await readFile(fixture.rosterFile, "utf8");
+    assert.equal(text.includes("readSeq"), false, text);
+    assert.equal(text.includes("lastPostSeq"), false, text);
+
+    const reopened = await RosterStore.open({ swarmDir: fixture.swarmDir });
+    assert.equal(reopened.get("w1")?.state, "waiting");
+    assert.deepEqual(reopened.get("w1"), store.get("w1"));
   } finally {
     await fixture.cleanup();
   }

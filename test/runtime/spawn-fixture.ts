@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -36,6 +37,19 @@ export interface SpawnHarnessOptions {
   setCoordinatorModel?: (ref: string) => boolean | Promise<boolean>;
   /** The live-worker cap the orchestrator gets; omitted keeps its default. */
   maxLiveWorkers?: number;
+  /**
+   * Record every durable roster commit, with the document it wrote and the board's lines as they
+   * stand at that moment, so a test can count and inspect the writes one action costs.
+   */
+  recordCommits?: boolean;
+}
+
+/** One durable roster commit, as a test measures it. */
+export interface RosterCommit {
+  /** The parsed `roster.json` this commit wrote, unknown keys included. */
+  roster: { title: string | null; members: Record<string, unknown>[] };
+  /** The board's durable lines at the moment of the commit. */
+  board: BoardPost[];
 }
 
 export interface SpawnHarness {
@@ -62,6 +76,10 @@ export interface SpawnHarness {
   options: Map<string, CreateAgentSessionOptions>;
   /** The prompts the runtime dispatched, by worker name, with the options it passed. */
   prompts: Map<string, { text: string; options: unknown }[]>;
+  /** The roster commits recorded so far, oldest first; empty unless `recordCommits` is set. */
+  commits: RosterCommit[];
+  /** Drop the commits recorded so far, so a later window is measured on its own. */
+  clearCommits: () => void;
   /** The model refs the orchestrator validates spawns and switches against. */
   models: string[];
   /** Every ref the coordinator's own model was switched to, in order. */
@@ -109,9 +127,21 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   modelRuntime.registerNativeProvider(faux.provider);
   await modelRuntime.setRuntimeApiKey(faux.provider.id, "test");
 
+  const commits: RosterCommit[] = [];
+  // The recorder reads both files synchronously inside the roster's own commit: the document is
+  // durable when the observer runs, and a read that finished after a later commit would report that
+  // commit's document instead of this one's.
+  const recordCommit = (): void => {
+    const document = JSON.parse(
+      readFileSync(path.join(swarmDir, "roster.json"), "utf8"),
+    ) as RosterCommit["roster"];
+    commits.push({ roster: document, board: readBoardFileSync(swarmDir) });
+  };
+
   const roster = await RosterStore.open({
     swarmDir,
     coordinatorModel: `${model.provider}/${model.id}`,
+    ...(options.recordCommits === true ? { onChange: recordCommit } : {}),
   });
   const rosterUpdates: string[] = [];
   // Wrap the store so a test can tell one roster write from two of the same row.
@@ -218,6 +248,10 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     faux,
     sessions,
     sessionCreations,
+    commits,
+    clearCommits: () => {
+      commits.length = 0;
+    },
     tools,
     options: sessionOptions,
     prompts,
@@ -272,7 +306,17 @@ export async function waitFor<T>(
   }
 }
 
-/** The committed board posts, read from `board.jsonl` so a test sees what is durable, not cached. */
+/** The posts one `board.jsonl` text holds, in append order. */
+const parseBoardLines = (contents: string): BoardPost[] =>
+  contents
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as BoardPost);
+
+/**
+ * The committed board posts, read from `board.jsonl` so a test sees what is durable, not cached.
+ * The synchronous form exists for the roster commit recorder, which runs inside a roster commit.
+ */
 export async function readBoardFile(swarmDir: string): Promise<BoardPost[]> {
   let contents: string;
   try {
@@ -281,11 +325,19 @@ export async function readBoardFile(swarmDir: string): Promise<BoardPost[]> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
-  return contents
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as BoardPost);
+  return parseBoardLines(contents);
 }
+
+const readBoardFileSync = (swarmDir: string): BoardPost[] => {
+  let contents: string;
+  try {
+    contents = readFileSync(path.join(swarmDir, "board.jsonl"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  return parseBoardLines(contents);
+};
 
 /** The names `git worktree list` reports for the repository. */
 export const worktrees = (repo: string): Promise<string[]> =>
