@@ -261,10 +261,29 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     cleanup: async () => {
       await runtime?.dispose();
       await board.close();
-      await rm(base, { recursive: true, force: true });
+      await removeTree(base);
     },
   };
 }
+
+/**
+ * Remove the harness's temp tree. A turn's settle writes its roster row after the session reports
+ * itself idle, so a write can still land while the tree is removed and recreate a directory the
+ * removal just emptied; the removal is retried until those writes stop instead of failing on one.
+ */
+const removeTree = async (base: string): Promise<void> => {
+  const deadline = performance.now() + 1000;
+  for (;;) {
+    try {
+      await rm(base, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOTEMPTY" || performance.now() > deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+};
 
 /** A faux response that records when the provider was first called and returns a plain text turn. */
 export function firstRequest(text = "acknowledged"): {

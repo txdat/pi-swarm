@@ -421,7 +421,14 @@ test("a mention of the parked coordinator sends one wake message", async (t) => 
   assert.deepEqual(posts[0].mentions, ["coordinator"]);
   assert.equal(typeof posts[0].ts, "string");
   assert.deepEqual(wake.options, { triggerTurn: true, deliverAs: "followUp" });
-  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, null);
+  // The hand-over clears the park with a write its caller does not await, so the row reports it
+  // once that write lands rather than by the time the post returns.
+  const cleared = await waitFor(
+    () => rosterRow(instance, "coordinator"),
+    (row) => row.parkedOn === null,
+    "the park the hand-over cleared",
+  );
+  assert.equal(cleared.parkedOn, null);
 });
 
 test("ending a coordinator turn parks it, so a later mention wakes it without swarm_wait", async (t) => {
@@ -464,7 +471,12 @@ test("ending a coordinator turn parks it, so a later mention wakes it without sw
   const [, wake] = instance.pi.sent;
   assert.equal(wake.message.customType, "swarm_wake");
   assert.match(String(wake.message.content), /#4 w2 in main: @coordinator \[done\]/);
-  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, null);
+  const cleared = await waitFor(
+    () => rosterRow(instance, "coordinator"),
+    (row) => row.parkedOn === null,
+    "the park the hand-over cleared",
+  );
+  assert.equal(cleared.parkedOn, null);
 });
 
 test("a mention that lands while the coordinator runs without a park is handed over once", async (t) => {

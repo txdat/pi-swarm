@@ -153,6 +153,11 @@ test("briefs and wakeups are dispatched with prompt templates disabled", async (
 
   harness.respond([fauxAssistantMessage("second")]);
   await harness.runtime.post("coordinator", "@w1 /literal-wake");
+  await waitFor(
+    () => (harness.prompts.get("w1") ?? []).length,
+    (count) => count >= 2,
+    "the hand-over's prompt",
+  );
   await idle(harness, "w1");
 
   const dispatched = harness.prompts.get("w1") ?? [];
@@ -228,6 +233,13 @@ test("a monitor that parks with mentions_only: false wakes on an unmentioned pos
 
   harness.respond([fauxAssistantMessage("noticed")]);
   await harness.runtime.post("coordinator", "ops note");
+  // The hand-over is dispatched after the post returns, so the turn is polled for before it is
+  // awaited: `idle` alone resolves while the session has still started nothing.
+  await waitFor(
+    () => (harness.prompts.get("mon") ?? []).length,
+    (count) => count >= 2,
+    "the hand-over's prompt",
+  );
   await idle(harness, "mon");
 
   const dispatched = harness.prompts.get("mon") ?? [];
