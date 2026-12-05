@@ -1,4 +1,4 @@
-import { rename } from "node:fs/promises";
+import { rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore } from "../board/board-store.ts";
@@ -107,6 +107,16 @@ const boardMember = (member: RosterMember) => ({
   spawner: member.spawner,
   depth: member.depth,
 });
+
+/** Whether nothing is left at target: a path that is there but unreadable is not absent. */
+const absent = async (target: string): Promise<boolean> => {
+  try {
+    await stat(target);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+};
 
 /** Move one unreadable state file aside so a clean store can be opened without losing the bytes. */
 const backup = async (file: string): Promise<void> => {
@@ -478,6 +488,43 @@ export class SwarmSession {
     this.watchdog.dispose();
     await this.runtime.shutdown(this.#shutdownTimeoutMs);
     await this.board.close();
+  }
+
+  /**
+   * Remove this session's swarm directory: every managed workspace the roster still records, then
+   * the directory itself. The ordering is the invariant — the roster is the only record of a
+   * managed workspace's Git registration, so a registration pruned after the removal could no
+   * longer be named by anything. Nothing here writes a roster row: the existence check is the
+   * caller's and the managed/inherit/containment rule stays the workspace manager's, so no rule is
+   * written twice and every record survives a quit that had to keep the directory.
+   */
+  async discard(): Promise<void> {
+    const key = path.basename(this.swarmDir);
+    // The guard is structural rather than a recomputed key: `swarmDirFor` rewrites every character
+    // outside `[A-Za-z0-9_-]`, so the directory it builds is always exactly one plain segment under
+    // `<agentDir>/swarm`. Stating that shape at the one place that deletes keeps a future change to
+    // the mapping from turning this into the removal of a whole `agentDir`; `rm` on a symlink
+    // removes the link, never its target.
+    if (path.basename(path.dirname(this.swarmDir)) !== SWARM_DIR) return;
+    if (key === "" || key === "." || key === "..") return;
+    try {
+      for (const member of this.roster.members()) {
+        const record = member.workspaceRecord;
+        if (record === null) continue;
+        // Absence is the one result that means no removal is left. A path that exists but cannot be
+        // read is still a registration to prune, so it goes to the manager, which reports what it
+        // could not remove instead of throwing.
+        if (await absent(record.path)) continue;
+        // A removal that cannot finish keeps the whole directory: this row is the only record of a
+        // workspace that is still registered, and a later quit retries it.
+        const cleaned = await this.workspace.cleanup(member.name, record);
+        if (cleaned.status === "cleanup_pending") return;
+      }
+      await rm(this.swarmDir, { recursive: true, force: true });
+    } catch {
+      // Pi is already tearing this session down, so nothing here can reach a user, and a directory
+      // left behind is one a later quit removes.
+    }
   }
 }
 
