@@ -112,7 +112,6 @@ test("models lists available or all for the caller", async () => {
     const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
     await store.add({
       name: "w1",
-      role: "worker",
       spawner: "coordinator",
       model: "anthropic/claude-sonnet-4",
     });
@@ -181,7 +180,6 @@ const mixedRoster = async (swarmDir: string): Promise<void> => {
   const store = await RosterStore.open({ swarmDir });
   await store.add({
     name: "w1",
-    role: "worker",
     spawner: "coordinator",
     model: "anthropic/claude-sonnet-4",
   });

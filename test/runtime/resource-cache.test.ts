@@ -184,7 +184,6 @@ const spawnWorker = (
     model: MODEL,
     workspace,
     channels: [],
-    role: "worker",
   });
 };
 
