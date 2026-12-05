@@ -393,9 +393,32 @@ export class BoardStore {
     this.#waits.delete(member);
   }
 
+  /**
+   * Frees the parks and closes the append handle. The close is registered as the next step of the
+   * write queue instead of awaiting the queue it reads: a post accepted while the close drains would
+   * otherwise chain onto the queue after the handle was taken, and write through a handle being
+   * closed, which rejects with `EBADF` or lands a line in the file that no seq records. Being a
+   * queue step makes it run after every append already accepted and before any post accepted later,
+   * and that post then opens its own handle. A second close finds no handle, so it resolves.
+   */
   async close(): Promise<void> {
     this.#waits.clear();
-    await this.#queue;
+    const closing = this.#queue.then(() => this.#closeAppendHandle());
+    this.#queue = closing.then(
+      () => undefined,
+      () => undefined,
+    );
+    await closing;
+  }
+
+  /** Closes the append handle, if one is open: every line it wrote is already synced. */
+  async #closeAppendHandle(): Promise<void> {
+    const handle = this.#appendHandle;
+    if (handle === undefined) return;
+    this.#appendHandle = undefined;
+    // A close failure cannot undo a synced line, and throwing here would report a committed post or
+    // a successful close as failed.
+    await handle.close().catch(() => undefined);
   }
 
   async #load(): Promise<void> {
