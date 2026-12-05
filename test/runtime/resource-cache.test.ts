@@ -136,6 +136,10 @@ async function createCacheHarness(
         const result = prompts();
         return { prompts: descendingByName(result.prompts), diagnostics: result.diagnostics };
       };
+      const agentsFiles = loader.getAgentsFiles.bind(loader);
+      loader.getAgentsFiles = () => ({
+        agentsFiles: descendingByPath(agentsFiles().agentsFiles),
+      });
     }
     return loader;
   };
@@ -246,6 +250,12 @@ const descendingByName = <T extends { name: string }>(entries: T[]): T[] =>
     left.name < right.name ? 1 : left.name > right.name ? -1 : 0,
   );
 
+/** A path-keyed discovery result in the order a filesystem may enumerate it: a path descending. */
+const descendingByPath = <T extends { path: string }>(entries: T[]): T[] =>
+  [...entries].sort((left, right) =>
+    left.path < right.path ? 1 : left.path > right.path ? -1 : 0,
+  );
+
 /** A skill a discovery scan finds under its default `skills/` directory. */
 const seedSkill = async (agentDir: string, name: string): Promise<void> => {
   const dir = path.join(agentDir, "skills", name);
@@ -312,7 +322,7 @@ test("a shared discovery result never carries another worker's role block", asyn
   );
 });
 
-test("a shared static base reports its skills and prompts in one fixed order", async (t) => {
+test("a shared static base reports its skills, prompts, and context files in one fixed order", async (t) => {
   const harness = await createCacheHarness({ staticOrder: "descending" });
   t.after(harness.cleanup);
   // Keep the user's own discovered skills out of the fixture: the scan reads $HOME/.agents/skills.
@@ -331,6 +341,8 @@ test("a shared static base reports its skills and prompts in one fixed order", a
   await writeFile(path.join(promptsDir, "zeta.md"), "the zeta prompt\n");
   await writeFile(path.join(promptsDir, "alpha.md"), "the alpha prompt\n");
   await writeFile(path.join(promptsDir, "mike.md"), "the mike prompt\n");
+  // A second context file beside the repo's own, so the scan has two paths to order.
+  await writeFile(path.join(harness.agentDir, "AGENTS.md"), "the agent dir guidance\n");
 
   await spawnWorker(harness, "w1");
   await spawnWorker(harness, "w2");
@@ -341,14 +353,23 @@ test("a shared static base reports its skills and prompts in one fixed order", a
     loader.getSkills().skills.map((skill) => skill.name);
   const promptNames = (loader: ResourceLoader): string[] =>
     loader.getPrompts().prompts.map((prompt) => prompt.name);
+  const contextPaths = (loader: ResourceLoader): string[] =>
+    loader.getAgentsFiles().agentsFiles.map((file) => file.path);
+  const expectedContextPaths = [
+    path.join(harness.agentDir, "AGENTS.md"),
+    path.join(harness.repo, "AGENTS.md"),
+  ];
   // The scan reported these descending; a creation-order or readdir-order report would fail here.
   assert.deepEqual(skillNames(first), ["alpha", "mike", "zeta"]);
   assert.deepEqual(skillNames(second), ["alpha", "mike", "zeta"]);
   assert.deepEqual(promptNames(first), ["alpha", "mike", "zeta"]);
   assert.deepEqual(promptNames(second), ["alpha", "mike", "zeta"]);
+  assert.deepEqual(contextPaths(first), expectedContextPaths);
+  assert.deepEqual(contextPaths(second), expectedContextPaths);
   // Both workers read the one sorted result, not a per-worker copy of it.
   assert.equal(first.getSkills().skills, second.getSkills().skills);
   assert.equal(first.getPrompts().prompts, second.getPrompts().prompts);
+  assert.equal(first.getAgentsFiles().agentsFiles, second.getAgentsFiles().agentsFiles);
 });
 
 test("a worker's extension-contributed skill stays out of its neighbour's resources", async (t) => {
