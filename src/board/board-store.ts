@@ -1,4 +1,4 @@
-import { open as openFile, readFile } from "node:fs/promises";
+import { type FileHandle, open as openFile, readFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -283,6 +283,9 @@ export class BoardStore {
 
   #posts: BoardPost[] = [];
   #nextSeq = 1;
+  // The append handle is opened by the first durable post and reused by every later one, so a
+  // session pays one open for its lifetime instead of one per post; `close()` owns its teardown.
+  #appendHandle: FileHandle | undefined;
   #queue: Promise<void> = Promise.resolve();
   // A read position is never written to the board, so it lives for this store's lifetime only:
   // CT-2 mirrors it into roster.json, and a restart re-delivers unread posts rather than losing one.
@@ -390,9 +393,32 @@ export class BoardStore {
     this.#waits.delete(member);
   }
 
+  /**
+   * Frees the parks and closes the append handle. The close is registered as the next step of the
+   * write queue instead of awaiting the queue it reads: a post accepted while the close drains would
+   * otherwise chain onto the queue after the handle was taken, and write through a handle being
+   * closed, which rejects with `EBADF` or lands a line in the file that no seq records. Being a
+   * queue step makes it run after every append already accepted and before any post accepted later,
+   * and that post then opens its own handle. A second close finds no handle, so it resolves.
+   */
   async close(): Promise<void> {
     this.#waits.clear();
-    await this.#queue;
+    const closing = this.#queue.then(() => this.#closeAppendHandle());
+    this.#queue = closing.then(
+      () => undefined,
+      () => undefined,
+    );
+    await closing;
+  }
+
+  /** Closes the append handle, if one is open: every line it wrote is already synced. */
+  async #closeAppendHandle(): Promise<void> {
+    const handle = this.#appendHandle;
+    if (handle === undefined) return;
+    this.#appendHandle = undefined;
+    // A close failure cannot undo a synced line, and throwing here would report a committed post or
+    // a successful close as failed.
+    await handle.close().catch(() => undefined);
   }
 
   async #load(): Promise<void> {
@@ -486,22 +512,30 @@ export class BoardStore {
 
   async #appendLine(post: BoardPost): Promise<void> {
     const line = `${JSON.stringify(post)}\n`;
-    let handle: Awaited<ReturnType<typeof openFile>>;
+    // The line is synced before this resolves, so the seq is assigned after it and every wake and
+    // observer for the post runs after that: nothing ever observes a post that is not durable.
     try {
-      handle = await openFile(this.boardFile, "a");
-    } catch (error) {
-      throw new BoardWriteError(`board write failed: ${detail(error)}`, error);
-    }
-    try {
+      const handle = await this.#appendHandleTo();
       await handle.write(line);
       await handle.sync();
     } catch (error) {
+      // One handle serves every post, and a failed append keeps it: an append handle is opened with
+      // `O_APPEND`, so a fresh one lands after a partial line exactly as this one would, and the
+      // next post's sync makes both durable. The failed append still consumes no seq and wakes
+      // nobody, and the lines before it stay as they are.
       throw new BoardWriteError(`board write failed: ${detail(error)}`, error);
-    } finally {
-      // The line is durable once sync() resolved; a close failure cannot undo that, and throwing
-      // here would report a committed post as failed.
-      await handle.close().catch(() => undefined);
     }
+  }
+
+  /**
+   * The handle every append writes through, opened on the first post that needs one. Opening here
+   * rather than in `open()` keeps the store's read-only open: a store that never posts creates
+   * neither the directory nor the file, and a corrupt board can be moved aside and reopened without
+   * having been created.
+   */
+  async #appendHandleTo(): Promise<FileHandle> {
+    this.#appendHandle ??= await openFile(this.boardFile, "a");
+    return this.#appendHandle;
   }
 
   #unresolvedMentions(mentions: readonly string[]): string[] {
