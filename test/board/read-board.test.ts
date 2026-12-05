@@ -226,3 +226,120 @@ test("status reports the timestamp of each member's newest post", async (t) => {
   assert.equal(rosterRow(status, "quiet")?.lastPostSeq, 0);
   assert.equal(rosterRow(status, "quiet")?.lastPostTs, null);
 });
+
+test("a tail read walks back to the newest visible posts instead of scanning the board", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 200; seq++) {
+    await store.postMessage({ member: "coordinator", text: `p${seq}` });
+  }
+
+  fx.lookups.members = 0;
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 3 })), [198, 199, 200]);
+  // Every post a read examines costs one roster lookup, so a 3-post tail read that examined the
+  // whole 200-post board would report 200.
+  assert.ok(fx.lookups.members <= 3, `a 3-post tail read examined ${fx.lookups.members} posts`);
+});
+
+test("a recent tail with hidden channel posts still returns limit visible posts, newest first", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 200; seq++) {
+    await store.postMessage({
+      member: "coordinator",
+      text: `p${seq}`,
+      channel: seq % 2 === 1 ? "ops" : "main",
+    });
+  }
+
+  // The newest four visible posts sit behind three the member may not see, so the walk stops
+  // after seven posts; a full scan would report all 200.
+  fx.lookups.members = 0;
+  assert.deepEqual(
+    store.recentPosts("w", 4).map((post) => post.seq),
+    [194, 196, 198, 200],
+  );
+  assert.ok(fx.lookups.members <= 8, `recentPosts examined ${fx.lookups.members} posts`);
+
+  fx.lookups.members = 0;
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 4 })), [194, 196, 198, 200]);
+  assert.ok(fx.lookups.members <= 8, `a tail read examined ${fx.lookups.members} posts`);
+});
+
+test("a since window that starts mid-board returns the visible posts after it", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 200; seq++) {
+    await store.postMessage({
+      member: "coordinator",
+      text: `p${seq}`,
+      channel: seq % 2 === 1 ? "ops" : "main",
+    });
+  }
+
+  // The window opens at the first post after `since`, so only the ten posts after it are examined.
+  fx.lookups.members = 0;
+  assert.deepEqual(
+    postSeqs(store.readBoard({ member: "w", since: 190, limit: 3 })),
+    [192, 194, 196],
+  );
+  assert.ok(fx.lookups.members <= 10, `a since read examined ${fx.lookups.members} posts`);
+
+  fx.lookups.members = 0;
+  assert.deepEqual(
+    postSeqs(store.readBoard({ member: "w", since: 190 })),
+    [192, 194, 196, 198, 200],
+  );
+  assert.ok(fx.lookups.members <= 10, `a since tail read examined ${fx.lookups.members} posts`);
+});
+
+test("the tail and since walks hold at the board's edges", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  // An empty board: nothing to walk, and no walk reads past either end.
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w" })), []);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0 })), []);
+  assert.deepEqual(store.recentPosts("w", 5), []);
+
+  // A single post, taken by a limit larger than the board in every mode.
+  await store.postMessage({ member: "coordinator", text: "only" });
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w" })), [1]);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 100 })), [1]);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0, limit: 100 })), [1]);
+  assert.deepEqual(
+    store.recentPosts("w", 100).map((post) => post.seq),
+    [1],
+  );
+
+  await store.postMessage({ member: "coordinator", text: "second" });
+  await store.postMessage({ member: "coordinator", text: "third" });
+
+  // A since point past the last post is an empty window that parks, and one at the last post
+  // leaves exactly that post out while the limit still counts visible posts only.
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 99 })), []);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 3 })), []);
+  assert.deepEqual(store.wait({ member: "w", since: 99 }), {
+    status: "parked",
+    since: 99,
+    mentionsOnly: true,
+  });
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 2, limit: 1 })), [3]);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 2 })), [2, 3]);
+  assert.deepEqual(
+    store.recentPosts("w", 2).map((post) => post.seq),
+    [2, 3],
+  );
+
+  // A non-positive limit is an empty read in both the tail and the since window.
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 0 })), []);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: -3 })), []);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0, limit: 0 })), []);
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0, limit: -3 })), []);
+  assert.deepEqual(store.recentPosts("w", 0), []);
+  assert.deepEqual(store.recentPosts("w", -3), []);
+});
