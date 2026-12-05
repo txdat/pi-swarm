@@ -10,6 +10,14 @@ heading.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-05
+
+### Note
+
+- No runtime change: the board's unit tests now close the `BoardStore` instances they open, in the
+  fixture's `cleanup()` hook, so the suite no longer reports Node's DEP0137 "closing file descriptor
+  … on garbage collection" warnings.
+
 ## [0.2.3] - 2026-12-05
 
 ### Added
