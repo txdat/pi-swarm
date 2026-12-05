@@ -96,11 +96,7 @@ export async function dispatch(core: RuntimeCore, name: string, text: string): P
   }
 }
 
-async function onEvent(
-  core: RuntimeCore,
-  name: string,
-  event: AgentSessionEvent,
-): Promise<void> {
+async function onEvent(core: RuntimeCore, name: string, event: AgentSessionEvent): Promise<void> {
   if (event.type === "agent_end") {
     // The turn's error arrives as the last assistant message, not as a rejected prompt, so the
     // marker is recorded here and acted on at the settle boundary that always follows it.
