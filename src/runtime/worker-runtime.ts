@@ -695,6 +695,23 @@ export class WorkerRuntime {
   }
 
   /**
+   * Record that `name` is taking a turn. A spawn writes the member's `working` row, with its session
+   * file and workspace record, right before it dispatches the brief, so repeating that row here
+   * would be a second durable write of a state the file already holds. The write stays for every
+   * dispatcher whose row reads otherwise — a hand-over from a parked member, a model-switch notice,
+   * and a monitor tick — where the change to `working` is the transition both tables report. The row
+   * is read and written with no await between them, so no other mutation can slip in between.
+   *
+   * `#dispatch` always awaits this call, even when it writes nothing: the SDK defers a prompt issued
+   * while it is emitting `agent_settled` and issues it once more after that emit, so a turn started
+   * by that listener must not be handed over before the emit returns.
+   */
+  async #markWorking(name: string): Promise<void> {
+    if (this.roster.get(name)?.state === "working") return;
+    await this.roster.update(name, { state: "working" });
+  }
+
+  /**
    * Dispatch one turn. The spawn resolves once the run is accepted (its `preflightResult`) rather
    * than when the whole turn finishes, so a slow model never holds the spawn open; a prompt that
    * never starts is a failed turn, not a failed spawn.
@@ -703,15 +720,7 @@ export class WorkerRuntime {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed) return;
     live.dispatching = true;
-    // A spawn writes the member's `working` row, with its session file and workspace record, right
-    // before it dispatches the brief, so repeating it here would be a second durable write of a
-    // state the file already holds. The write stays for every dispatcher whose row reads otherwise:
-    // a hand-over from a parked member, a model-switch notice, and a monitor tick, where the change
-    // to `working` is the transition both tables report. The row is read and written with no await
-    // between them, so no other mutation can slip in between.
-    if (this.roster.get(name)?.state !== "working") {
-      await this.roster.update(name, { state: "working" });
-    }
+    await this.#markWorking(name);
     const signal = started();
     try {
       live.session
