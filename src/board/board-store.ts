@@ -188,7 +188,7 @@ export class BoardWriteError extends Error {
 }
 
 const MAIN_CHANNEL = "main";
-const DEFAULT_LIMIT = 20;
+const DEFAULT_LIMIT = 10;
 
 /**
  * The number of visible posts a tail read takes, matching `slice(-limit)` for every limit above
@@ -421,15 +421,28 @@ export class BoardStore {
     if (input.status === true) return this.#roster();
 
     // Every mode counts visible posts only, and each walk starts where its window starts: the tail
-    // at the newest post, the since window at the first post after `since`, and the seq mode at the
-    // posts it names. A walk therefore never examines a post its result cannot use, and none of
-    // them depends on the board being shorter than it is.
+    // at the newest post, the since window at the first post after `since`, and the seqs mode at a
+    // search per named seq. A walk therefore never examines a post its result cannot use, and none
+    // of them depends on the board being shorter than it is. The tail walks back until it holds its
+    // window; the since window costs the posts after `since` up to its limit plus the ones it had to
+    // hide; and the seqs mode costs one search and at most one examined post per named seq, so it
+    // costs its result rather than the board.
     let posts: BoardPost[];
     if (input.seqs !== undefined) {
-      const wanted = new Set(input.seqs);
-      posts = this.#posts.filter(
-        (post) => wanted.has(post.seq) && this.#sees(input.member, post, input.channel),
-      );
+      // The seqs ascend, so one binary search per named seq finds it without the board's length
+      // mattering. A seq the search lands past, an unknown seq, and a duplicate all cost nothing
+      // extra: only the post whose seq is the one asked for is taken, and the sorted de-duplicated
+      // request keeps the result in board order.
+      const wanted = [...new Set(input.seqs)].sort((left, right) => left - right);
+      posts = [];
+      for (const seq of wanted) {
+        const index = this.#firstIndexAfter(seq - 1);
+        if (index >= this.#posts.length) break;
+        const post = this.#posts[index];
+        if (post.seq !== seq) continue;
+        if (!this.#sees(input.member, post, input.channel)) continue;
+        posts.push(post);
+      }
     } else {
       const limit = input.limit ?? DEFAULT_LIMIT;
       const since = input.since;
