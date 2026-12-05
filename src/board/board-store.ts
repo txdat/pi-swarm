@@ -107,6 +107,23 @@ const MAIN_CHANNEL = "main";
 const DEFAULT_LIMIT = 20;
 
 /**
+ * The number of visible posts a tail read takes, matching `slice(-limit)` for every limit above
+ * zero: it truncates toward zero, and a positive limit under one — whose negation truncates to the
+ * `-0` that `slice` reads as 0 — or `NaN` takes every visible post rather than none.
+ */
+function tailCount(limit: number): number {
+  if (Number.isNaN(limit)) return Number.POSITIVE_INFINITY;
+  const count = Math.trunc(limit);
+  return count >= 1 ? count : Number.POSITIVE_INFINITY;
+}
+
+/** The number of visible posts a since window takes, matching `slice(0, Math.max(limit, 0))`. */
+function windowCount(limit: number): number {
+  const bounded = Math.max(limit, 0);
+  return Number.isNaN(bounded) ? 0 : Math.trunc(bounded);
+}
+
+/**
  * A mention opens a word: it starts the text or follows whitespace. A token preceded by anything
  * else — a quotation mark, a parenthesis, a bracket, a comma, a backslash, or the closing backtick
  * of a code span — is not an address. No character is removed before this match, so the word start
@@ -315,21 +332,23 @@ export class BoardStore {
   readBoard(input: ReadBoardInput): ReadBoardResult {
     if (input.status === true) return this.#roster();
 
-    const visible = this.#visiblePosts(input.member, input.channel);
-
+    // Every mode counts visible posts only, and each walk starts where its window starts: the tail
+    // at the newest post, the since window at the first post after `since`, and the seq mode at the
+    // posts it names. A walk therefore never examines a post its result cannot use, and none of
+    // them depends on the board being shorter than it is.
     let posts: BoardPost[];
     if (input.seqs !== undefined) {
       const wanted = new Set(input.seqs);
-      posts = visible.filter((post) => wanted.has(post.seq));
+      posts = this.#posts.filter(
+        (post) => wanted.has(post.seq) && this.#sees(input.member, post, input.channel),
+      );
     } else {
-      // The mode slices after visibility, so the recent tail and the since window count visible
-      // posts only; slicing the whole board first would return fewer than limit posts.
       const limit = input.limit ?? DEFAULT_LIMIT;
       const since = input.since;
       if (since !== undefined) {
-        posts = visible.filter((post) => post.seq > since).slice(0, Math.max(limit, 0));
+        posts = this.#sinceWindow(input.member, input.channel, since, limit);
       } else {
-        posts = limit <= 0 ? [] : visible.slice(-limit);
+        posts = limit <= 0 ? [] : this.#tail(input.member, input.channel, tailCount(limit));
       }
     }
 
@@ -348,21 +367,23 @@ export class BoardStore {
    */
   recentPosts(member: string, limit: number): BoardPost[] {
     if (limit <= 0) return [];
-    return this.#visiblePosts(member).slice(-limit);
+    return this.#tail(member, undefined, tailCount(limit));
   }
 
   wait(input: WaitInput): WaitResult {
     const mentionsOnly = input.mentionsOnly ?? true;
-    const unread = this.#posts.filter(
-      (post) =>
-        post.seq > input.since &&
-        this.#visibleTo(input.member, post.channel) &&
-        (!mentionsOnly || this.#mentions(input.member, post)),
-    );
+    const since = input.since;
+    const unread: BoardPost[] = [];
+    for (let index = this.#firstIndexAfter(since); index < this.#posts.length; index += 1) {
+      const post = this.#posts[index];
+      if (!this.#sees(input.member, post, undefined)) continue;
+      if (mentionsOnly && !this.#mentions(input.member, post)) continue;
+      unread.push(post);
+    }
     if (unread.length > 0) return { status: "unread", posts: unread };
 
-    this.#waits.set(input.member, { since: input.since, mentionsOnly });
-    return { status: "parked", since: input.since, mentionsOnly };
+    this.#waits.set(input.member, { since, mentionsOnly });
+    return { status: "parked", since, mentionsOnly };
   }
 
   unregisterWait(member: string): void {
@@ -534,13 +555,60 @@ export class BoardStore {
     return this.members().find((target) => target.name === name);
   }
 
-  /** The posts `member` may see, newest last, before any window or limit is applied. */
-  #visiblePosts(member: string, channel?: string): BoardPost[] {
-    return this.#posts.filter(
-      (post) =>
-        this.#visibleTo(member, post.channel) &&
-        (channel === undefined || post.channel === channel),
+  /** Whether `member` may see `post`, and it is in `channel` when the read names one. */
+  #sees(member: string, post: BoardPost, channel: string | undefined): boolean {
+    return (
+      this.#visibleTo(member, post.channel) && (channel === undefined || post.channel === channel)
     );
+  }
+
+  /**
+   * The index of the first post whose seq is above `since`, or `#posts.length` when none is. A seq
+   * read at each step replaces a scan of every seq, which holds because `#posts` is ordered by
+   * strictly ascending seq at every read: `#load` appends the durable lines in the order it read
+   * them and `#append` pushes only the next seq, which is the last post's + 1.
+   */
+  #firstIndexAfter(since: number): number {
+    let low = 0;
+    let high = this.#posts.length;
+    while (low < high) {
+      const middle = low + Math.floor((high - low) / 2);
+      if (this.#posts[middle].seq > since) high = middle;
+      else low = middle + 1;
+    }
+    return low;
+  }
+
+  /** The first `limit` posts `member` may see after `since`, oldest first. */
+  #sinceWindow(
+    member: string,
+    channel: string | undefined,
+    since: number,
+    limit: number,
+  ): BoardPost[] {
+    const wanted = windowCount(limit);
+    const posts: BoardPost[] = [];
+    for (let index = this.#firstIndexAfter(since); index < this.#posts.length; index += 1) {
+      if (posts.length >= wanted) break;
+      const post = this.#posts[index];
+      if (this.#sees(member, post, channel)) posts.push(post);
+    }
+    return posts;
+  }
+
+  /**
+   * The newest `count` posts `member` may see, oldest first. The walk starts at the newest post and
+   * stops once it holds `count`, so it examines the posts its result needs instead of the board; the
+   * board's seq order, which `#firstIndexAfter` states, is what makes walking back and reversing
+   * yield posts in board order.
+   */
+  #tail(member: string, channel: string | undefined, count: number): BoardPost[] {
+    const posts: BoardPost[] = [];
+    for (let index = this.#posts.length - 1; index >= 0 && posts.length < count; index -= 1) {
+      const post = this.#posts[index];
+      if (this.#sees(member, post, channel)) posts.push(post);
+    }
+    return posts.reverse();
   }
 
   #visibleTo(name: string, channel: string): boolean {
