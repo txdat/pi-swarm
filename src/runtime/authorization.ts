@@ -1,4 +1,4 @@
-import type { MemberRole } from "../board/board-store.ts";
+import { isMonitorName } from "./names.ts";
 import type { RosterMember } from "./roster.ts";
 
 export type SwarmAction = "add" | "status" | "models" | "model" | "kill" | "title";
@@ -8,8 +8,8 @@ export interface AuthorizationRequest {
   caller: RosterMember;
   /** The member a `model` or `kill` targets; omitted means the caller itself. */
   target?: RosterMember;
-  /** The role an `add` would spawn. */
-  spawnRole?: MemberRole;
+  /** The name an `add` would give the member, whose role the name decides. */
+  spawnName?: string;
   maxDepth?: number;
 }
 
@@ -24,7 +24,8 @@ const deny = (reason: string): AuthorizationDecision => ({ allowed: false, reaso
  * The helper-authorization matrix: the coordinator may act on any member, everyone else may read
  * the roster and touch only itself and the helpers it added. A monitor's extra `CT-1` power is
  * read visibility, so it gets exactly a worker's decisions here. The caller's role, depth, and
- * spawner come from the persisted roster, never from the request's own claim.
+ * spawner come from the persisted roster, never from the request's own claim, and an `add` is
+ * judged on the name it would give the member.
  */
 export const authorize = (request: AuthorizationRequest): AuthorizationDecision => {
   const { action, caller, target } = request;
@@ -37,10 +38,12 @@ export const authorize = (request: AuthorizationRequest): AuthorizationDecision 
     case "models":
       return ALLOW;
     case "add": {
-      const role = request.spawnRole ?? "worker";
-      if (role !== "worker") {
+      // The name is the authorization input, never a claimed role: a monitor is the member named
+      // `monitor` or `monitor-<N>`, so the decision is taken on each name the batch would produce.
+      const spawnName = request.spawnName ?? "";
+      if (isMonitorName(spawnName)) {
         return deny(
-          `worker "${caller.name}" may not spawn role "${role}": only the coordinator spawns a monitor`,
+          `worker "${caller.name}" may not spawn monitor "${spawnName}": only the coordinator spawns a monitor`,
         );
       }
       const maxDepth = request.maxDepth ?? DEFAULT_MAX_DEPTH;

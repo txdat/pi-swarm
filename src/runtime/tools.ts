@@ -26,7 +26,6 @@ const swarmParameters = Type.Object({
   ),
   fork: Type.Optional(Type.String()),
   channels: Type.Optional(Type.Array(Type.String())),
-  role: Type.Optional(Type.Union([Type.Literal("worker"), Type.Literal("monitor")])),
   n: Type.Optional(Type.Number()),
   tasks: Type.Optional(Type.Array(Type.String())),
   title: Type.Optional(Type.String()),
@@ -73,7 +72,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm",
     label: "Swarm",
     description:
-      "Inspect or change the swarm: add workers or helpers, list members, list models, switch the model of yourself or a waiting member, kill a helper you added, or set the swarm title.",
+      "Inspect or change the swarm: add workers or helpers, list members, list models, switch the model of yourself or a waiting member, kill a helper you added, or set the swarm title. A member named `monitor` or `monitor-<N>` is the swarm's stall monitor, spawned by naming it; every other name is a worker.",
     parameters: swarmParameters,
     execute: async (_toolCallId, params: Static<typeof swarmParameters>) => {
       switch (params.action) {
@@ -86,7 +85,6 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
               ...(params.model === undefined ? {} : { model: params.model }),
               ...(params.workspace === undefined ? {} : { workspace: params.workspace }),
               ...(params.channels === undefined ? {} : { channels: params.channels }),
-              ...(params.role === undefined ? {} : { role: params.role }),
               ...(params.n === undefined ? {} : { n: params.n }),
               ...(params.tasks === undefined ? {} : { tasks: params.tasks }),
               ...(params.fork === undefined ? {} : { fork: params.fork }),

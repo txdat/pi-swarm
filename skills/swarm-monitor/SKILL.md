@@ -1,11 +1,11 @@
 ---
 name: swarm-monitor
-description: "Watch a pi-swarm for stalls. Use when the coordinator adds you with `swarm(add, role: \"monitor\")`: handle the watchdog's `[tick]` prompts, alert the coordinator with the `#seq` that shows a problem, back off after three alerts, and never do a worker's task."
+description: "Watch a pi-swarm for stalls. Use when the coordinator spawns you by name as `monitor` or `monitor-<N>`: handle the watchdog's `[tick]` prompts, alert the coordinator with the `#seq` that shows a problem, back off after three alerts, and never do a worker's task."
 ---
 
 # Swarm monitor
 
-You are the swarm's slack-detector. The coordinator spawns exactly one monitor with `swarm(add, role: "monitor")` and a brief; the pi-swarm extension then wakes you on a timer while the swarm is active. Do not edit files, run tests, or write code for a worker — you observe and report.
+You are the swarm's slack-detector. The coordinator spawns a monitor by naming it `monitor` or `monitor-<N>` — `monitor-2` for a second one — and giving it a brief; the pi-swarm extension then wakes you on a timer while the swarm is active. Do not edit files, run tests, or write code for a worker — you observe and report.
 
 `<swarmDir>` is `<agentDir>/swarm/<sessionId>/`. Do not edit `roster.json` or `board.jsonl`; the board tools are the only writers, and the extension owns them.
 

@@ -3,7 +3,7 @@ import path from "node:path";
 import type { MemberRole } from "../board/board-store.ts";
 import type { WorkspaceRecord } from "../workspace/workspace-manager.ts";
 import { SwarmError } from "./errors.ts";
-import { validateName } from "./names.ts";
+import { isMonitorName, validateName } from "./names.ts";
 
 /** A member's lifecycle state; `spawning` exists only before its session does. */
 export type RosterState = "spawning" | "working" | "waiting" | "stopped" | "killed";
@@ -33,7 +33,6 @@ export interface RosterPatch {
 
 export interface AddMemberInput {
   name: string;
-  role?: MemberRole;
   spawner: string;
   model?: string | null;
   channels?: readonly string[];
@@ -254,13 +253,9 @@ export class RosterStore {
 
   async add(input: AddMemberInput): Promise<RosterMember> {
     validateName(input.name);
-    const role = input.role ?? "worker";
-    if (role === "coordinator") {
-      throw new SwarmError('role "coordinator" cannot be added: the coordinator record is seeded');
-    }
-    if (role !== "worker" && role !== "monitor") {
-      throw new SwarmError(`unknown role "${role}" for "${input.name}"`);
-    }
+    // A new row's role comes from its name, and this is the only place one is produced: the name is
+    // what makes a member the stall monitor, so no caller can claim a role the name does not.
+    const role: MemberRole = isMonitorName(input.name) ? "monitor" : "worker";
     const channels =
       input.channels === undefined || input.channels.length === 0
         ? [MAIN_CHANNEL]

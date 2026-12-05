@@ -1,5 +1,4 @@
 import { stat } from "node:fs/promises";
-import type { MemberRole } from "../board/board-store.ts";
 import { memberTable, NO_BOARD_STATE, type RosterRow } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
@@ -115,7 +114,6 @@ export interface SwarmAddInput {
   model?: string;
   workspace?: WorkspaceMode;
   channels?: readonly string[];
-  role?: MemberRole;
   n?: number;
   tasks?: readonly string[];
   /** The member whose conversation the new worker continues. */
@@ -172,20 +170,24 @@ export class SwarmOrchestrator {
    */
   async add(caller: string, input: SwarmAddInput): Promise<SwarmAddResult> {
     const actor = this.#actor(caller);
-    const role = input.role ?? "worker";
-    this.#decide({ action: "add", caller: actor, spawnRole: role });
     const runtime = this.#runtime();
     if (input.n !== undefined && input.tasks !== undefined) {
       throw new SwarmError(`give either n or tasks for "${input.name}", not both`);
     }
-    const model = this.#model(input.model ?? actor.model, caller);
-    // Resolving the fork source here, not inside the spawn, keeps every name of the batch behind
-    // one check and rejects an unforkable source before any workspace or roster row exists.
-    const forkFrom = input.fork === undefined ? undefined : await this.#forkSource(input.fork);
     const names =
       input.tasks === undefined
         ? expandNames(input.name, input.n ?? 1)
         : taskNames(input.name, input.tasks);
+    // Authorization decides once per produced name, because the name is what makes a member a
+    // monitor: `monitor` with `n: 2` produces two monitors, while `monitor-1` with `n: 2` produces
+    // two workers, so a base-name check would be wrong in one direction for each. No path above or
+    // below the loop reaches a roster row, a session, a workspace, or a brief, so a refusal costs
+    // nothing durable.
+    for (const name of names) this.#decide({ action: "add", caller: actor, spawnName: name });
+    const model = this.#model(input.model ?? actor.model, caller);
+    // Resolving the fork source here, not inside the spawn, keeps every name of the batch behind
+    // one check and rejects an unforkable source before any workspace or roster row exists.
+    const forkFrom = input.fork === undefined ? undefined : await this.#forkSource(input.fork);
     const briefs =
       input.tasks === undefined
         ? names.map(() => input.brief ?? "")
@@ -231,7 +233,6 @@ export class SwarmOrchestrator {
             model,
             workspace,
             channels,
-            role,
             briefOrder: nextBriefTurn(),
             ...(forkFrom === undefined ? {} : { forkFrom }),
           });
@@ -408,7 +409,7 @@ export class SwarmOrchestrator {
   #decide(request: {
     action: "status" | "models" | "title" | "add" | "kill" | "model";
     caller: RosterMember;
-    spawnRole?: MemberRole;
+    spawnName?: string;
     target?: RosterMember;
   }): void {
     const decision = authorize({

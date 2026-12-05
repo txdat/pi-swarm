@@ -7,6 +7,20 @@ export const MAX_NAME_LENGTH = 24;
 export const RESERVED_NAMES: readonly string[] = ["all", "coordinator"];
 const RESERVED_PREFIX = "coordinator-";
 
+/**
+ * The monitor-name rule: exactly `monitor`, or `monitor-` followed by digits, which is the set a
+ * `monitor` batch already produces. Substring look-alikes such as `monitor-helper` or `w1-monitor`
+ * stay workers, so a name never promotes a member it was not meant to promote.
+ */
+export const MONITOR_NAME_PATTERN = /^monitor(-\d+)?$/;
+
+/**
+ * The one derivation of a spawned member's role from its name: a monitor-named member is the stall
+ * monitor, and every other valid name is a worker. `RosterStore.add` is the only caller that writes
+ * the role it returns, and the roster loader keeps the role a stored file holds.
+ */
+export const isMonitorName = (name: string): boolean => MONITOR_NAME_PATTERN.test(name);
+
 const rule = `a worker name must match ${NAME_PATTERN.source}, at most ${MAX_NAME_LENGTH} characters`;
 
 /**

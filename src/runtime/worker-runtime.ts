@@ -10,7 +10,6 @@ import {
 import type {
   BoardPost,
   BoardStore,
-  MemberRole,
   ReadBoardInput,
   ReadBoardResult,
   WaitResult,
@@ -91,7 +90,6 @@ export interface SpawnWorkerInput {
   model: string;
   workspace: WorkspaceMode;
   channels: readonly string[];
-  role: MemberRole;
   /** The session file a forked worker continues; absent for a worker that starts its own session. */
   forkFrom?: string;
   /**
@@ -399,9 +397,10 @@ export class WorkerRuntime {
   async #startSpawn(input: SpawnWorkerInput, releaseTurn: () => void): Promise<SpawnedWorker> {
     if (this.#closed) throw new SwarmError("the swarm is shutting down and cannot spawn a worker");
     const model = this.#resolveModel(input.model);
-    await this.roster.add({
+    // The row `add` returns is the spawn's own role: the roster derives it from the name, and the
+    // worker's role block states what the row holds rather than an argument the caller passed.
+    const added = await this.roster.add({
       name: input.name,
-      role: input.role,
       spawner: input.caller,
       model: input.model,
       channels: input.channels,
@@ -426,7 +425,7 @@ export class WorkerRuntime {
         model,
         worker: {
           name: input.name,
-          role: input.role,
+          role: added.role,
           channels: input.channels,
           spawner: input.caller,
           workspace: { mode: workspaceRecord.mode, path: workspaceRecord.path },

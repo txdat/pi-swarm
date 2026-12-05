@@ -29,7 +29,9 @@ const STATUS_KEY = "swarm";
 const COORDINATOR_GUIDANCE = [
   "Swarm mode is active.",
   "Start work with the `swarm` tool: `add` a named worker with a brief, or use `fork`, `tasks`,",
-  "`channels`, `role`, `models`, `model`, `kill`, and `title` to manage them.",
+  "`channels`, `models`, `model`, `kill`, and `title` to manage them.",
+  "A member named `monitor` or `monitor-<N>` is the swarm's stall monitor: spawn one by naming it,",
+  "and every other name is a worker.",
   "Coordinate through the shared board: `post_message` to post, `read_board` to read, and",
   "`swarm_wait` to park until an @mention wakes you. Mention a worker as `@name` to wake it.",
 ].join(" ");
