@@ -12,7 +12,7 @@ import {
   ModelRuntime,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { type BoardPost, BoardStore } from "../../src/board/board-store.ts";
+import { type BoardPost, BoardStore, type PostInput } from "../../src/board/board-store.ts";
 import { SwarmOrchestrator } from "../../src/runtime/orchestrator.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
 import { createWorkerTools } from "../../src/runtime/tools.ts";
@@ -357,6 +357,36 @@ const readBoardFileSync = (swarmDir: string): BoardPost[] => {
   }
   return parseBoardLines(contents);
 };
+
+/**
+ * Park the next board append, so a test can interleave another operation with a spawn's window: a
+ * spawn awaits `postMessage` for its brief, so `reached` resolves once that brief is at the door and
+ * `release` lets the append through. Only the first append parks; every later one passes straight on.
+ */
+export function parkBriefPost(harness: SpawnHarness): {
+  reached: Promise<void>;
+  release: () => void;
+} {
+  const append: BoardStore["postMessage"] = harness.board.postMessage.bind(harness.board);
+  let release: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let markReached: () => void = () => undefined;
+  const reached = new Promise<void>((resolve) => {
+    markReached = resolve;
+  });
+  let parked = false;
+  harness.board.postMessage = async (input: PostInput) => {
+    if (!parked) {
+      parked = true;
+      markReached();
+      await released;
+    }
+    return append(input);
+  };
+  return { reached, release };
+}
 
 /** The names `git worktree list` reports for the repository. */
 export const worktrees = (repo: string): Promise<string[]> =>
