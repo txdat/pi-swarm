@@ -281,10 +281,20 @@ const mergeByPath = <T extends { filePath: string }>(base: T[], own: T[]): T[] =
   return [...base, ...own.filter((entry) => !seen.has(entry.filePath))];
 };
 
-/** Base themes first, then the extension layer's, with a repeated theme name kept once. */
+/** Base themes first, then the extension layer's, with a repeated theme kept once. */
 const mergeThemes = (base: Theme[], own: Theme[]): Theme[] => {
-  const seen = new Set(base.map((theme) => theme.name));
-  return [...base, ...own.filter((theme) => theme.name === undefined || !seen.has(theme.name))];
+  // A theme the base reported must not come back from the extension layer: the layer re-discovers
+  // the same files. Both fields are optional, so a theme that sets neither cannot be told apart
+  // from another one and is kept rather than dropped.
+  const identity = (theme: Theme): string | undefined => theme.name ?? theme.sourcePath;
+  const seen = new Set(base.map(identity).filter((value): value is string => value !== undefined));
+  return [
+    ...base,
+    ...own.filter((theme) => {
+      const id = identity(theme);
+      return id === undefined || !seen.has(id);
+    }),
+  ];
 };
 
 /**
