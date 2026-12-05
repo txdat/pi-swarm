@@ -21,31 +21,31 @@ test("only a live idle monitor takes a synthetic prompt", async (t) => {
       }),
   ]);
 
-  await addWorker(harness, { name: "mon", role: "monitor", brief: "watch the swarm" });
+  await addWorker(harness, { name: "monitor", brief: "watch the swarm" });
   harness.respond([fauxAssistantMessage("acknowledged")]);
   await addWorker(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
 
-  const duringBrief = await harness.runtime.tickMonitor("mon", TICK_PROMPT);
+  const duringBrief = await harness.runtime.tickMonitor("monitor", TICK_PROMPT);
   assert.equal(duringBrief, false);
   assert.deepEqual(
-    (harness.prompts.get("mon") ?? []).map((entry) => entry.text),
+    (harness.prompts.get("monitor") ?? []).map((entry) => entry.text),
     ["watch the swarm"],
   );
 
   release();
-  await idle(harness, "mon");
-  await awaitRow(harness, "mon", (member) => member.state === "waiting");
+  await idle(harness, "monitor");
+  await awaitRow(harness, "monitor", (member) => member.state === "waiting");
   harness.respond([fauxAssistantMessage("tick handled")]);
-  const parked = await harness.runtime.tickMonitor("mon", TICK_PROMPT);
+  const parked = await harness.runtime.tickMonitor("monitor", TICK_PROMPT);
   assert.equal(parked, true);
-  const prompts = (harness.prompts.get("mon") ?? []).map((entry) => entry.text);
+  const prompts = (harness.prompts.get("monitor") ?? []).map((entry) => entry.text);
   assert.deepEqual(prompts.slice(0, 1), ["watch the swarm"]);
   assert.equal(prompts.length, 2);
   assert.ok(prompts[1]?.startsWith("[tick]"));
-  assert.equal((await row(harness, "mon")).state, "working");
-  await idle(harness, "mon");
-  await awaitRow(harness, "mon", (member) => member.state === "waiting");
+  assert.equal((await row(harness, "monitor")).state, "working");
+  await idle(harness, "monitor");
+  await awaitRow(harness, "monitor", (member) => member.state === "waiting");
 
   const worker = await harness.runtime.tickMonitor("w1", TICK_PROMPT);
   assert.equal(worker, false);
@@ -55,7 +55,7 @@ test("only a live idle monitor takes a synthetic prompt", async (t) => {
   );
 
   await harness.runtime.shutdown(5000);
-  const closed = await harness.runtime.tickMonitor("mon", TICK_PROMPT);
+  const closed = await harness.runtime.tickMonitor("monitor", TICK_PROMPT);
   assert.equal(closed, false);
-  assert.equal((harness.prompts.get("mon") ?? []).length, 2);
+  assert.equal((harness.prompts.get("monitor") ?? []).length, 2);
 });

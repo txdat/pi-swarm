@@ -41,7 +41,6 @@ async function openCapSwarm(maxLiveWorkers?: number): Promise<CapSwarm> {
       spawns.push(input);
       await roster.add({
         name: input.name,
-        role: input.role,
         spawner: input.caller,
         model: input.model,
         channels: input.channels,

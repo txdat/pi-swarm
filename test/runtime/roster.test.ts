@@ -20,7 +20,7 @@ test("the roster's other fields round-trip and the file carries no counter", asy
       cleanupPending: false,
       repoRoot: "/repo",
     };
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator" });
+    await store.add({ name: "w1", spawner: "coordinator" });
     await store.update("w1", {
       state: "waiting",
       model: "openai/gpt-5",
@@ -229,7 +229,7 @@ test("the coordinator row is seeded persisted and is immutable", async () => {
       parkedOn: null,
     });
 
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator" });
+    await store.add({ name: "w1", spawner: "coordinator" });
     await store.setTitle("T");
     const persisted = await readRoster(fixture.rosterFile);
     assert.deepEqual(
@@ -241,10 +241,7 @@ test("the coordinator row is seeded persisted and is immutable", async () => {
 
     await assert.rejects(store.update("coordinator", { state: "killed" }), SwarmError);
     await assert.rejects(store.remove("coordinator"), SwarmError);
-    await assert.rejects(
-      store.add({ name: "coordinator", role: "worker", spawner: "coordinator" }),
-      SwarmError,
-    );
+    await assert.rejects(store.add({ name: "coordinator", spawner: "coordinator" }), SwarmError);
     assert.deepEqual(await readFile(fixture.rosterFile), before);
 
     const reopened = await RosterStore.open({
@@ -261,11 +258,10 @@ test("add derives depth and defaults and remove drops a helper", async () => {
   const fixture = await createSwarmFixture();
   try {
     const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator", model: "openai/gpt-5" });
-    await store.add({ name: "h1", role: "worker", spawner: "w1" });
+    await store.add({ name: "w1", spawner: "coordinator", model: "openai/gpt-5" });
+    await store.add({ name: "h1", spawner: "w1" });
     await store.add({
       name: "w2",
-      role: "worker",
       spawner: "coordinator",
       channels: ["main", "ops"],
     });
@@ -285,19 +281,10 @@ test("add derives depth and defaults and remove drops a helper", async () => {
     assert.equal(store.get("h1")?.depth, 2);
     assert.deepEqual(store.get("w2")?.channels, ["main", "ops"]);
 
-    await assert.rejects(
-      store.add({ name: "w1", role: "worker", spawner: "coordinator" }),
-      SwarmError,
-    );
-    await assert.rejects(
-      store.add({ name: "all", role: "worker", spawner: "coordinator" }),
-      SwarmError,
-    );
-    await assert.rejects(
-      store.add({ name: "w3", role: "coordinator", spawner: "coordinator" }),
-      SwarmError,
-    );
-    await assert.rejects(store.add({ name: "w3", role: "worker", spawner: "ghost" }), SwarmError);
+    await assert.rejects(store.add({ name: "w1", spawner: "coordinator" }), SwarmError);
+    await assert.rejects(store.add({ name: "all", spawner: "coordinator" }), SwarmError);
+    await assert.rejects(store.add({ name: "coordinator", spawner: "coordinator" }), SwarmError);
+    await assert.rejects(store.add({ name: "monitor", spawner: "ghost" }), SwarmError);
     assert.equal(store.members().length, 4);
 
     await store.remove("h1");

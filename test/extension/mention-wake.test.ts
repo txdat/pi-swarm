@@ -454,39 +454,38 @@ test("a mention wakes a monitor that ended its tick without parking", async (t) 
   const instance = await harness.start();
   await instance.call("swarm", {
     action: "add",
-    name: "mon",
+    name: "monitor",
     brief: "watch the swarm",
-    role: "monitor",
     model: harness.modelRef,
   });
-  await harness.sessionFor("mon").waitForIdle();
+  await harness.sessionFor("monitor").waitForIdle();
 
-  const idle = await idleRow(instance, "mon");
+  const idle = await idleRow(instance, "monitor");
   assert.equal(idle.readSeq, 0);
-  assert.deepEqual(promptsFor(harness, "mon"), ["watch the swarm"]);
+  assert.deepEqual(promptsFor(harness, "monitor"), ["watch the swarm"]);
 
   harness.respond([fauxAssistantMessage("watching")]);
-  const receipt = await post(instance, "@mon resume the watch");
+  const receipt = await post(instance, "@monitor resume the watch");
 
   assert.deepEqual(receipt.warnings, []);
   await waitFor(
-    () => promptsFor(harness, "mon").length,
+    () => promptsFor(harness, "monitor").length,
     (count) => count === 2,
     "the wake prompt of the idle monitor",
   );
-  assert.deepEqual(promptsFor(harness, "mon"), [
+  assert.deepEqual(promptsFor(harness, "monitor"), [
     "watch the swarm",
-    "#2 coordinator in main: @mon resume the watch",
+    "#2 coordinator in main: @monitor resume the watch",
   ]);
-  await harness.sessionFor("mon").waitForIdle();
+  await harness.sessionFor("monitor").waitForIdle();
 
   const row = await waitFor(
-    () => boardRow(instance, "mon"),
+    () => boardRow(instance, "monitor"),
     (entry) => entry.state === "waiting" && entry.readSeq >= 2,
     "the delivered row of the woken monitor",
   );
   assert.equal(row.parkedOn, null);
-  assert.equal(promptsFor(harness, "mon").length, 2);
+  assert.equal(promptsFor(harness, "monitor").length, 2);
 });
 
 test("a mention the post's channel cannot reach is reported instead of looking successful", async (t) => {

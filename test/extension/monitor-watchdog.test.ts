@@ -52,7 +52,6 @@ test("session shutdown clears the watchdog interval and no later tick prompts th
   await instance.call("swarm", {
     action: "add",
     name: "monitor",
-    role: "monitor",
     brief: "watch the swarm",
     model: harness.modelRef,
   });

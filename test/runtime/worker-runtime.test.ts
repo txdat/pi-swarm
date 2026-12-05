@@ -247,16 +247,16 @@ test("a monitor that parks with mentions_only: false wakes on an unmentioned pos
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
     fauxAssistantMessage("parked for any post"),
   ]);
-  await add(harness, { name: "mon", brief: "watch", role: "monitor" });
-  await idle(harness, "mon");
+  await add(harness, { name: "monitor", brief: "watch" });
+  await idle(harness, "monitor");
 
   const parked = await awaitRow(
     harness,
-    "mon",
+    "monitor",
     (member) => member.state === "waiting" && member.parkedOn === 1,
   );
   assert.equal(parked.parkedOn, 1);
-  const session = harness.sessions.get("mon");
+  const session = harness.sessions.get("monitor");
   assert.ok(session !== undefined);
   assert.deepEqual(transcriptText(session, "toolResult"), [
     '{"status":"parked","since":1,"mentionsOnly":false}',
@@ -267,13 +267,13 @@ test("a monitor that parks with mentions_only: false wakes on an unmentioned pos
   // The hand-over is dispatched after the post returns, so the turn is polled for before it is
   // awaited: `idle` alone resolves while the session has still started nothing.
   await waitFor(
-    () => (harness.prompts.get("mon") ?? []).length,
+    () => (harness.prompts.get("monitor") ?? []).length,
     (count) => count >= 2,
     "the hand-over's prompt",
   );
-  await idle(harness, "mon");
+  await idle(harness, "monitor");
 
-  const dispatched = harness.prompts.get("mon") ?? [];
+  const dispatched = harness.prompts.get("monitor") ?? [];
   assert.equal(dispatched.length, 2);
   assert.match(dispatched[1].text, /^#\d+ coordinator in main: ops note$/);
 });

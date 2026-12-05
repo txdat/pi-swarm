@@ -25,9 +25,9 @@ test("status lists every live member for any known caller", async () => {
       coordinatorModel: "anthropic/claude-sonnet-4",
     });
     await store.setTitle("Swarm A");
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator" });
-    await store.add({ name: "m1", role: "monitor", spawner: "coordinator" });
-    await store.add({ name: "h1", role: "worker", spawner: "w1" });
+    await store.add({ name: "w1", spawner: "coordinator" });
+    await store.add({ name: "monitor", spawner: "coordinator" });
+    await store.add({ name: "h1", spawner: "w1" });
     await store.update("w1", {
       state: "waiting",
       model: "openai/gpt-5",
@@ -68,7 +68,7 @@ test("status lists every live member for any known caller", async () => {
         lastPostTs: "2025-01-01T00:00:00.000Z",
       },
       {
-        name: "m1",
+        name: "monitor",
         role: "monitor",
         state: "spawning",
         model: null,
@@ -93,7 +93,7 @@ test("status lists every live member for any known caller", async () => {
     });
     const expected: SwarmStatus = { title: "Swarm A", killedCount: 1, members: rows };
 
-    for (const caller of ["coordinator", "w1", "m1"]) {
+    for (const caller of ["coordinator", "w1", "monitor"]) {
       assert.deepEqual(await orchestrator.status(caller), expected, `status(${caller})`);
     }
     await assert.rejects(
@@ -310,8 +310,8 @@ test("only the coordinator sets a non-empty title", async () => {
   try {
     const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
     await store.setTitle("Old");
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator" });
-    await store.add({ name: "m1", role: "monitor", spawner: "coordinator" });
+    await store.add({ name: "w1", spawner: "coordinator" });
+    await store.add({ name: "monitor", spawner: "coordinator" });
     const before = await readFile(fixture.rosterFile);
     const orchestrator = await SwarmOrchestrator.open({
       swarmDir: fixture.swarmDir,
@@ -320,7 +320,7 @@ test("only the coordinator sets a non-empty title", async () => {
 
     for (const [caller, title] of [
       ["w1", "New"],
-      ["m1", "New"],
+      ["monitor", "New"],
     ] as const) {
       await assert.rejects(orchestrator.title(caller, title), SwarmError);
     }
@@ -347,7 +347,7 @@ test("a rejected request changes no roster state", async () => {
   try {
     const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
     await store.setTitle("Keep");
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator" });
+    await store.add({ name: "w1", spawner: "coordinator" });
     await store.update("w1", { state: "waiting", model: "openai/gpt-5" });
     const before = await readFile(fixture.rosterFile);
     const rows = store.members();
@@ -361,8 +361,8 @@ test("a rejected request changes no roster state", async () => {
       () => orchestrator.title("coordinator", "  "),
       () => orchestrator.status("ghost"),
       () => orchestrator.models("ghost"),
-      () => store.add({ name: "coordinator", role: "worker", spawner: "coordinator" }),
-      () => store.add({ name: "w2", role: "coordinator", spawner: "coordinator" }),
+      () => store.add({ name: "coordinator", spawner: "coordinator" }),
+      () => store.add({ name: "coordinator-2", spawner: "coordinator" }),
       () => store.update("w1", { parkedOn: -1 }),
       () => store.update("w1", { state: "bogus" as unknown as RosterPatch["state"] }),
       () => store.remove("ghost"),

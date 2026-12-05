@@ -55,9 +55,9 @@ test("a worker idle past the timeout is suspended and keeps its session file", a
   ]);
   // The monitor goes first, so its brief is seq 1 and the worker's own brief is the newest post of
   // the swarm — which is what makes the park the suspension arms (seq 2) independent of timing.
-  await addWorker(suspended, { name: "mon", role: "monitor", brief: "watch the swarm" });
-  await idle(suspended, "mon");
-  await awaitRow(suspended, "mon", (member) => member.state === "waiting");
+  await addWorker(suspended, { name: "monitor", brief: "watch the swarm" });
+  await idle(suspended, "monitor");
+  await awaitRow(suspended, "monitor", (member) => member.state === "waiting");
   await addWorker(suspended, { name: "w1", brief: "work" });
   await idle(suspended, "w1");
   await awaitRow(suspended, "w1", (member) => member.state === "waiting");
@@ -81,7 +81,7 @@ test("a worker idle past the timeout is suspended and keeps its session file", a
   assert.deepEqual(stoppedRow.workspaceRecord, liveRow.workspaceRecord);
   assert.equal(stoppedRow.workspaceRecord?.path, suspended.repo);
   assert.equal(suspended.runtime.isLive("w1"), false);
-  assert.deepEqual(suspended.sessionCreations, ["mon", "w1"]);
+  assert.deepEqual(suspended.sessionCreations, ["monitor", "w1"]);
 
   const parked = boardRow(suspended, "w1");
   assert.equal(parked.parkedOn, 2);
@@ -90,16 +90,16 @@ test("a worker idle past the timeout is suspended and keeps its session file", a
   assert.equal(posts.length, 2);
   assert.deepEqual(
     posts.map((post) => post.mentions),
-    [["mon"], ["w1"]],
+    [["monitor"], ["w1"]],
   );
 
   // Five times the configured timeout: the monitor's own deadline has long passed by now.
   await sleep(100);
-  assert.equal((await row(suspended, "mon")).state, "waiting");
-  assert.equal(suspended.runtime.isLive("mon"), true);
-  assert.equal(await suspended.runtime.tickMonitor("mon", "[tick] check the board"), true);
-  assert.equal(suspended.prompts.get("mon")?.at(-1)?.text, "[tick] check the board");
-  assert.deepEqual(suspended.sessionCreations, ["mon", "w1"]);
+  assert.equal((await row(suspended, "monitor")).state, "waiting");
+  assert.equal(suspended.runtime.isLive("monitor"), true);
+  assert.equal(await suspended.runtime.tickMonitor("monitor", "[tick] check the board"), true);
+  assert.equal(suspended.prompts.get("monitor")?.at(-1)?.text, "[tick] check the board");
+  assert.deepEqual(suspended.sessionCreations, ["monitor", "w1"]);
   assert.equal((await row(suspended, "coordinator")).state, "working");
   assert.equal(suspended.sessions.has("coordinator"), false);
 
