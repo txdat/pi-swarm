@@ -1,5 +1,6 @@
 import { stat } from "node:fs/promises";
-import type { MemberCounters, MemberRole } from "../board/board-store.ts";
+import type { MemberRole } from "../board/board-store.ts";
+import { memberTable, NO_BOARD_STATE, type RosterRow } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { SwarmError } from "./errors.ts";
@@ -68,11 +69,12 @@ export interface SwarmOrchestratorOptions {
   maxLiveWorkers?: number;
   coordinatorModel?: string | null;
   /**
-   * Each member's two board counters, read from the store that owns them. A status row reports them
-   * from here instead of the roster, so the two tables a coordinator reads cannot disagree; an
-   * orchestrator built without a board omits it and both counters report 0.
+   * The one status table this orchestrator reports, read from the store that owns each member's park
+   * and counters. `status()` answers with it verbatim, so `swarm({ action: "status" })` and
+   * `read_board({ status: true })` are one row rather than two assemblies of the same fields; an
+   * orchestrator built without a board omits it and reports the no-board state instead.
    */
-  counters?(name: string): MemberCounters;
+  memberTable?(): { members: RosterRow[]; killedCount: number };
   /**
    * The host session's own file, which `add` forks from when the source is the coordinator. The
    * roster never holds it, so a host that does not attach its session cannot fork it.
@@ -85,18 +87,11 @@ export interface SwarmOrchestratorOptions {
   setCoordinatorModel?(ref: string): Promise<boolean>;
 }
 
-export interface SwarmStatusRow {
-  name: string;
-  role: MemberRole;
-  state: RosterState;
-  model: string | null;
-  channels: string[];
-  spawner: string | null;
-  depth: number;
-  parkedOn: number | null;
-  readSeq: number;
-  lastPostSeq: number;
-}
+/**
+ * One status row. It is the board's own row type, not a shape that mirrors it: the two tables a
+ * coordinator reads report the same row, so neither can carry a field the other does not.
+ */
+export type SwarmStatusRow = RosterRow;
 
 export interface SwarmStatus {
   title: string | null;
@@ -373,37 +368,12 @@ export class SwarmOrchestrator {
 
   async status(caller: string): Promise<SwarmStatus> {
     this.#decide({ action: "status", caller: this.#actor(caller) });
-    return {
-      title: this.roster.title,
-      // The field names mirror the board's roster row so the TUI and the tool handler read one
-      // vocabulary; session files and workspace paths stay out of a status result.
-      members: this.roster
-        .members()
-        // A killed member leaves the table and is only counted, the rule `read_board({ status: true })`
-        // already applies, so the two tables a coordinator reads cannot disagree. The roster keeps
-        // the row itself, which is what a by-name action and a killed mention still resolve.
-        .filter((member) => member.state !== "killed")
-        .map((member) => {
-          // The two counters come from the board, their only owner: the roster no longer holds a
-          // copy a restart could make disagree with it, and both fields stay in the result. An
-          // orchestrator built without a board reports 0 for both, as the board's own table reports
-          // for a member it holds no line for.
-          const counters = this.options.counters?.(member.name);
-          return {
-            name: member.name,
-            role: member.role,
-            state: member.state,
-            model: member.model,
-            channels: [...member.channels],
-            spawner: member.spawner,
-            depth: member.depth,
-            parkedOn: member.parkedOn,
-            readSeq: counters?.readSeq ?? 0,
-            lastPostSeq: counters?.lastPostSeq ?? 0,
-          };
-        }),
-      killedCount: this.roster.killedCount(),
-    };
+    // The board's table, verbatim: no field is assembled here, so the row `swarm({ action:
+    // "status" })` reports cannot disagree with the one `read_board({ status: true })` reports. A
+    // killed member is absent from both tables and only counted, which is the projection's rule.
+    const table =
+      this.options.memberTable?.() ?? memberTable(this.roster.members(), () => NO_BOARD_STATE);
+    return { title: this.roster.title, members: table.members, killedCount: table.killedCount };
   }
 
   async models(caller: string, options?: { all?: boolean }): Promise<SwarmModels> {
