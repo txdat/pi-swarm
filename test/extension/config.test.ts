@@ -82,6 +82,40 @@ test("a host setting overrides the user file and a missing file keeps the defaul
   });
 });
 
+test("an idle timeout is read as a non-negative integer and 0 means never", async (t) => {
+  const duration = await agentDirWith(JSON.stringify({ maxLiveWorkers: 2, idleTimeoutMs: 250 }));
+  t.after(duration.cleanup);
+  const off = await agentDirWith(JSON.stringify({ idleTimeoutMs: 0 }));
+  t.after(off.cleanup);
+  const negative = await agentDirWith(JSON.stringify({ maxLiveWorkers: 2, idleTimeoutMs: -5 }));
+  t.after(negative.cleanup);
+  const text = await agentDirWith(JSON.stringify({ idleTimeoutMs: "250" }));
+  t.after(text.cleanup);
+
+  const loaded = await loadUserSettings(duration.dir);
+  assert.deepEqual(loaded.warnings, []);
+  assert.deepEqual(loaded.settings, { maxLiveWorkers: 2, idleTimeoutMs: 250 });
+  assert.deepEqual(resolveSettings({}, loaded.settings), {
+    maxLiveWorkers: 2,
+    idleTimeoutMs: 250,
+  });
+  // The host's own value wins, so it can force `never` over a file that sets a duration.
+  assert.deepEqual(resolveSettings({ idleTimeoutMs: 0 }, loaded.settings), {
+    maxLiveWorkers: 2,
+    idleTimeoutMs: 0,
+  });
+
+  const disabled = await loadUserSettings(off.dir);
+  assert.deepEqual(disabled, { settings: { idleTimeoutMs: 0 }, warnings: [] });
+  assert.deepEqual(resolveSettings({}, disabled.settings), { idleTimeoutMs: 0 });
+
+  const rejected = 'pi-swarm.json: ignoring "idleTimeoutMs": expected a non-negative integer';
+  const belowZero = await loadUserSettings(negative.dir);
+  assert.deepEqual(belowZero, { settings: { maxLiveWorkers: 2 }, warnings: [rejected] });
+  const quoted = await loadUserSettings(text.dir);
+  assert.deepEqual(quoted, { settings: {}, warnings: [rejected] });
+});
+
 test("a malformed file is reported once and leaves every setting at its default", async (t) => {
   const dir = await agentDirWith('{ "maxLiveWorkers": 4');
   t.after(dir.cleanup);
