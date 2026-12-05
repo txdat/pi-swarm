@@ -48,6 +48,8 @@ interface CacheHarness {
   sessionOptions: Map<string, CreateAgentSessionOptions>;
   /** The sessions the real SDK created, by worker name. */
   sessions: Map<string, AgentSession>;
+  /** Every session creation the runtime asked for, in order, so a reopen is told from a spawn. */
+  creations: string[];
   /** One `cwd|agentDir` key per base loader the seam built, in creation order. */
   loads: string[];
   /** One `cwd|agentDir` key per reload the runtime ran on a base loader. */
@@ -106,6 +108,7 @@ async function createCacheHarness(
   const roster = await RosterStore.open({ swarmDir, coordinatorModel: MODEL });
   const sessionOptions = new Map<string, CreateAgentSessionOptions>();
   const sessions = new Map<string, AgentSession>();
+  const creations: string[] = [];
   let runtime: WorkerRuntime | undefined;
   const board = await BoardStore.open({
     swarmDir,
@@ -125,6 +128,7 @@ async function createCacheHarness(
   const recordSession = async (request: SessionRequest): Promise<CreateAgentSessionResult> => {
     sessionOptions.set(request.name, request.options);
     const result = await createAgentSession(request.options);
+    creations.push(request.name);
     sessions.set(request.name, result.session);
     return result;
   };
@@ -152,6 +156,7 @@ async function createCacheHarness(
     runtime,
     sessionOptions,
     sessions,
+    creations,
     loads,
     reloads,
     respond: (text = "acknowledged") => faux.appendResponses([fauxAssistantMessage(text)]),
@@ -294,6 +299,27 @@ test("a worker that loads extensions keeps its own base loader", async (t) => {
   assert.deepEqual(second.getAppendSystemPrompt(), [roleBlock("w2", "inherit", harness.repo)]);
 });
 
+test("a worker loading only an allowlisted extension keeps its own base loader", async (t) => {
+  // An allowlist is not "no extensions": it names live instances, so nothing may be shared.
+  const only = await mkdtemp(path.join(tmpdir(), "pi-swarm-cache-ext-"));
+  t.after(() => rm(only, { recursive: true, force: true }));
+  const extension = path.join(only, "extension.mjs");
+  await writeFile(extension, "export default function activate() {}\n");
+  const harness = await createCacheHarness({ workerExtensions: [extension] });
+  t.after(harness.cleanup);
+
+  await spawnWorker(harness, "w1");
+  await spawnWorker(harness, "w2");
+
+  const key = `${harness.repo}|${harness.agentDir}`;
+  assert.deepEqual(harness.loads, [key, key]);
+  const first = loaderOf(harness, "w1");
+  const second = loaderOf(harness, "w2");
+  assert.equal(first.getExtensions().extensions.length, 1);
+  assert.equal(second.getExtensions().extensions.length, 1);
+  assert.notEqual(first.getExtensions(), second.getExtensions());
+});
+
 test("a reopened member reuses the base its swarm already loaded", async (t) => {
   const harness = await createCacheHarness({ idleTimeoutMs: 20 });
   t.after(harness.cleanup);
@@ -321,7 +347,7 @@ test("a reopened member reuses the base its swarm already loaded", async (t) => 
   const key = `${harness.repo}|${harness.agentDir}`;
   assert.deepEqual(harness.loads, [key]);
   assert.deepEqual(harness.reloads, [key]);
-  assert.equal(harness.sessions.size, 2);
+  assert.deepEqual(harness.creations, ["w1", "w1"]);
   const reopened = loaderOf(harness, "w1");
   assert.notEqual(reopened, firstLoader);
   assert.equal(reopened.getAgentsFiles().agentsFiles, firstLoader.getAgentsFiles().agentsFiles);
@@ -344,6 +370,52 @@ test("disposing the runtime clears the cache a later spawn loads again", async (
     loaderOf(harness, "w1").getAgentsFiles().agentsFiles,
     loaderOf(harness, "w2").getAgentsFiles().agentsFiles,
   );
+});
+
+test("the cache loads a key once, drops it on clear, and retries a failed load", async (t) => {
+  // The cache is this change's own export, so it is loaded here rather than at the top of the file:
+  // the reuse tests above fail on their assertions at a revision that has no cache yet.
+  const { ResourceLoaderCache } = await import("../../src/runtime/worker-session.ts");
+  const root = await mkdtemp(path.join(tmpdir(), "pi-swarm-cache-unit-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const other = path.join(root, "other");
+  const cache = new ResourceLoaderCache();
+  const built: string[] = [];
+  const build = (cwd: string): ResourceLoader => {
+    built.push(cwd);
+    return new DefaultResourceLoader({ cwd, agentDir: root });
+  };
+  const loader = async (cwd: string) => build(cwd);
+
+  // A second ask for a key reuses the loader, and two asks at once share the one scan in flight.
+  const [first, second] = await Promise.all([
+    cache.acquire(root, root, loader.bind(null, root)),
+    cache.acquire(root, root, loader.bind(null, root)),
+  ]);
+  assert.equal(first, second);
+  assert.deepEqual(built, [root]);
+  assert.equal(await cache.acquire(root, root, loader.bind(null, root)), first);
+  assert.deepEqual(built, [root]);
+
+  // A different `(cwd, agentDir)` is a different discovery result.
+  await cache.acquire(other, root, loader.bind(null, other));
+  assert.deepEqual(built, [root, other]);
+
+  // `shutdown()` clears through here, so a worker after a teardown loads again.
+  cache.clear();
+  const afterClear = await cache.acquire(root, root, loader.bind(null, root));
+  assert.notEqual(afterClear, first);
+  assert.deepEqual(built, [root, other, root]);
+
+  // A load that fails leaves no entry behind: the next worker retries instead of inheriting it.
+  await assert.rejects(
+    cache.acquire(other, root, async () => {
+      throw new Error("the disk went away");
+    }),
+    /the disk went away/,
+  );
+  await cache.acquire(other, root, loader.bind(null, other));
+  assert.deepEqual(built, [root, other, root, other]);
 });
 
 /** Poll for an asynchronous effect a turn's settle writes after the session reports itself idle. */

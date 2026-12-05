@@ -220,6 +220,48 @@ class WorkerResourceLoader implements ResourceLoader {
   }
 }
 
+/**
+ * The static discovery results one swarm reuses across the workers that share a `(cwd, agentDir)`:
+ * one base loader per key, loaded once and reloaded never, so a batch of `inherit` workers scans the
+ * disk once instead of once per worker. It lives in one `WorkerRuntime`, which is one `SwarmSession`'s:
+ * Pi's `/reload` emits `session_shutdown` and then `session_start` (`src/extension/index.ts`), and
+ * `session_start` opens a new `SwarmSession` with a new runtime, so a reload starts from an empty
+ * cache instead of serving the scan it meant to redo. `dispose()` and `shutdown()` clear it too, for
+ * the teardown no reopen follows.
+ */
+export class ResourceLoaderCache {
+  readonly #loaders = new Map<string, Promise<ResourceLoader>>();
+
+  /**
+   * The base loader for one `(cwd, agentDir)`, loading it on the first ask and reusing it after. A
+   * load in flight is the entry, so two workers spawned together share one scan instead of racing
+   * two; a failed load drops its entry, so the next worker retries instead of inheriting the failure.
+   */
+  acquire(
+    cwd: string,
+    agentDir: string,
+    load: () => Promise<ResourceLoader>,
+  ): Promise<ResourceLoader> {
+    const key = `${cwd}\u0000${agentDir}`;
+    const cached = this.#loaders.get(key);
+    if (cached !== undefined) return cached;
+    const loading = Promise.resolve()
+      .then(load)
+      .catch((error: unknown) => {
+        // Only the entry this call created is dropped: a later load may already own the key.
+        if (this.#loaders.get(key) === loading) this.#loaders.delete(key);
+        throw error;
+      });
+    this.#loaders.set(key, loading);
+    return loading;
+  }
+
+  /** Forget every base loader, so the next worker discovers the disk again. */
+  clear(): void {
+    this.#loaders.clear();
+  }
+}
+
 /** The runtime-wide settings every worker session this swarm opens shares. */
 export interface WorkerSessionConfig {
   agentDir: string;
@@ -238,6 +280,11 @@ export interface WorkerSessionConfig {
   createSession?: SessionFactory;
   /** Builds one base loader; the default is the real `DefaultResourceLoader`. */
   createBaseLoader?: BaseResourceLoaderFactory;
+  /**
+   * Where a worker whose extensions are disabled reuses the scan its `(cwd, agentDir)` already paid
+   * for. Absent loads a base per session, which is what a host outside the swarm asks for.
+   */
+  resourceCache?: ResourceLoaderCache;
 }
 
 export interface StartWorkerSessionInput {
@@ -270,6 +317,13 @@ const sessionManagerFor = (sessionDir: string, input: StartWorkerSessionInput): 
 /**
  * The loader one worker session runs on. The base loader scans the disk and the wrapper adds the
  * worker's own role block, so the two can be decided separately.
+ *
+ * A worker that loads no extensions reuses the base its swarm already discovered for the same
+ * `(cwd, agentDir)`; one that loads any gets a base of its own, because a loaded extension's live
+ * instances and their state must never reach a second worker. Sharing is only extended to the scan,
+ * never to what a session builds from it: every session gets its own wrapper and its own
+ * `SettingsManager`, and the shared base keeps the settings of the call that loaded it, which is all
+ * a scan reads.
  */
 const resourceLoaderFor = async (
   config: WorkerSessionConfig,
@@ -278,14 +332,34 @@ const resourceLoaderFor = async (
   extensionOptions: WorkerExtensionLoaderOptions,
 ): Promise<ResourceLoader> => {
   const create = config.createBaseLoader ?? defaultBaseResourceLoader;
-  const base = create({
+  const role = workerSystemPrompt(input.worker);
+  // Only a worker that loads no extension at all shares a base: `"none"` and `[]` load nothing,
+  // while an allowlist keeps `noExtensions` set to skip discovery and names the files it loads —
+  // those live instances are exactly what no second worker may see.
+  const sharesDiscovery =
+    extensionOptions.noExtensions && extensionOptions.additionalExtensionPaths === undefined;
+  if (sharesDiscovery && config.resourceCache !== undefined) {
+    const base = await config.resourceCache.acquire(input.cwd, config.agentDir, async () => {
+      const loader = create({
+        cwd: input.cwd,
+        agentDir: config.agentDir,
+        settingsManager,
+        extensionOptions,
+      });
+      // The key's one load: a reused base is never reloaded, so a second worker scans nothing.
+      await loader.reload();
+      return loader;
+    });
+    return new WorkerResourceLoader(base, role);
+  }
+  const own = create({
     cwd: input.cwd,
     agentDir: config.agentDir,
     settingsManager,
     extensionOptions,
   });
-  await base.reload();
-  return new WorkerResourceLoader(base, workerSystemPrompt(input.worker));
+  await own.reload();
+  return new WorkerResourceLoader(own, role);
 };
 
 const createWorkerSession = async (
