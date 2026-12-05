@@ -226,3 +226,72 @@ test("status reports the timestamp of each member's newest post", async (t) => {
   assert.equal(rosterRow(status, "quiet")?.lastPostSeq, 0);
   assert.equal(rosterRow(status, "quiet")?.lastPostTs, null);
 });
+
+test("a tail read walks back to the newest visible posts instead of scanning the board", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 200; seq++) {
+    await store.postMessage({ member: "coordinator", text: `p${seq}` });
+  }
+
+  fx.lookups.members = 0;
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 3 })), [198, 199, 200]);
+  // Every post a read examines costs one roster lookup, so a 3-post tail read that examined the
+  // whole 200-post board would report 200.
+  assert.ok(fx.lookups.members <= 3, `a 3-post tail read examined ${fx.lookups.members} posts`);
+});
+
+test("a recent tail with hidden channel posts still returns limit visible posts, newest first", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 200; seq++) {
+    await store.postMessage({
+      member: "coordinator",
+      text: `p${seq}`,
+      channel: seq % 2 === 1 ? "ops" : "main",
+    });
+  }
+
+  // The newest four visible posts sit behind three the member may not see, so the walk stops
+  // after seven posts; a full scan would report all 200.
+  fx.lookups.members = 0;
+  assert.deepEqual(
+    store.recentPosts("w", 4).map((post) => post.seq),
+    [194, 196, 198, 200],
+  );
+  assert.ok(fx.lookups.members <= 8, `recentPosts examined ${fx.lookups.members} posts`);
+
+  fx.lookups.members = 0;
+  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 4 })), [194, 196, 198, 200]);
+  assert.ok(fx.lookups.members <= 8, `a tail read examined ${fx.lookups.members} posts`);
+});
+
+test("a since window that starts mid-board returns the visible posts after it", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 200; seq++) {
+    await store.postMessage({
+      member: "coordinator",
+      text: `p${seq}`,
+      channel: seq % 2 === 1 ? "ops" : "main",
+    });
+  }
+
+  // The window opens at the first post after `since`, so only the ten posts after it are examined.
+  fx.lookups.members = 0;
+  assert.deepEqual(
+    postSeqs(store.readBoard({ member: "w", since: 190, limit: 3 })),
+    [192, 194, 196],
+  );
+  assert.ok(fx.lookups.members <= 10, `a since read examined ${fx.lookups.members} posts`);
+
+  fx.lookups.members = 0;
+  assert.deepEqual(
+    postSeqs(store.readBoard({ member: "w", since: 190 })),
+    [192, 194, 196, 198, 200],
+  );
+  assert.ok(fx.lookups.members <= 10, `a since tail read examined ${fx.lookups.members} posts`);
+});

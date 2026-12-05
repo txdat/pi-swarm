@@ -22,6 +22,11 @@ export interface BoardFixture {
   boardFile: string;
   members: BoardMember[];
   wakes: WakeCall[];
+  /**
+   * Roster lookups the store made since a test reset this to zero. A read consults the provider once
+   * per post it examines, so the count is how much of the board a query walked.
+   */
+  lookups: { members: number };
   open: (overrides?: Partial<BoardStoreOptions>) => Promise<BoardStore>;
   cleanup: () => Promise<void>;
 }
@@ -48,15 +53,20 @@ export async function createBoardFixture(
   const boardFile = path.join(swarmDir, "board.jsonl");
   const members = options.members ?? [coordinator()];
   const wakes: WakeCall[] = [];
+  const lookups = { members: 0 };
   return {
     swarmDir,
     boardFile,
     members,
     wakes,
+    lookups,
     open: (overrides: Partial<BoardStoreOptions> = {}) =>
       BoardStore.open({
         swarmDir,
-        members: () => members,
+        members: () => {
+          lookups.members += 1;
+          return members;
+        },
         onWake: (wakeMember, posts) =>
           wakes.push({ member: wakeMember, posts, at: performance.now() }),
         ...overrides,

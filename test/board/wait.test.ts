@@ -146,3 +146,58 @@ test("close removes every subscription", async (t) => {
   assert.equal(statusOf(after, "carol")?.parkedOn, null);
   assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator" })), []);
 });
+
+test("a wait from a since point inside the board reads only the posts after it", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 195; seq++) {
+    await store.postMessage({ member: "coordinator", text: `p${seq}` });
+  }
+  await store.postMessage({ member: "coordinator", text: "@bob ready" });
+  await store.postMessage({ member: "coordinator", text: "plain" });
+  await store.postMessage({ member: "coordinator", text: "@all broadcast" });
+  await store.postMessage({ member: "coordinator", text: "@bob again" });
+  await store.postMessage({ member: "coordinator", text: "@bob hidden", channel: "ops" });
+
+  // A scan from the first post consults the since point once per post; locating the first post
+  // after it consults it a bounded number of times however long the board is.
+  let sinceReads = 0;
+  const mentioned = store.wait({
+    member: "bob",
+    get since(): number {
+      sinceReads += 1;
+      return 195;
+    },
+  });
+  assert.ok(sinceReads <= 4, `a wait consulted its since point ${sinceReads} times`);
+  assert.equal(mentioned.status, "unread");
+  assert.deepEqual(
+    mentioned.status === "unread" ? mentioned.posts.map((post) => post.seq) : [],
+    [196, 198, 199],
+  );
+  assert.ok(
+    mentioned.status === "unread" && mentioned.posts.every((post) => post.seq > 195),
+    "a wait returned a post at or before its since point",
+  );
+
+  sinceReads = 0;
+  const anything = store.wait({
+    member: "bob",
+    get since(): number {
+      sinceReads += 1;
+      return 195;
+    },
+    mentionsOnly: false,
+  });
+  assert.ok(sinceReads <= 4, `a wait consulted its since point ${sinceReads} times`);
+  assert.equal(anything.status, "unread");
+  assert.deepEqual(
+    anything.status === "unread" ? anything.posts.map((post) => post.seq) : [],
+    [196, 197, 198, 199],
+  );
+  assert.ok(
+    anything.status === "unread" && anything.posts.every((post) => post.seq > 195),
+    "a wait returned a post at or before its since point",
+  );
+});
