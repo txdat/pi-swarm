@@ -265,6 +265,31 @@ test("a truncated board line is backed up, reported, and ignored", async (t) => 
   assert.ok(instance.activeTools().includes("read_board"));
 });
 
+test("an out-of-order board is backed up, reported, and replaced by an empty board", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    member("w1"),
+  ]);
+  const boardFile = path.join(harness.swarmDir, "board.jsonl");
+  // Both lines are well-formed JSON with a numeric seq; only the order is one this store never
+  // writes, so the store must refuse the file rather than read a wrong window from it.
+  const contents = `${boardLine({ seq: 2, member: "coordinator", channel: "main", text: "second" })}\n${boardLine({ seq: 1, member: "w1", channel: "main", text: "first" })}\n`;
+  await writeFile(boardFile, contents);
+
+  const instance = await harness.start({ mode: "tui" });
+
+  assert.equal(await readFile(`${boardFile}.bak`, "utf8"), contents);
+  await assert.rejects(() => stat(boardFile));
+  const posts = toolResult<{ posts: unknown[] }>(await instance.call("read_board", {}));
+  assert.deepEqual(posts.posts, []);
+  assert.equal(instance.uiCalls.notify.length, 1);
+  assert.match(instance.uiCalls.notify[0][0], /board\.jsonl/);
+  assert.match(instance.uiCalls.notify[0][0], /ascend/i);
+  assert.ok(instance.activeTools().includes("read_board"));
+});
+
 test("shutdown disposes workers, persists stopped, clears TUI state, and is idempotent", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
