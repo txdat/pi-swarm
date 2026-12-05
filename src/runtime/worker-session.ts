@@ -116,8 +116,15 @@ export interface WorkerExtensionLoaderOptions {
 export const workerExtensionLoaderOptions = (
   workerExtensions: WorkerExtensions | undefined,
 ): WorkerExtensionLoaderOptions => {
-  void workerExtensions;
-  throw new Error("workerExtensionLoaderOptions is not implemented");
+  // An empty allowlist is a deliberate "no extension": it must not fall back to discovery.
+  if (workerExtensions === undefined || workerExtensions === "load") {
+    return { noExtensions: false };
+  }
+  if (workerExtensions === "none" || workerExtensions.length === 0) {
+    return { noExtensions: true };
+  }
+  // The loader keeps only these paths once `noExtensions` skips host-wide discovery.
+  return { noExtensions: true, additionalExtensionPaths: [...workerExtensions] };
 };
 
 /** The runtime-wide settings every worker session this swarm opens shares. */
@@ -129,9 +136,10 @@ export interface WorkerSessionConfig {
   thinkingLevel?: ThinkingLevel;
   /**
    * `"load"` loads the host's other extensions in a worker session and relies on the spawn guard to
-   * exclude `pi-swarm`; `"none"` passes `noExtensions: true` and loads none of them.
+   * exclude `pi-swarm`; `"none"` loads none of them; an array of paths loads exactly those files and
+   * skips host-wide discovery, which keeps a globally registered control plane out of every worker.
    */
-  workerExtensions?: "load" | "none";
+  workerExtensions?: WorkerExtensions;
   customTools?: WorkerToolFactory;
   /** Creates the session; the default calls the real `createAgentSession`. */
   createSession?: SessionFactory;
@@ -174,7 +182,7 @@ const createWorkerSession = async (
     cwd: input.cwd,
     agentDir: config.agentDir,
     settingsManager,
-    noExtensions: config.workerExtensions === "none",
+    ...workerExtensionLoaderOptions(config.workerExtensions),
     appendSystemPromptOverride: (base) => [...base, workerSystemPrompt(input.worker)],
   });
   const options: CreateAgentSessionOptions = {
