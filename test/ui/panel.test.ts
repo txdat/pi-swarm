@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
+import type { LiveTranscript } from "../../src/runtime/worker-runtime.ts";
 import { POINTER } from "../../src/ui/marks.ts";
-import type { SwarmPanelSource } from "../../src/ui/overview.ts";
+import type { SwarmPanelSource, SwarmTranscript } from "../../src/ui/overview.ts";
 import { SwarmPanel } from "../../src/ui/panel.ts";
-import type { PlanView } from "../../src/ui/plan.ts";
+import { type PlanView, readPlan } from "../../src/ui/plan.ts";
 
 /** A host TUI whose redraws resolve one deferred promise each, so a test awaits the panel's work. */
 const deferredTui = (): {
@@ -102,11 +104,48 @@ interface FakeSource {
   notify: () => void;
 }
 
+/**
+ * A live session the panel reads as one member's transcript. Its `getEntries()` calls are counted,
+ * so a test can tell a tick that re-read the conversation from one that kept the lines it had.
+ */
+interface LiveFixture {
+  entries: LiveTranscript;
+  append: (role: "user" | "assistant", text: string) => void;
+  reads: () => number;
+}
+
+const liveFixture = (): LiveFixture => {
+  const manager = SessionManager.inMemory("/work");
+  let reads = 0;
+  return {
+    entries: {
+      getSessionId: () => manager.getSessionId(),
+      getEntryCount: () => manager.getEntryCount(),
+      getEntries: () => {
+        reads += 1;
+        return manager.getEntries();
+      },
+    },
+    append: (role, text) => {
+      manager.appendMessage(
+        role === "user"
+          ? { role: "user", content: text, timestamp: Date.now() }
+          : fauxAssistantMessage(text),
+      );
+    },
+    reads: () => reads,
+  };
+};
+
 const fakeSource = async (options: {
   members: readonly RosterMember[];
   transcript?: string;
   /** Several messages, when a test needs more than the preview's three-line tail. */
   transcripts?: readonly string[];
+  /** Answers the transcript seam per member instead of the file fixtures above. */
+  transcriptFor?: (name: string) => SwarmTranscript | undefined;
+  /** A real `plan.json`, when a test needs the panel to gate on its `mtimeMs:size`. */
+  planFile?: string;
   plan?: PlanView | null;
 }): Promise<FakeSource> => {
   let posts: readonly BoardPost[] = [post(7, "hello")];
@@ -128,15 +167,18 @@ const fakeSource = async (options: {
     title: () => "Demo",
     members: () => options.members,
     posts: (limit: number) => posts.slice(-limit),
-    plan: async () => {
+    plan: async (): Promise<PlanView | null> => {
       planCalls += 1;
-      return plan;
+      return options.planFile === undefined ? plan : readPlan(options.planFile);
     },
-    transcriptFile: (name: string) => {
+    planFile: options.planFile ?? "/nonexistent/plan.json",
+    transcript: (name: string): SwarmTranscript | undefined => {
       transcriptCalls += 1;
-      return name === "w1" ? transcriptFile : undefined;
+      if (options.transcriptFor !== undefined) return options.transcriptFor(name);
+      return name === "w1" && transcriptFile !== undefined
+        ? { kind: "file", file: transcriptFile }
+        : undefined;
     },
-    planFile: "/nonexistent/plan.json",
     watch: (listener: () => void) => {
       listeners.add(listener);
       return () => {
@@ -163,9 +205,15 @@ const fakeSource = async (options: {
 };
 
 test("a compact refresh skips plan and transcript IO while the overlay reads both", async () => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-"));
+  const planFile = path.join(base, "plan.json");
+  await writeFile(planFile, JSON.stringify({ goal: { title: "G" }, threads: [], tasks: {} }));
+  const live = liveFixture();
+  live.append("user", "hi there");
   const fake = await fakeSource({
     members: [member("coordinator"), member("w1")],
-    transcript: "hi there",
+    transcriptFor: (name) => (name === "w1" ? { kind: "live", entries: live.entries } : undefined),
+    planFile,
   });
   const compactTui = deferredTui();
   const compact = new SwarmPanel(fake.source, {
@@ -610,5 +658,261 @@ test("enter on a member with no session file says so instead of opening an empty
     false,
     lines.join("\n"),
   );
+  panel.dispose();
+});
+
+test("a live member draws from its session in memory without reading a file", async () => {
+  const live = liveFixture();
+  live.append("user", "work");
+  live.append("assistant", "acknowledged");
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w1")],
+    transcriptFor: (name) => (name === "w1" ? { kind: "live", entries: live.entries } : undefined),
+  });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+  });
+  await panel.refresh();
+  const first = [...panel.render(80)];
+  const firstText = first.join("\n");
+  assert.ok(firstText.includes("Preview: w1"), firstText);
+  assert.ok(firstText.includes("  user: work"), firstText);
+  assert.ok(firstText.includes("  assistant: acknowledged"), firstText);
+
+  await panel.refresh();
+  assert.deepEqual([...panel.render(80)], first);
+  assert.equal(live.reads(), 1);
+
+  live.append("user", "more");
+  await panel.refresh();
+  const third = [...panel.render(80)].join("\n");
+  assert.ok(third.includes("  user: more"), third);
+  assert.equal(live.reads(), 2);
+  panel.dispose();
+});
+
+test("plan.json is read only when its mtime and size move", async () => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-plan-"));
+  const planFile = path.join(base, "plan.json");
+  await writeFile(planFile, JSON.stringify({ goal: { title: "First" }, threads: [], tasks: {} }));
+  const fake = await fakeSource({ members: [member("coordinator"), member("w1")], planFile });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+  });
+
+  await panel.refresh();
+  assert.equal(fake.planCalls(), 1);
+  const first = [...panel.render(80)].join("\n");
+  assert.ok(first.includes("Goal: First"), first);
+
+  await panel.refresh();
+  assert.equal(fake.planCalls(), 1);
+  const unchanged = [...panel.render(80)].join("\n");
+  assert.ok(unchanged.includes("Goal: First"), unchanged);
+
+  // A different size is what moves the key, whatever the file's own timestamp resolution is.
+  await writeFile(
+    planFile,
+    JSON.stringify({ goal: { title: "Second", line: "" }, threads: [], tasks: {} }),
+  );
+  await panel.refresh();
+  assert.equal(fake.planCalls(), 2);
+  const moved = [...panel.render(80)].join("\n");
+  assert.ok(moved.includes("Goal: Second"), moved);
+  assert.equal(moved.includes("Goal: First"), false, moved);
+
+  const redrawn = tui.next();
+  panel.handleInput("r");
+  await redrawn;
+  assert.equal(fake.planCalls(), 3);
+  const rewritten = [...panel.render(80)].join("\n");
+  assert.ok(rewritten.includes("Goal: Second"), rewritten);
+
+  await rm(planFile);
+  await panel.refresh();
+  assert.equal(fake.planCalls(), 4);
+  const removed = [...panel.render(80)].join("\n");
+  assert.equal(removed.includes("Goal:"), false, removed);
+  panel.dispose();
+});
+
+test("a member's transcript is its own, and a member without a source says so", async () => {
+  const live = liveFixture();
+  live.append("user", "w1 line");
+  const file = await sessionFileWith("other");
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w1"), member("w2")],
+    transcriptFor: (name) => {
+      if (name === "w1") return { kind: "live", entries: live.entries };
+      if (name === "w2") return { kind: "file", file };
+      return undefined;
+    },
+  });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+  });
+
+  await panel.refresh();
+  const first = [...panel.render(80)].join("\n");
+  assert.ok(first.includes("Preview: w1"), first);
+  assert.ok(first.includes("w1 line"), first);
+
+  panel.selectMember("w2");
+  await panel.refresh();
+  const second = [...panel.render(80)].join("\n");
+  assert.ok(second.includes("Preview: w2"), second);
+  assert.ok(second.includes("other"), second);
+  assert.equal(second.includes("w1 line"), false, second);
+
+  panel.selectMember("coordinator");
+  await panel.refresh();
+  const third = [...panel.render(80)].join("\n");
+  assert.equal(third.includes("Preview:"), false, third);
+
+  panel.handleInput("\r");
+  const noticed = [...panel.render(80)].join("\n");
+  assert.ok(noticed.includes("no transcript for coordinator"), noticed);
+  assert.equal(noticed.includes("Transcript:"), false, noticed);
+  panel.dispose();
+});
+
+test("a member whose session file is missing or holds no message draws an empty transcript", {
+  timeout: 5000,
+}, async () => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-"));
+  const missing = path.join(base, "never-written.jsonl");
+  const headerOnly = path.join(base, "crashed.jsonl");
+  // `SessionManager.create` writes no file until the session holds a message, so a crash between
+  // the header and the first message leaves this one line and nothing else.
+  await writeFile(
+    headerOnly,
+    `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "crashed",
+      timestamp: "2025-01-01T00:00:00.000Z",
+      cwd: "/work",
+    })}\n`,
+  );
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w2"), member("w3")],
+    transcriptFor: (name) => {
+      if (name === "w2") return { kind: "file", file: missing };
+      if (name === "w3") return { kind: "file", file: headerOnly };
+      return undefined;
+    },
+  });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+  });
+
+  await panel.refresh();
+  const missingPreview = [...panel.render(80)].join("\n");
+  assert.equal(missingPreview.includes("Preview:"), false, missingPreview);
+  const openedMissing = tui.next();
+  panel.handleInput("\r");
+  await openedMissing;
+  const missingView = [...panel.render(80)];
+  assert.ok(missingView.includes("Transcript: w2 · 0 messages"), missingView.join("\n"));
+  assert.ok(missingView.includes("  no messages yet"), missingView.join("\n"));
+  assert.equal(
+    missingView.some((line) => line.includes("no transcript for")),
+    false,
+  );
+  assert.equal(
+    missingView.some((line) => line.includes("loading")),
+    false,
+  );
+
+  panel.selectMember("w3");
+  await panel.refresh();
+  const headerPreview = [...panel.render(80)].join("\n");
+  assert.equal(headerPreview.includes("Preview:"), false, headerPreview);
+  const openedHeader = tui.next();
+  panel.handleInput("\r");
+  await openedHeader;
+  const headerView = [...panel.render(80)];
+  assert.ok(headerView.includes("Transcript: w3 · 0 messages"), headerView.join("\n"));
+  assert.ok(headerView.includes("  no messages yet"), headerView.join("\n"));
+  assert.equal(
+    headerView.some((line) => line.includes("no transcript for")),
+    false,
+  );
+  panel.dispose();
+});
+
+test("a replaced live session with the same entry count is read again", async () => {
+  const dead = liveFixture();
+  dead.append("user", "old one");
+  dead.append("user", "old two");
+  const revived = liveFixture();
+  revived.append("user", "new one");
+  revived.append("user", "new two");
+  assert.equal(dead.entries.getEntryCount(), revived.entries.getEntryCount());
+  let current = dead;
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w1")],
+    transcriptFor: (name) =>
+      name === "w1" ? { kind: "live", entries: current.entries } : undefined,
+  });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+  });
+
+  await panel.refresh();
+  const first = [...panel.render(80)].join("\n");
+  assert.ok(first.includes("  user: old two"), first);
+  assert.equal(first.includes("new two"), false, first);
+
+  current = revived;
+  await panel.refresh();
+  const second = [...panel.render(80)].join("\n");
+  assert.ok(second.includes("  user: new two"), second);
+  assert.equal(second.includes("old two"), false, second);
+  assert.equal(revived.reads(), 1);
+  panel.dispose();
+});
+
+test("a refresh over a session file that cannot be read resolves and draws an empty transcript", async () => {
+  // A directory opens read-only and fails on `read`, which is the shape of an unreadable session
+  // file: the overlay must draw the empty transcript it draws for a missing one, not reject a tick
+  // its own `#schedule` discards.
+  const unreadable = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-unreadable-"));
+  const fake = await fakeSource({
+    members: [member("coordinator"), member("w2")],
+    transcriptFor: (name) => (name === "w2" ? { kind: "file", file: unreadable } : undefined),
+  });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui: tui.tui,
+    intervalMs: 2_000_000,
+  });
+
+  await panel.refresh();
+  const overview = [...panel.render(80)].join("\n");
+  assert.equal(overview.includes("Preview:"), false, overview);
+
+  const opened = tui.next();
+  panel.handleInput("\r");
+  await opened;
+  const view = [...panel.render(80)];
+  assert.ok(view.includes("Transcript: w2 · 0 messages"), view.join("\n"));
+  assert.ok(view.includes("  no messages yet"), view.join("\n"));
   panel.dispose();
 });

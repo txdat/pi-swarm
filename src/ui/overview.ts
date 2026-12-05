@@ -1,12 +1,25 @@
+import { type FileHandle, open, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { type FileEntry, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../board/board-store.ts";
 import type { RosterMember } from "../runtime/roster.ts";
+import type { LiveTranscript } from "../runtime/worker-runtime.ts";
 import { POINTER, STATE_MARK, STATE_TOKEN } from "./marks.ts";
 import type { PlanView } from "./plan.ts";
 import { type Paint, PLAIN } from "./style.ts";
+
+/**
+ * Where one member's transcript comes from: its live session, whose entries the runtime already
+ * holds in memory, or the session file a stopped member left behind. A live source carries no path,
+ * so a live member's file cannot be opened at all rather than merely not being opened by
+ * convention; `kind` also gives the two cache-key shapes an unambiguous prefix.
+ */
+export type SwarmTranscript =
+  | { kind: "live"; entries: LiveTranscript }
+  | { kind: "file"; file: string };
 
 /** Everything the panel reads from one swarm; the extension builds it over its bound session. */
 export interface SwarmPanelSource {
@@ -15,7 +28,10 @@ export interface SwarmPanelSource {
   posts(limit: number): readonly BoardPost[];
   /** The `<swarmDir>/plan.json` view; read only where the overview draws it. */
   plan(): Promise<PlanView | null>;
-  transcriptFile(member: string): string | undefined;
+  /** The `plan.json` the cached plan is keyed on; `plan()` stays the reader. */
+  planFile: string;
+  /** Where one member's transcript comes from, or `undefined` when it has none. */
+  transcript(member: string): SwarmTranscript | undefined;
   /**
    * One call per board post and committed roster write. `SwarmPanel` refreshes on each call and
    * unsubscribes by invoking the returned function, so a disposed panel is never redrawn.
@@ -310,7 +326,7 @@ export const renderOverview = (
   if (snapshot.transcript.length > 0) {
     lines.push(`${paint.fg("muted", "Preview:")} ${paint.bold(snapshot.selected ?? "-")}`);
     for (const line of snapshot.transcript.slice(-PREVIEW_LINES)) {
-      // `readTranscript` prefixes the role; painting it keeps the words themselves readable.
+      // The tail reader prefixes the role; painting it keeps the words themselves readable.
       const at = line.indexOf(": ");
       lines.push(
         at < 0 ? `  ${line}` : `  ${paint.fg("dim", line.slice(0, at + 1))} ${line.slice(at + 2)}`,
@@ -340,36 +356,118 @@ const messageText = (content: unknown): string | undefined => {
 };
 
 /**
- * The last `limit` user or assistant messages from a session file, oldest first, as `role: text`.
- * `flat` collapses a message's lines into one, which the compact preview wants and the full
- * transcript view does not.
+ * The cache key of one session file: its path with the `mtimeMs:size` that says whether it moved. A
+ * path that cannot be stat'ed keeps a key of its own, so a missing file is not re-read every tick
+ * and one that appears is still read.
  */
-const readMessages = async (file: string, limit: number, flat: boolean): Promise<string[]> => {
-  if (limit <= 0) return [];
+export const fileKey = async (file: string): Promise<string> => {
   try {
-    const entries = SessionManager.open(file).getEntries();
-    const lines: string[] = [];
-    for (const entry of entries) {
-      if (entry.type !== "message") continue;
-      const message = entry.message;
-      if (message.role !== "user" && message.role !== "assistant") continue;
-      const text = messageText(message.content);
-      if (text === undefined) continue;
-      lines.push(`${message.role}: ${flat ? flatText(text) : text}`);
-    }
-    return lines.slice(-limit);
+    const info = await stat(file);
+    return `file:${file}:${info.mtimeMs}:${info.size}`;
   } catch {
-    return [];
+    return `file:${file}:missing`;
   }
 };
 
-/** The last `limit` messages, each on one line, for the overlay's preview block. */
-export const readTranscript = (file: string, limit = PREVIEW_LINES): Promise<string[]> =>
-  readMessages(file, limit, true);
+/**
+ * The cache key of one transcript: the live session's own id and its entry count, or the file's
+ * key. Naming the session matters as much as the count, because a member whose dead session reached
+ * the same count as its revival holds the same number for a different conversation, and a key of the
+ * count alone would keep drawing the dead session's lines. Both members answer from a field, so the
+ * key costs no copy of the entries the draw itself may then skip.
+ */
+export const transcriptKey = async (transcript: SwarmTranscript): Promise<string> =>
+  transcript.kind === "live"
+    ? `live:${transcript.entries.getSessionId()}:${transcript.entries.getEntryCount()}`
+    : fileKey(transcript.file);
 
-/** The last `limit` messages with their own line breaks, for the full transcript view. */
-export const readTranscriptRaw = (file: string, limit = TRANSCRIPT_MESSAGES): Promise<string[]> =>
-  readMessages(file, limit, false);
+/** One message as a `role: text` line, or `undefined` for one the overlay never draws. */
+const messageLine = (message: AgentMessage, flat: boolean): string | undefined => {
+  if (message.role !== "user" && message.role !== "assistant") return undefined;
+  const text = messageText(message.content);
+  if (text === undefined) return undefined;
+  return `${message.role}: ${flat ? flatText(text) : text}`;
+};
+
+/**
+ * The newest `limit` messages of `entries`, oldest first. The walk starts at the newest entry and
+ * stops as soon as it holds `limit` lines, so a long session costs only the tail it draws.
+ */
+const messagesOf = (entries: readonly FileEntry[], limit: number, flat: boolean): string[] => {
+  const lines: string[] = [];
+  for (let index = entries.length - 1; index >= 0 && lines.length < limit; index -= 1) {
+    const entry = entries[index];
+    if (entry?.type !== "message") continue;
+    const line = messageLine(entry.message, flat);
+    if (line !== undefined) lines.push(line);
+  }
+  return lines.reverse();
+};
+
+/** How much of a session file one tail read takes before it doubles. */
+const TAIL_WINDOW = 64 * 1024;
+
+/**
+ * The whole lines of one window. A window that does not start at the file's first byte cuts the line
+ * it starts in, so that fragment is dropped rather than parsed: it would otherwise turn half a line
+ * (and possibly half a multi-byte character) into a message cut short.
+ */
+const wholeLines = (text: string, atFileStart: boolean): string => {
+  if (atFileStart) return text;
+  const end = text.indexOf("\n");
+  return end < 0 ? "" : text.slice(end + 1);
+};
+
+/**
+ * The newest `limit` messages of a session file, read from its tail: one `read` of the last window,
+ * then the whole lines it holds, parsed by the same parser the session writer's format already has.
+ * A window holding fewer than `limit` messages doubles, so one message longer than a window still
+ * draws whole; the read stops at `limit` messages or at the file's first byte, so a file holding
+ * fewer answers exactly its own messages.
+ *
+ * Every failure of that bounded read — a file that is gone, a path that opens and then refuses to be
+ * read, an I/O error, a close that fails — answers none, because it draws an empty transcript where
+ * a rejection would end the tick: the panel's own `#schedule` discards a rejected refresh, and an
+ * unhandled rejection there ends the host process. The handle is closed on the way out either way.
+ */
+const fileTail = async (file: string, limit: number, flat: boolean): Promise<string[]> => {
+  let handle: FileHandle | undefined;
+  try {
+    const opened = await open(file, "r");
+    handle = opened;
+    const { size } = await opened.stat();
+    for (let window = TAIL_WINDOW; ; window *= 2) {
+      const start = Math.max(0, size - window);
+      const buffer = Buffer.alloc(size - start);
+      if (buffer.length > 0) await opened.read(buffer, 0, buffer.length, start);
+      const entries = parseSessionEntries(wholeLines(buffer.toString("utf8"), start === 0));
+      const lines = messagesOf(entries, limit, flat);
+      if (lines.length >= limit || start === 0) return lines;
+    }
+  } catch {
+    return [];
+  } finally {
+    // A close that fails cannot change what the caller draws, and swallowing it here is what keeps
+    // it from replacing an answer this read already reached.
+    await handle?.close().catch(() => undefined);
+  }
+};
+
+/**
+ * The newest `limit` messages of one transcript, oldest first, as `role: text`, `flat` collapsing a
+ * message's own lines into one. A live member's entries are already in memory, so nothing is opened
+ * for it; a stopped member's come from the tail of its session file.
+ */
+export const transcriptLines = async (
+  transcript: SwarmTranscript,
+  limit: number,
+  flat: boolean,
+): Promise<string[]> => {
+  if (limit <= 0) return [];
+  return transcript.kind === "live"
+    ? messagesOf(transcript.entries.getEntries(), limit, flat)
+    : fileTail(transcript.file, limit, flat);
+};
 
 /**
  * The full transcript view: one header naming the member, then its messages in order. A message's
@@ -378,7 +476,7 @@ export const readTranscriptRaw = (file: string, limit = TRANSCRIPT_MESSAGES): Pr
  */
 export const renderTranscript = (
   member: string | null,
-  /** `undefined` means the panel has not read the session file for this member yet. */
+  /** `undefined` means the panel has not read this member's transcript yet. */
   lines: readonly string[] | undefined,
   paint: Paint = PLAIN,
 ): string[] => {

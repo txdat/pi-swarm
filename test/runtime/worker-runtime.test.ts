@@ -3,7 +3,11 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { type AgentSession, createAgentSession } from "@earendil-works/pi-coding-agent";
+import {
+  type AgentSession,
+  createAgentSession,
+  type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import { SwarmError } from "../../src/runtime/errors.ts";
 import {
@@ -67,6 +71,24 @@ const transcriptText = (session: AgentSession, role: string): string[] => {
     }
   }
   return texts;
+};
+
+/** The `role: text` lines the overlay draws from one session's entries, flattened as it flattens. */
+const drawnLines = (entries: readonly SessionEntry[]): string[] => {
+  const lines: string[] = [];
+  for (const entry of entries) {
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const content = message.content;
+    const text =
+      typeof content === "string"
+        ? content
+        : content.map((block) => (block.type === "text" ? block.text : "")).join(" ");
+    const flat = text.replace(/\s+/g, " ").trim();
+    if (flat !== "") lines.push(`${message.role}: ${flat}`);
+  }
+  return lines;
 };
 
 const lastPost = async (harness: SpawnHarness): Promise<BoardPost> => {
@@ -887,4 +909,31 @@ test("each member of a batch is briefed exactly once", async (t) => {
     (await readBoardFile(harness.swarmDir)).map((post) => post.text),
     ["@team-1 alpha", "@team-2 beta", "@team-3 gamma"],
   );
+});
+
+test("a live member's transcript is its in-memory entries and a killed member has none", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+
+  const live = harness.runtime.liveTranscript("w1");
+  assert.ok(live !== undefined, "a live member has no transcript");
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined, 'no session recorded for "w1"');
+  assert.equal(live.getEntryCount(), session.sessionManager.getEntryCount());
+  // The setup entries a spawn writes (model, thinking level, system prompt) are no message, so
+  // only the brief and the reply draw.
+  assert.deepEqual(drawnLines(live.getEntries()), ["user: work", "assistant: acknowledged"]);
+  assert.equal(harness.runtime.isLive("w1"), true);
+
+  await harness.orchestrator.kill("coordinator", "w1");
+
+  assert.equal(harness.runtime.liveTranscript("w1"), undefined);
+  assert.equal(harness.runtime.isLive("w1"), false);
+  const file = harness.runtime.sessionFile("w1");
+  if (file === undefined) throw new Error("the killed member lost its session file");
+  assert.ok((await stat(file)).isFile(), file);
 });

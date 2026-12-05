@@ -1,4 +1,3 @@
-import { stat } from "node:fs/promises";
 import {
   type Component,
   getCapabilities,
@@ -9,9 +8,8 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   FEED_POSTS,
+  fileKey,
   PREVIEW_LINES,
-  readTranscript,
-  readTranscriptRaw,
   renderOverview,
   renderStatus,
   renderTranscript,
@@ -19,6 +17,8 @@ import {
   type SwarmPanelSource,
   type SwarmSnapshot,
   TRANSCRIPT_MESSAGES,
+  transcriptKey,
+  transcriptLines,
 } from "./overview.ts";
 import type { PlanView } from "./plan.ts";
 import { type Paint, PLAIN } from "./style.ts";
@@ -65,9 +65,21 @@ const TRANSCRIPT_KEYBAR = "esc back · ↑↓ line · PgUp/PgDn page";
 type PanelMode = "overview" | "transcript";
 
 /**
- * The live view behind both the compact widget and the `/swarm` overlay: it reads the plan file
- * and the selected member's transcript on a fixed interval, then asks the host TUI to redraw.
- * The compact widget reads neither file, so its tick costs only the in-memory roster and board
+ * One view's cached tail: what it was read for, the key its source answered then, and the lines it
+ * drew. The key carries the whole rule, so a conversation that did not move skips the read, while an
+ * appended message, a replaced session, or a rewritten file changes it and is read again.
+ */
+interface CachedTail {
+  for: string | null;
+  key: string | undefined;
+  lines: string[];
+}
+
+/**
+ * The live view behind both the compact widget and the `/swarm` overlay: on a fixed interval it
+ * redraws from the roster and the board, re-reading `plan.json` and the selected member's
+ * transcript only when their own key moved, then asks the host TUI to redraw. The compact widget
+ * reads neither the plan nor a transcript, so its tick costs only the in-memory roster and board
  * reads; worker posts happen in other sessions, so the source's change signal and the timer are
  * the two refresh sources that see them.
  */
@@ -76,15 +88,12 @@ export class SwarmPanel implements Component {
   readonly #options: SwarmPanelOptions;
   readonly #timer: ReturnType<typeof setInterval> | undefined;
   #plan: PlanView | null = null;
+  #planKey: string | undefined;
   #posts: SwarmSnapshot["posts"] = [];
-  #transcript: string[] = [];
-  #transcriptFor: string | null = null;
-  #transcriptKey: string | undefined;
+  /** The preview block's tail; the full transcript view keeps its own, longer one. */
+  #preview: CachedTail = { for: null, key: undefined, lines: [] };
+  #full: CachedTail = { for: null, key: undefined, lines: [] };
   #mode: PanelMode = "overview";
-  /** The full transcript view's messages; the preview block keeps its own, shorter tail. */
-  #full: string[] = [];
-  #fullFor: string | null = null;
-  #fullKey: string | undefined;
   /** The transcript view follows the newest message until a scroll key takes over. */
   #follow = false;
   #selected: string | null;
@@ -135,12 +144,15 @@ export class SwarmPanel implements Component {
     if (this.#disposed) return;
     const selected = this.#selected;
     // The compact widget draws neither the plan nor the transcript, so a tick must not read them.
-    const plan = this.#options.compact ? null : await this.#source.plan();
+    const plan = this.#options.compact ? null : await this.#refreshPlan();
     if (this.#disposed) return;
     const posts = this.#source.posts(FEED_POSTS);
     if (!this.#options.compact) {
-      if (this.#mode === "transcript") await this.#refreshFull(selected);
-      else await this.#refreshTranscript(selected);
+      if (this.#mode === "transcript") {
+        await this.#refreshTail(this.#full, selected, TRANSCRIPT_MESSAGES, false);
+      } else {
+        await this.#refreshTail(this.#preview, selected, PREVIEW_LINES, true);
+      }
       if (this.#disposed) return;
     }
     this.#plan = plan;
@@ -149,61 +161,53 @@ export class SwarmPanel implements Component {
   }
 
   /**
-   * A tick costs one `stat`; the session file is parsed only when its size or mtime moved, so a
-   * long worker's transcript is not re-read every second while its conversation is unchanged.
+   * One `stat` per tick: `plan.json` is re-read only when its `mtimeMs:size` moved, so a tick that
+   * finds the file unchanged costs no read and no parse, and a file that appears, changes, or
+   * disappears is read the tick it does. The reader stays `source.plan()` through the gate, which is
+   * what keeps one call per read countable from a test.
    */
-  async #refreshTranscript(selected: string | null): Promise<void> {
-    const file = selected === null ? undefined : this.#source.transcriptFile(selected);
-    if (file === undefined) {
-      this.#transcript = [];
-      this.#transcriptFor = selected;
-      this.#transcriptKey = undefined;
-      return;
-    }
-    let key: string;
-    try {
-      const info = await stat(file);
-      key = `${info.mtimeMs}:${info.size}`;
-    } catch {
-      key = "missing";
-    }
-    if (this.#transcriptFor === selected && this.#transcriptKey === key) return;
-    this.#transcript = key === "missing" ? [] : await readTranscript(file, PREVIEW_LINES);
-    this.#transcriptFor = selected;
-    this.#transcriptKey = key;
+  async #refreshPlan(): Promise<PlanView | null> {
+    const key = await fileKey(this.#source.planFile);
+    if (this.#planKey === key) return this.#plan;
+    const plan = await this.#source.plan();
+    this.#planKey = key;
+    return plan;
   }
 
-  /** The same `stat` gate, reading the longer tail the full transcript view draws. */
-  async #refreshFull(selected: string | null): Promise<void> {
-    const file = selected === null ? undefined : this.#source.transcriptFile(selected);
-    if (file === undefined) {
-      this.#full = [];
-      this.#fullFor = selected;
-      this.#fullKey = undefined;
+  /**
+   * A tick costs one key read; the transcript is read only when the source's key moved, so a live
+   * worker whose turn appended nothing and a stopped worker whose file did not change both cost no
+   * read at all. The two views differ only in `limit` and `flat`.
+   */
+  async #refreshTail(
+    cache: CachedTail,
+    selected: string | null,
+    limit: number,
+    flat: boolean,
+  ): Promise<void> {
+    const transcript = selected === null ? undefined : this.#source.transcript(selected);
+    if (transcript === undefined) {
+      cache.lines = [];
+      cache.for = selected;
+      cache.key = undefined;
       return;
     }
-    let key: string;
-    try {
-      const info = await stat(file);
-      key = `${info.mtimeMs}:${info.size}`;
-    } catch {
-      key = "missing";
-    }
-    if (this.#fullFor === selected && this.#fullKey === key) return;
-    this.#full = key === "missing" ? [] : await readTranscriptRaw(file, TRANSCRIPT_MESSAGES);
-    this.#fullFor = selected;
-    this.#fullKey = key;
+    const key = await transcriptKey(transcript);
+    if (cache.for === selected && cache.key === key) return;
+    cache.lines = await transcriptLines(transcript, limit, flat);
+    cache.for = selected;
+    cache.key = key;
   }
 
   /** Renders reuse the tail the last refresh read, so a draw never rescans the board. */
   #snapshot(): SwarmSnapshot {
-    const current = this.#transcriptFor === this.#selected;
+    const current = this.#preview.for === this.#selected;
     return {
       title: this.#source.title(),
       plan: this.#plan,
       members: this.#source.members(),
       posts: this.#posts,
-      transcript: current ? this.#transcript : [],
+      transcript: current ? this.#preview.lines : [],
       selected: this.#selected,
       baseDir: this.#source.baseDir,
     };
@@ -217,7 +221,7 @@ export class SwarmPanel implements Component {
       this.#mode === "transcript"
         ? renderTranscript(
             this.#selected,
-            this.#fullFor === this.#selected ? this.#full : undefined,
+            this.#full.for === this.#selected ? this.#full.lines : undefined,
             paint,
           )
         : renderOverview(snapshot, {
@@ -270,9 +274,7 @@ export class SwarmPanel implements Component {
     this.#mode = "overview";
     this.#follow = false;
     this.#scroll = 0;
-    this.#transcript = [];
-    this.#transcriptFor = null;
-    this.#transcriptKey = undefined;
+    this.#preview = { for: null, key: undefined, lines: [] };
     this.#schedule();
   }
 
@@ -314,6 +316,8 @@ export class SwarmPanel implements Component {
     }
     if (data === "r") {
       this.#notice = null;
+      // `r` is a fresh draw, so the next tick re-reads `plan.json` even when the file did not move.
+      this.#planKey = undefined;
       this.#schedule();
       return;
     }
@@ -366,7 +370,7 @@ export class SwarmPanel implements Component {
    */
   #openTranscript(): void {
     const member = this.#selected;
-    if (member === null || this.#source.transcriptFile(member) === undefined) {
+    if (member === null || this.#source.transcript(member) === undefined) {
       this.#notice = member === null ? "no member to show" : `no transcript for ${member}`;
       this.#options.tui.requestRender();
       return;

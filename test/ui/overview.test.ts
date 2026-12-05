@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { appendFile, mkdir, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
@@ -11,6 +16,7 @@ import {
   renderTranscript,
   renderWidget,
   type SwarmSnapshot,
+  transcriptLines,
 } from "../../src/ui/overview.ts";
 import type { Paint } from "../../src/ui/style.ts";
 
@@ -288,4 +294,132 @@ test("the transcript view paints the header and each role", () => {
 
   assert.equal(lines[0], "<muted>Transcript:</muted> <b>w1</b> <dim>· 1 messages</dim>");
   assert.equal(lines[2], "  <dim>assistant:</dim> on it");
+});
+
+/** One real session file holding `messages` in order, so the tail reader parses what pi writes. */
+const sessionFileOf = async (
+  messages: readonly { role: "user" | "assistant"; content: string }[],
+): Promise<string> => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-overview-"));
+  const cwd = path.join(base, "repo");
+  await mkdir(cwd, { recursive: true });
+  const manager = SessionManager.create(cwd, path.join(base, "sessions"));
+  for (const message of messages) {
+    manager.appendMessage(
+      message.role === "user"
+        ? { role: "user", content: message.content, timestamp: Date.now() }
+        : fauxAssistantMessage(message.content),
+    );
+  }
+  const file = manager.getSessionFile();
+  if (file === undefined) throw new Error("the fixture session has no file");
+  return file;
+};
+
+test("a live session and its file draw the same transcript lines", async () => {
+  const file = await sessionFileOf([
+    { role: "user", content: "work" },
+    { role: "assistant", content: "two words" },
+    { role: "user", content: "last" },
+  ]);
+
+  const live = await transcriptLines(
+    { kind: "live", entries: SessionManager.open(file) },
+    200,
+    false,
+  );
+  const stopped = await transcriptLines({ kind: "file", file }, 200, false);
+  assert.deepEqual(live, stopped);
+  assert.deepEqual(live, ["user: work", "assistant: two words", "user: last"]);
+
+  const liveTail = await transcriptLines(
+    { kind: "live", entries: SessionManager.open(file) },
+    2,
+    true,
+  );
+  const stoppedTail = await transcriptLines({ kind: "file", file }, 2, true);
+  assert.deepEqual(liveTail, stoppedTail);
+  assert.deepEqual(liveTail, ["assistant: two words", "user: last"]);
+});
+
+test("a stopped member's transcript is the newest messages across windows", async () => {
+  const file = await sessionFileOf(
+    Array.from({ length: 5000 }, (_, index) => ({
+      role: "user" as const,
+      content: `m${index + 1} ${"z".repeat(400)}`,
+    })),
+  );
+
+  const lines = await transcriptLines({ kind: "file", file }, 200, false);
+  assert.equal(lines.length, 200);
+  assert.equal(lines[0], `user: m4801 ${"z".repeat(400)}`);
+  assert.equal(lines.at(-1), `user: m5000 ${"z".repeat(400)}`);
+  assert.equal(
+    lines.some((line) => line.includes("m4800 ")),
+    false,
+    "a 201st message means the tail is one wider than the limit",
+  );
+  for (const line of lines) assert.match(line, /^user: m\d+ z{400}$/);
+});
+
+test("a message longer than one read window still draws whole", async () => {
+  const file = await sessionFileOf([
+    { role: "user", content: `${"y".repeat(200_000)}TAIL-MARKER` },
+    { role: "assistant", content: "after" },
+  ]);
+
+  const lines = await transcriptLines({ kind: "file", file }, 200, false);
+  assert.equal(lines.length, 2);
+  const [first, second] = lines;
+  assert.ok(first?.startsWith("user: yyy"), first);
+  assert.ok(first?.endsWith("TAIL-MARKER"), first?.slice(-40));
+  assert.equal(second, "assistant: after");
+});
+
+test("a half-written last line is skipped and the messages before it draw", async () => {
+  const file = await sessionFileOf([
+    { role: "user", content: "m1" },
+    { role: "user", content: "m2" },
+    { role: "user", content: "m3" },
+  ]);
+  // The tail a worker killed mid-append leaves: a complete-looking entry with no newline and no end.
+  await appendFile(file, '{"type":"message","id":"e4","message":{"role":"user","content":"hal');
+
+  assert.deepEqual(await transcriptLines({ kind: "file", file }, 200, false), [
+    "user: m1",
+    "user: m2",
+    "user: m3",
+  ]);
+});
+
+test("a tail read costs a fraction of the whole-file parse", async () => {
+  const file = await sessionFileOf(
+    Array.from({ length: 20_000 }, (_, index) => ({
+      role: "user" as const,
+      content: `m${index + 1} ${"w".repeat(176)}`,
+    })),
+  );
+
+  // The whole-file parse runs first, so the tail read is not measured on a warmer fixture.
+  const fullStart = performance.now();
+  const entries = SessionManager.open(file).getEntries();
+  const fullMs = performance.now() - fullStart;
+  const tailStart = performance.now();
+  const lines = await transcriptLines({ kind: "file", file }, 200, false);
+  const tailMs = performance.now() - tailStart;
+
+  assert.equal(entries.length, 20_000);
+  assert.ok(tailMs * 5 < fullMs, `${tailMs.toFixed(1)} ms against ${fullMs.toFixed(1)} ms`);
+  assert.equal(lines.length, 200);
+  assert.equal(lines[0], `user: m19801 ${"w".repeat(176)}`);
+  assert.equal(lines.at(-1), `user: m20000 ${"w".repeat(176)}`);
+});
+
+test("a path that opens but cannot be read answers no messages", async () => {
+  // A directory opens read-only and refuses `read` with EISDIR, the way an unreadable device or a
+  // vanished file refuses with EIO: the tail read must answer nothing, because the tick that reads
+  // it is not awaited by any caller that could catch a rejection.
+  const unreadable = await mkdtemp(path.join(tmpdir(), "pi-swarm-unreadable-"));
+
+  assert.deepEqual(await transcriptLines({ kind: "file", file: unreadable }, 200, false), []);
 });

@@ -5,6 +5,7 @@ import {
   type AgentSessionEvent,
   getAgentDir,
   ModelRuntime,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type {
   BoardPost,
@@ -57,6 +58,17 @@ export interface WorkerRuntimeOptions {
   maxLiveWorkers?: number;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
+}
+
+/**
+ * The read-only session members the `/swarm` panel keys and draws one live transcript by. It is
+ * deliberately not the `AgentSession`: the panel may read a conversation, never prompt, dispose, or
+ * append to it.
+ */
+export interface LiveTranscript {
+  getSessionId(): string;
+  getEntryCount(): number;
+  getEntries(): SessionEntry[];
 }
 
 export interface SpawnWorkerInput {
@@ -228,15 +240,28 @@ export class WorkerRuntime {
   }
 
   isLive(name: string): boolean {
-    const live = this.#live.get(name);
-    return live !== undefined && !live.disposed;
+    return this.#liveSession(name) !== undefined;
   }
 
   /**
-   * The session file a member's conversation lives in: the live session's own file, else the file
-   * the roster persisted for a member that was stopped. `undefined` when no file exists, as under
-   * `--no-session` or before a session's first message.
+   * A live member's conversation as it already sits in memory, or `undefined` once it is no longer
+   * live; the panel reads a live transcript from here instead of opening the session file.
    */
+  liveTranscript(name: string): LiveTranscript | undefined {
+    const live = this.#liveSession(name);
+    return live === undefined ? undefined : live.session.sessionManager;
+  }
+
+  /**
+   * The live session behind one member, or `undefined` once it is gone. `isLive`, `sessionFile`, and
+   * `liveTranscript` all read the live map through here, so no two callers can disagree about
+   * whether a member is live.
+   */
+  #liveSession(name: string): LiveWorker | undefined {
+    const live = this.#live.get(name);
+    return live === undefined || live.disposed ? undefined : live;
+  }
+
   /**
    * Deliver a synthetic prompt to a monitor that is parked and idle. Returns `false` when the
    * member cannot take one now: a worker or a monitor in any state but `waiting` is never prompted,
@@ -259,9 +284,14 @@ export class WorkerRuntime {
     return true;
   }
 
+  /**
+   * The session file a member's conversation lives in: the live session's own file, else the file
+   * the roster persisted for a member that was stopped. `undefined` when no file exists, as under
+   * `--no-session` or before a session's first message.
+   */
   sessionFile(name: string): string | undefined {
-    const live = this.#live.get(name);
-    if (live !== undefined && !live.disposed) return live.session.sessionFile;
+    const live = this.#liveSession(name);
+    if (live !== undefined) return live.session.sessionFile;
     return this.roster.get(name)?.sessionFile ?? undefined;
   }
 
