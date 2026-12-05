@@ -701,3 +701,70 @@ test("a shared brief prefixes each task's target", async (t) => {
   assert.ok(texts.includes("@bare-1 gamma"));
   assert.ok(texts.includes("@bare-2 delta"));
 });
+
+test("a settle's failed row write is reported instead of escaping the event", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await add(harness, { name: "w1", brief: "work" });
+  // The settle's `waiting` write is the one a host process would die on: nothing awaits the promise
+  // the session's emit starts, so a rejection here used to end the process with the row unwritten.
+  const update = harness.roster.update.bind(harness.roster);
+  harness.roster.update = (name, patch) => {
+    if (patch.state === "waiting") return Promise.reject(new Error("disk is gone"));
+    return update(name, patch);
+  };
+
+  await idle(harness, "w1");
+
+  const report = await waitFor(
+    async () => (await readBoardFile(harness.swarmDir)).at(-1),
+    (post) => post?.text.includes("writes unwritten") === true,
+    "the settle's failure to be reported",
+  );
+  assert.match(
+    report?.text ?? "",
+    /@coordinator worker "w1" left a session event's writes unwritten/,
+  );
+  assert.match(report?.text ?? "", /disk is gone/);
+});
+
+test("dispose waits for a settle's row write before it returns", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await add(harness, { name: "w1", brief: "work" });
+  // Park the settle's write so the test can dispose while it is in flight, which is the window a
+  // caller closes the swarm directory in.
+  const update = harness.roster.update.bind(harness.roster);
+  let release: () => void = () => undefined;
+  const parked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reached: () => void = () => undefined;
+  const reaches = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  harness.roster.update = async (name, patch) => {
+    if (patch.state === "waiting") {
+      reached();
+      await parked;
+    }
+    return update(name, patch);
+  };
+
+  await idle(harness, "w1");
+  await reaches;
+  let disposed = false;
+  const disposing = harness.runtime.dispose().then(() => {
+    disposed = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(disposed, false, "dispose returned while a settle's write was still running");
+
+  release();
+  await disposing;
+  assert.equal(harness.roster.get("w1")?.state, "waiting");
+});

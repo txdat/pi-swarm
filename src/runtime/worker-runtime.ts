@@ -174,6 +174,12 @@ export class WorkerRuntime {
   #reserved = new Set<string>();
   /** Set by `shutdown`; no wake, revive, or spawn may start a session after teardown began. */
   #closed = false;
+  /**
+   * The session event handlers still running. A handler's own writes outlive the event that started
+   * them — a settle's `waiting` row lands after the session reported itself idle — so teardown waits
+   * for them instead of letting a write race the close of the swarm directory.
+   */
+  #handlers = new Set<Promise<void>>();
 
   private constructor(options: WorkerRuntimeOptions, modelRuntime: ModelRuntime, agentDir: string) {
     this.options = options;
@@ -340,9 +346,7 @@ export class WorkerRuntime {
       failing: false,
       disposed: false,
     };
-    live.unsubscribe = session.subscribe((event) => {
-      void this.#onEvent(input.name, event);
-    });
+    live.unsubscribe = this.#observe(input.name, session);
     this.#live.set(input.name, live);
 
     // The spawn owns its session and workspace only until the row reads `working`. A kill can enter
@@ -639,9 +643,7 @@ export class WorkerRuntime {
         };
         this.#live.set(name, live);
         try {
-          live.unsubscribe = session.subscribe((event) => {
-            void this.#onEvent(name, event);
-          });
+          live.unsubscribe = this.#observe(name, session);
           // The roster is the authority on who is live, so a reopen that cannot record `working`
           // leaves no session behind for the next revival to collide with.
           await this.roster.update(name, {
@@ -688,6 +690,39 @@ export class WorkerRuntime {
       await live.session.abort().catch(() => undefined);
       live.session.dispose();
     }
+    // Every subscription is gone, so no handler can start; the ones still running wrote their rows
+    // after the sessions reported idle, and a caller that closes the swarm directory waits for them.
+    await this.#settleHandlers();
+  }
+
+  /**
+   * Subscribe the runtime to one session's events. The handler runs detached from the SDK's emit, so
+   * it is tracked here (teardown awaits it) and its failure is reported to the swarm: a rejected
+   * promise nothing holds would end the host process, and the row it could not write is state a
+   * member's spawner can act on.
+   */
+  #observe(name: string, session: AgentSession): () => void {
+    return session.subscribe((event) => {
+      const handler = this.#onEvent(name, event).then(
+        () => undefined,
+        (error: unknown) => this.#reportHandlerFailure(name, error),
+      );
+      this.#handlers.add(handler);
+      void handler.then(() => this.#handlers.delete(handler));
+    });
+  }
+
+  /** Report a session event handler that could not finish, without failing on the report too. */
+  async #reportHandlerFailure(name: string, error: unknown): Promise<void> {
+    await this.#report(
+      name,
+      `worker "${name}" left a session event's writes unwritten: ${detail(error)}`,
+    ).catch(() => undefined);
+  }
+
+  /** Wait for every session event handler still running, including any it starts while waiting. */
+  async #settleHandlers(): Promise<void> {
+    while (this.#handlers.size > 0) await Promise.allSettled([...this.#handlers]);
   }
 
   /**
@@ -723,6 +758,9 @@ export class WorkerRuntime {
       if (timer !== undefined) clearTimeout(timer);
     }
     for (const worker of live) worker.session.dispose();
+    // A settle that landed just before the abort writes its member's last row here; waiting for it
+    // first is what keeps that `waiting` row from overwriting the `stopped` mark written below.
+    await this.#settleHandlers();
     for (const member of this.roster.members()) {
       if (member.role === "coordinator" || member.state === "killed") continue;
       // The session is ending and the board is about to close, so a failed write has nowhere to be
