@@ -589,6 +589,37 @@ export class WorkerRuntime {
   }
 
   /**
+   * Retry the workspace removal a `kill` left outstanding, once, at the swarm's open. It sits beside
+   * `kill` because that is where `cleanupPending: true` is written: the flag keeps one owner, and
+   * the write that clears it needs no second reader of the roster or of the workspace manager.
+   *
+   * Three invariants hold here. Only a `killed` row whose record reads `cleanupPending: true` is
+   * retried: `kill` writes the flag together with `killed`, and only a killed member's managed
+   * workspace is certain to be nobody's `cwd` — a `stopped` member revives into its own — while a
+   * killed row without the flag may have been cleaned already, and a blind removal of it would pay a
+   * doomed Git call per open. `cleanupPending: true` means exactly that a removal is outstanding, so
+   * it is cleared only after `cleanup` reports `cleaned`, in one write that leaves the record's other
+   * fields and the row as they were. A retry that cannot remove the workspace writes nothing, so the
+   * row survives unchanged for the next open, and `cleanup`'s own `cleanup_pending` result is the
+   * whole of the failure handling: it never throws, and an open must never fail over a workspace.
+   */
+  async retryPendingCleanup(): Promise<void> {
+    // `members()` hands out copies, so a write below cannot change a row this loop has not reached.
+    for (const member of this.roster.members()) {
+      if (member.state !== "killed") continue;
+      const record = member.workspaceRecord;
+      if (record === null || !record.cleanupPending) continue;
+      const cleaned = await this.workspace.cleanup(member.name, record);
+      // `noop` and `cleanup_pending` both write nothing: only a workspace this retry removed is
+      // reported as no longer pending.
+      if (cleaned.status !== "cleaned") continue;
+      await this.roster.update(member.name, {
+        workspaceRecord: { ...record, cleanupPending: false },
+      });
+    }
+  }
+
+  /**
    * Switch one member's session to `ref`. A waiting member is woken with the notice, so it resumes
    * its unfinished work with its history intact; a member in any other state, such as the worker
    * calling this mid-turn, keeps its state and gets no prompt.
