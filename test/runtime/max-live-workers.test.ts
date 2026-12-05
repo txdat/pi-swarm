@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SwarmError } from "../../src/runtime/errors.ts";
+import { liveWorkerCount } from "../../src/runtime/live-workers.ts";
 import type { ModelRef } from "../../src/runtime/orchestrator.ts";
 import { SwarmOrchestrator } from "../../src/runtime/orchestrator.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
@@ -10,6 +12,7 @@ import type {
   WorkerRuntime,
 } from "../../src/runtime/worker-runtime.ts";
 import { createSwarmFixture } from "./fixture.ts";
+import { createSpawnHarness, holdSessions, waitFor } from "./spawn-fixture.ts";
 
 const MODEL = "test/faux";
 const models = (): readonly ModelRef[] => [{ provider: "test", id: "faux" }];
@@ -282,5 +285,62 @@ test("waiting and spawning members fill the cap for a worker caller too", async 
   assert.deepEqual(
     swarm.spawns.map((spawn) => spawn.name),
     ["w1", "w2", "h1"],
+  );
+});
+
+test("a batch that fills the cap never exceeds it while its workers spawn", async (t) => {
+  const hold = holdSessions();
+  // The live count at each hold: every one of these spawns is mid-spawn, so the roster is sampled
+  // with the batch's rows in it and none of them finished.
+  const samples: number[] = [];
+  const harness = await createSpawnHarness({
+    maxLiveWorkers: 4,
+    beforeSession: async (name) => {
+      samples.push(liveWorkerCount(harness.roster.members()));
+      await hold.beforeSession(name);
+    },
+  });
+  t.after(harness.cleanup);
+
+  const names = ["a-1", "a-2", "a-3", "a-4"];
+  harness.respond(names.map(() => fauxAssistantMessage("ok")));
+  const adding = harness.orchestrator.add("coordinator", {
+    name: "a",
+    n: names.length,
+    brief: "work",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await waitFor(
+    () => samples.length,
+    (count) => count === names.length,
+    "four spawns in flight",
+  );
+  hold.open();
+  const added = await adding;
+  for (const name of names) await harness.sessions.get(name)?.waitForIdle();
+
+  assert.deepEqual(
+    added.members.map((member) => member.name),
+    names,
+  );
+  assert.deepEqual(
+    [...samples].sort((left, right) => left - right),
+    [1, 2, 3, 4],
+  );
+  assert.ok(
+    samples.every((live) => live <= 4),
+    `live counts ${samples.join(", ")}`,
+  );
+
+  await assert.rejects(
+    () =>
+      harness.orchestrator.add("coordinator", {
+        name: "a-5",
+        brief: "work",
+        model: "faux/faux-1",
+        workspace: "inherit",
+      }),
+    refusal(/cannot add 1 worker: 4 live \(maxLiveWorkers 4\)/),
   );
 });
