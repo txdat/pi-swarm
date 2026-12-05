@@ -39,12 +39,14 @@ export function member(name: string, overrides: Partial<BoardMember> = {}): Boar
     state: "working",
     model: null,
     channels: ["main"],
+    spawner: "coordinator",
+    depth: 1,
     ...overrides,
   };
 }
 
 export function coordinator(overrides: Partial<BoardMember> = {}): BoardMember {
-  return member("coordinator", { role: "coordinator", ...overrides });
+  return member("coordinator", { role: "coordinator", spawner: null, depth: 0, ...overrides });
 }
 
 export async function createBoardFixture(

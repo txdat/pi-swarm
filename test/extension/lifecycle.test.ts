@@ -587,3 +587,93 @@ test("a settle never replaces an explicit swarm_wait with mentions_only false", 
   );
   assert.match(String(instance.pi.sent[0].message.content), /#3 coordinator in main: @w2 work/);
 });
+
+/** One member's durable `roster.json` row, as the file holds it now. */
+const rosterFileRow = async (swarmDir: string, name: string) => {
+  const document = JSON.parse(await readFile(path.join(swarmDir, "roster.json"), "utf8")) as {
+    members: { name: string; state: string; parkedOn: number | null }[];
+  };
+  return document.members.find((row) => row.name === name);
+};
+
+test("a coordinator settle parks in the board without writing the roster", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  // `w1`'s brief turn mentions the coordinator, which the park `session_start` restored hands over.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator please check" })]),
+    fauxAssistantMessage("posted"),
+  ]);
+  const instance = await harness.start();
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the coordinator hand-over",
+  );
+  // `w1`'s own settle writes its last row after the session reports itself idle, so the document
+  // the settle below is compared with is the one every write of that turn has already reached.
+  await waitFor(
+    () => rosterFileRow(harness.swarmDir, "w1"),
+    (row) => row?.state === "waiting",
+    `"w1" settled in the roster`,
+  );
+
+  const rosterFile = path.join(harness.swarmDir, "roster.json");
+  const before = await readFile(rosterFile, "utf8");
+  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_settled", {});
+  const settled = await readFile(rosterFile, "utf8");
+
+  // The board alone holds the park a settle arms: the roster document is untouched.
+  assert.equal(settled, before);
+  const board = toolResult<{
+    members: { name: string; parkedOn: number | null; parkedMode: string | null }[];
+  }>(await instance.call("read_board", { status: true }));
+  const coordinatorRow = board.members.find((row) => row.name === "coordinator");
+  // The hand-over's post is `#2`, and the settle parks at the head it may see.
+  assert.equal(coordinatorRow?.parkedOn, 2);
+  assert.equal(coordinatorRow?.parkedMode, "mentions");
+});
+
+test("a crash-healed row restores at the visible head, not at its stale park point", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  // A member a mention revived after a suspension, then a crash: its row still reads live and
+  // carries the point of that earlier park, which is also the point of the mention it already took.
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    member("w1", {
+      state: "working",
+      parkedOn: 1,
+      sessionFile: path.join(harness.swarmDir, "crashed.jsonl"),
+    }),
+  ]);
+  await writeFile(
+    path.join(harness.swarmDir, "board.jsonl"),
+    `${boardLine({ seq: 1, member: "w1", channel: "main", text: "starting" })}\n${boardLine({ seq: 2, member: "coordinator", channel: "main", text: "@w1 continue", mentions: ["w1"] })}\n`,
+  );
+
+  const instance = await harness.start({ mode: "tui" });
+
+  const healed = await rosterFileRow(harness.swarmDir, "w1");
+  // A crashed member holds no park in a board that was just opened, so the heal records none.
+  assert.equal(healed?.state, "stopped");
+  assert.equal(healed?.parkedOn, null);
+  // The restore therefore parks it at the head it may see: the mention it already took is behind it.
+  const board = toolResult<{
+    members: { name: string; state: string; parkedOn: number | null }[];
+  }>(await instance.call("read_board", { status: true }));
+  const boardRow = board.members.find((row) => row.name === "w1");
+  assert.equal(boardRow?.state, "stopped");
+  assert.equal(boardRow?.parkedOn, 2);
+
+  // Nothing was handed to the member: no post reached it and the start appended none of its own.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(harness.sessionsFor("w1").length, 0);
+  const lines = (await readFile(path.join(harness.swarmDir, "board.jsonl"), "utf8"))
+    .split("\n")
+    .filter((line) => line.trim() !== "");
+  assert.equal(lines.length, 2);
+});
