@@ -29,6 +29,10 @@ heading.
 - **Overlay `r` keybind on Kitty/`modifyOtherKeys` terminals:** switched `SwarmPanel.handleInput` from `data === "r"` to `matchesKey(data, "r")`.
 - **Bounded `#revivals` cleanup:** prunes settled revivals once all trigger/witness warnings are collected.
 
+### Removed
+
+- **`SwarmExtensionOptions.watchdog.intervalMs`:** removed the duplicate nested option in favor of the top-level `watchdogIntervalMs` field.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
