@@ -13,10 +13,7 @@ import {
 } from "./spawn-fixture.ts";
 
 const boardRow = (harness: SpawnHarness, name: string) => {
-  const status = harness.board.readBoard({ member: "coordinator", status: true });
-  assert.equal(status.kind, "roster");
-  if (status.kind !== "roster") throw new Error("the board reported no status table");
-  const found = status.members.find((member) => member.name === name);
+  const found = harness.board.memberTable().members.find((member) => member.name === name);
   assert.ok(found !== undefined, `no board row for "${name}"`);
   return found;
 };

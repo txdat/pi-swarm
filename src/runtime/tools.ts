@@ -1,12 +1,13 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
-import type {
-  BoardPost,
-  MemberTable,
-  PostReceipt,
-  ReadBoardInput,
-  RosterRow,
-  WaitResult,
+import {
+  type BoardPost,
+  formatPostLine,
+  type MemberTable,
+  type PostReceipt,
+  type ReadBoardInput,
+  type RosterRow,
+  type WaitResult,
 } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import type { RosterState } from "./roster.ts";
@@ -64,7 +65,7 @@ export interface SwarmActionHandler {
   post(caller: string, text: string): Promise<PostReceipt>;
   read(
     caller: string,
-    input: Omit<ReadBoardInput, "member" | "status">,
+    input: Omit<ReadBoardInput, "member">,
   ): { kind: "posts"; head: number; posts: BoardPost[] };
   wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult;
 }
@@ -125,7 +126,7 @@ const formatPost = (receipt: PostReceipt): string =>
 const formatPosts = (head: number, posts: readonly BoardPost[]): string =>
   posts.length === 0
     ? `head: ${head}\n(no posts)`
-    : `head: ${head}\n${posts.map((p) => `#${p.seq} ${p.member}: ${p.text}`).join("\n")}`;
+    : `head: ${head}\n${posts.map(formatPostLine).join("\n")}`;
 
 const formatRow = (m: RosterRow): string => {
   const model = m.model ?? "-";

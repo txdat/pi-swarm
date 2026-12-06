@@ -2,7 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { hyperlink } from "@earendil-works/pi-tui";
-import type { BoardPost } from "../board/board-store.ts";
+import { type BoardPost, formatPostLine } from "../board/board-store.ts";
 import type { RosterMember, RosterState } from "../runtime/roster.ts";
 import type { PlanView } from "./plan.ts";
 
@@ -93,7 +93,7 @@ export const renderStatus = (snapshot: SwarmSnapshot): string | undefined => {
   const newest = snapshot.posts.at(-1);
   if (newest === undefined) return undefined;
   const head = flatText(newest.text.split("\n")[0] ?? "");
-  return `#${newest.seq} ${newest.member}: ${head}`;
+  return formatPostLine({ seq: newest.seq, member: newest.member, text: head });
 };
 
 const nameColumn = (members: readonly RosterMember[]): number =>

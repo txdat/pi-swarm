@@ -1,5 +1,4 @@
 import path from "node:path";
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
   type AgentSession,
   type AgentSessionEvent,
@@ -7,7 +6,14 @@ import {
   ModelRuntime,
   type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
-import type { BoardPost, BoardStore, ReadBoardInput, WaitResult } from "../board/board-store.ts";
+import {
+  type BoardPost,
+  type BoardStore,
+  detail,
+  formatPostLine,
+  type ReadBoardInput,
+  type WaitResult,
+} from "../board/board-store.ts";
 import type {
   CleanupResult,
   WorkspaceManager,
@@ -54,9 +60,7 @@ export interface WorkerRuntimeOptions {
   workspace: WorkspaceManager;
   modelRuntime?: ModelRuntime;
   agentDir?: string;
-  sessionDir?: string;
   workerExtensions?: WorkerExtensions;
-  thinkingLevel?: ThinkingLevel;
   maxLiveWorkers?: number;
   recordUsage?: (record: UsageRecord) => void;
   customTools?: WorkerToolFactory;
@@ -112,9 +116,6 @@ interface Revival {
 }
 
 const COORDINATOR = "coordinator";
-const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-export const formatWakePost = (post: BoardPost): string =>
-  `#${post.seq} ${post.member}: ${post.text}`;
 
 const started = () => {
   let resolve: () => void = () => undefined;
@@ -150,8 +151,7 @@ export class WorkerRuntime {
     this.#sessions = {
       agentDir,
       modelRuntime,
-      sessionDir: options.sessionDir ?? path.join(options.swarmDir, "sessions"),
-      thinkingLevel: options.thinkingLevel,
+      sessionDir: path.join(options.swarmDir, "sessions"),
       workerExtensions: options.workerExtensions,
       customTools: options.customTools,
       createSession: options.createSession,
@@ -211,7 +211,7 @@ export class WorkerRuntime {
 
   read(
     caller: string,
-    input: Omit<ReadBoardInput, "member" | "status">,
+    input: Omit<ReadBoardInput, "member">,
   ): { kind: "posts"; head: number; posts: BoardPost[] } {
     return this.#board.readPosts({ ...input, member: caller });
   }
@@ -656,7 +656,7 @@ export class WorkerRuntime {
     const posts = live.pending.splice(0, live.pending.length);
     const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
     if (highest > 0) this.#board.advanceReadSeq(name, highest);
-    await this.#dispatch(name, posts.map(formatWakePost).join("\n"));
+    await this.#dispatch(name, posts.map(formatPostLine).join("\n"));
   }
 
   async #failWorker(name: string, message: string): Promise<void> {

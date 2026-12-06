@@ -130,7 +130,7 @@ export interface ExtensionHarness {
     idle?: boolean;
     /** The models the host scoped this session to, as Pi resolves `--models`; empty is unscoped. */
     scopedModels?: readonly Model<string>[];
-    watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
+    watchdog?: { scheduler?: WatchdogScheduler };
     /** The live-worker cap the host configures; omitted keeps the extension's default. */
     maxLiveWorkers?: number;
     /** How long a worker may stay `waiting` before it is suspended; omitted never suspends. */
@@ -262,7 +262,7 @@ export async function createExtensionHarness(
       idle?: boolean;
       /** The models the host scoped this session to, as Pi resolves `--models`; empty is unscoped. */
       scopedModels?: readonly Model<string>[];
-      watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
+      watchdog?: { scheduler?: WatchdogScheduler };
       maxLiveWorkers?: number;
       idleTimeoutMs?: number;
       omitAppendUsage?: boolean;

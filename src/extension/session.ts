@@ -1,7 +1,7 @@
 import { rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent";
-import { type BoardPost, BoardStore } from "../board/board-store.ts";
+import { type BoardPost, BoardStore, detail } from "../board/board-store.ts";
 import { authorize, DEFAULT_MAX_DEPTH, type SwarmAction } from "../runtime/authorization.ts";
 import { expandNames, groupMembers, taskNames } from "../runtime/names.ts";
 import { type RosterMember, RosterStore } from "../runtime/roster.ts";
@@ -26,7 +26,7 @@ import {
   WorkerRuntime,
 } from "../runtime/worker-runtime.ts";
 import type { WorkerExtensions } from "../runtime/worker-session.ts";
-import { WorkspaceManager } from "../workspace/workspace-manager.ts";
+import { exists, WorkspaceManager } from "../workspace/workspace-manager.ts";
 import { StallWatchdog, type WatchdogScheduler } from "./watchdog.ts";
 
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
@@ -51,7 +51,6 @@ export interface SwarmSessionOptions {
   scopedModels: () => readonly ModelRef[];
   coordinatorModel: string | null;
   maxLiveWorkers?: number;
-  maxDepth?: number;
   setCoordinatorModel: (ref: string) => Promise<boolean>;
   modelRuntime?: ModelRuntime;
   createSession?: SessionFactory;
@@ -63,8 +62,6 @@ export interface SwarmSessionOptions {
   notify: (message: string, type: "info" | "warning" | "error") => void;
   wakeCoordinator: (posts: readonly BoardPost[]) => void;
 }
-
-const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export const swarmDirFor = (agentDir: string, sessionId: string): string =>
   path.join(agentDir, SWARM_DIR, sessionId.replace(SAFE_ID, "_"));
@@ -80,24 +77,6 @@ const boardMember = (member: RosterMember, coordinatorCwd: string) => ({
   spawner: member.spawner,
   depth: member.depth,
 });
-
-const exists = async (file: string): Promise<boolean> => {
-  try {
-    await stat(file);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const absent = async (target: string): Promise<boolean> => {
-  try {
-    await stat(target);
-    return false;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
-  }
-};
 
 const taskBrief = (brief: string, task: string): string =>
   brief.trim() === "" ? task : `${brief}\n\nTarget: ${task}`;
@@ -163,7 +142,6 @@ export interface SwarmActionsDeps {
   coordinatorSessionFile?: () => string | undefined;
   setCoordinatorModel: (ref: string) => Promise<boolean>;
   maxLiveWorkers?: number;
-  maxDepth?: number;
 }
 
 /**
@@ -185,7 +163,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
   }): void => {
     const decision = authorize({
       ...request,
-      maxDepth: deps.maxDepth ?? DEFAULT_MAX_DEPTH,
+      maxDepth: DEFAULT_MAX_DEPTH,
     });
     if (!decision.allowed) throw new Error(decision.reason);
   };
@@ -316,7 +294,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
             action: "kill",
             caller: callerMember,
             target,
-            maxDepth: deps.maxDepth ?? DEFAULT_MAX_DEPTH,
+            maxDepth: DEFAULT_MAX_DEPTH,
           }).allowed,
       );
       if (authorized.length === 0) {
@@ -534,7 +512,6 @@ export class SwarmSession implements SwarmActionHandler {
       coordinatorSessionFile: options.coordinatorSessionFile,
       setCoordinatorModel: options.setCoordinatorModel,
       maxLiveWorkers: options.maxLiveWorkers,
-      maxDepth: options.maxDepth,
     });
 
     for (const member of roster.members()) {
@@ -624,7 +601,11 @@ export class SwarmSession implements SwarmActionHandler {
       for (const member of this.roster.members()) {
         const record = member.workspaceRecord;
         if (record === null) continue;
-        if (await absent(record.path)) continue;
+        try {
+          await stat(record.path);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        }
         const cleaned = await this.workspace.cleanup(member.name, record);
         if (cleaned.status === "cleanup_pending") return;
       }

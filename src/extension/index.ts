@@ -9,7 +9,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getCapabilities } from "@earendil-works/pi-tui";
-import type { BoardPost } from "../board/board-store.ts";
+import { type BoardPost, detail, formatPostLine } from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
@@ -30,14 +30,11 @@ const COORDINATOR = "coordinator";
 const WIDGET_KEY = "swarm";
 const STATUS_KEY = "swarm";
 
-const COORDINATOR_GUIDANCE = [
-  "Swarm mode is active.",
-  "Start work with `swarm`: `add` a named worker with a brief, or use `fork`, `tasks`,",
-  "`models`, `model`, `kill`, `title`, and `status` to manage them.",
-  "Coordinate through the shared board: `post_message`, `read_board`, and `swarm_wait`.",
-  "Mention `@name` or `@<prefix>` to wake workers; load the `swarm` skill (and `swarm-pane` for",
-  "`<swarmDir>/plan.json`) when orchestrating multiple slices.",
-].join(" ");
+const COORDINATOR_GUIDELINES = [
+  "Use `swarm` (`add`, `fork`, `tasks`, `models`, `model`, `kill`, `title`, `status`) to spawn and manage named workers.",
+  "Coordinate through the shared board (`post_message`, `read_board`, `swarm_wait`) and mention `@name` or `@<prefix>` to wake workers.",
+  "Load the `swarm` skill (and `swarm-pane` for `<swarmDir>/plan.json`) when orchestrating multiple slices.",
+];
 
 export interface UserSettings {
   maxLiveWorkers?: number;
@@ -51,7 +48,7 @@ export interface SwarmExtensionOptions extends UserSettings {
   modelRuntime?: ModelRuntime;
   createSession?: SessionFactory;
   coordinatorWakeMs?: number;
-  watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
+  watchdog?: { scheduler?: WatchdogScheduler };
 }
 
 export interface LoadedUserSettings {
@@ -71,7 +68,6 @@ const SETTING_KEYS = new Set([
   "watchdogIntervalMs",
 ]);
 
-const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -137,8 +133,9 @@ export const resolveSettings = (
   const shutdownTimeoutMs = isPosInt(explicit.shutdownTimeoutMs)
     ? explicit.shutdownTimeoutMs
     : file.shutdownTimeoutMs;
-  const watchdogRaw = explicit.watchdogIntervalMs ?? explicit.watchdog?.intervalMs;
-  const watchdogIntervalMs = isPosInt(watchdogRaw) ? watchdogRaw : file.watchdogIntervalMs;
+  const watchdogIntervalMs = isPosInt(explicit.watchdogIntervalMs)
+    ? explicit.watchdogIntervalMs
+    : file.watchdogIntervalMs;
   return {
     ...(maxLiveWorkers === undefined ? {} : { maxLiveWorkers }),
     workerExtensions,
@@ -149,8 +146,6 @@ export const resolveSettings = (
 
 const modelRef = (model: ExtensionContext["model"]): string | null =>
   model === undefined ? null : `${model.provider}/${model.id}`;
-
-const wakeText = (post: BoardPost): string => `#${post.seq} ${post.member}: ${post.text}`;
 
 /**
  * Pi extension entrypoint for `pi-swarm`: binds one `SwarmSession` per Pi session, lazily
@@ -164,7 +159,6 @@ export const createSwarmExtension = (
   let session: SwarmSession | undefined;
   let closed = false;
   let active = false;
-  let guidancePending = false;
   let wakeBuffer: BoardPost[] = [];
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   let bufferParked = false;
@@ -212,7 +206,7 @@ export const createSwarmExtension = (
     pi.sendMessage(
       {
         customType: "swarm_wake",
-        content: posts.map(wakeText).join("\n"),
+        content: posts.map(formatPostLine).join("\n"),
         display: true,
         details: { posts },
       },
@@ -331,6 +325,7 @@ export const createSwarmExtension = (
     }
     const activateOnAdd: ToolDefinition = {
       ...swarm,
+      promptGuidelines: COORDINATOR_GUIDELINES,
       execute: async (toolCallId, params, signal, onUpdate, ctx) => {
         const result = await swarm.execute(toolCallId, params, signal, onUpdate, ctx);
         if ((params as { action?: string }).action === "add") setActive(ctx, true);
@@ -357,7 +352,6 @@ export const createSwarmExtension = (
       }
       if (!active) {
         setActive(ctx, true);
-        guidancePending = true;
         if (args.trim() !== "") dispatchGoal(args.trim(), ctx);
         else notifyTui(ctx, "swarm mode is active", "info");
         return;
@@ -378,18 +372,6 @@ export const createSwarmExtension = (
       if (!active || bound === undefined || ctx.mode !== "tui") return;
       await openOverlay(ctx, bound);
     },
-  });
-
-  pi.on("before_agent_start", async () => {
-    if (!guidancePending) return;
-    guidancePending = false;
-    return {
-      message: {
-        customType: "swarm_guidance",
-        content: COORDINATOR_GUIDANCE,
-        display: false,
-      },
-    };
   });
 
   pi.on("agent_start", async () => {
@@ -422,7 +404,7 @@ export const createSwarmExtension = (
     pi.sendMessage(
       {
         customType: "swarm_wake",
-        content: unread.map(wakeText).join("\n"),
+        content: unread.map(formatPostLine).join("\n"),
         display: true,
         details: { posts: unread },
       },
@@ -439,7 +421,6 @@ export const createSwarmExtension = (
   pi.on("session_start", async (_event, ctx) => {
     closed = false;
     active = false;
-    guidancePending = false;
     clearWakeTimer();
     try {
       const agentDir = options.agentDir ?? getAgentDir();
@@ -506,7 +487,6 @@ export const createSwarmExtension = (
     if (closed) return;
     closed = true;
     active = false;
-    guidancePending = false;
     clearWakeTimer();
     const bound = session;
     session = undefined;
