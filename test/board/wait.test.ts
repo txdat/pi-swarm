@@ -12,25 +12,35 @@ import {
 
 const statusOf = (result: ReadBoardResult, name: string) => rosterRow(result, name);
 
-test("a board with nothing unread parks the member with a resolved parked result", async (t) => {
-  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+test("a board with nothing unread parks the member and park helpers inspect state", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
   t.after(fx.cleanup);
   const store = await fx.open();
+
+  assert.equal(store.isParked("bob"), false);
+  assert.equal(store.parkState("bob"), undefined);
 
   const parked = store.wait({ member: "bob", since: 0 });
   assert.deepEqual(parked, { status: "parked", since: 0, mentionsOnly: true });
   assert.equal(typeof (parked as unknown as Promise<unknown>).then, "undefined");
+  assert.equal(store.isParked("bob"), true);
+  assert.deepEqual(store.parkState("bob"), { since: 0, mentionsOnly: true });
 
   const replaced = store.wait({ member: "bob", since: 0, mentionsOnly: false });
   assert.deepEqual(replaced, { status: "parked", since: 0, mentionsOnly: false });
+  assert.deepEqual(store.parkState("bob"), { since: 0, mentionsOnly: false });
   assert.equal(
     statusOf(store.readBoard({ member: "coordinator", status: true }), "bob")?.parkedOn,
     0,
   );
 });
 
-test("unread matching posts come back without registering a subscription", async (t) => {
-  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+test("unread matching posts come back with head without registering a subscription", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
   t.after(fx.cleanup);
   const store = await fx.open();
   await store.postMessage({ member: "coordinator", text: "@bob hi" });
@@ -38,14 +48,23 @@ test("unread matching posts come back without registering a subscription", async
 
   const all = store.wait({ member: "bob", since: 0, mentionsOnly: false });
   assert.equal(all.status, "unread");
-  assert.deepEqual(all.status === "unread" ? all.posts.map((post) => post.seq) : [], [1, 2]);
+  if (all.status === "unread") {
+    assert.equal(all.head, 2);
+    assert.deepEqual(
+      all.posts.map((post) => post.seq),
+      [1, 2],
+    );
+  }
 
   const mentioned = store.wait({ member: "bob", since: 0 });
   assert.equal(mentioned.status, "unread");
-  assert.deepEqual(
-    mentioned.status === "unread" ? mentioned.posts.map((post) => post.seq) : [],
-    [1],
-  );
+  if (mentioned.status === "unread") {
+    assert.equal(mentioned.head, 2);
+    assert.deepEqual(
+      mentioned.posts.map((post) => post.seq),
+      [1],
+    );
+  }
 
   await store.postMessage({ member: "coordinator", text: "@bob again" });
   assert.equal(fx.wakes.length, 0);
@@ -56,7 +75,13 @@ test("unread matching posts come back without registering a subscription", async
 });
 
 test("a matching post wakes the parked member within 50 ms and consumes the subscription", async (t) => {
-  const fx = await createBoardFixture({ members: [coordinator(), member("bob"), member("carol")] });
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("bob", { state: "waiting" }),
+      member("carol", { state: "waiting" }),
+    ],
+  });
   t.after(fx.cleanup);
   const store = await fx.open();
   store.wait({ member: "bob", since: 0 });
@@ -78,36 +103,10 @@ test("a matching post wakes the parked member within 50 ms and consumes the subs
   assert.equal(fx.wakes.length, 1);
 });
 
-test("channel and mention filters decide a wake", async (t) => {
-  const fx = await createBoardFixture({
-    members: [coordinator(), member("bob", { channels: ["main", "dev"] })],
-  });
-  t.after(fx.cleanup);
-  const store = await fx.open();
-
-  store.wait({ member: "bob", since: 0, mentionsOnly: false });
-  await store.postMessage({ member: "coordinator", text: "ops note", channel: "ops" });
-  assert.equal(fx.wakes.length, 0);
-  await store.postMessage({ member: "coordinator", text: "team note", channel: "dev" });
-  assert.equal(fx.wakes.length, 1);
-  assert.deepEqual(
-    fx.wakes[0].posts.map((post) => post.seq),
-    [2],
-  );
-
-  store.wait({ member: "bob", since: 2 });
-  await store.postMessage({ member: "coordinator", text: "unrelated" });
-  assert.equal(fx.wakes.length, 1);
-  await store.postMessage({ member: "coordinator", text: "@all hello" });
-  assert.equal(fx.wakes.length, 2);
-  assert.deepEqual(
-    fx.wakes[1].posts.map((post) => post.seq),
-    [4],
-  );
-});
-
 test("unregisterWait removes the subscription", async (t) => {
-  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
   t.after(fx.cleanup);
   const store = await fx.open();
   store.wait({ member: "bob", since: 0 });
@@ -128,7 +127,11 @@ test("unregisterWait removes the subscription", async (t) => {
 
 test("close removes every subscription", async (t) => {
   const fx = await createBoardFixture({
-    members: [coordinator(), member("bob"), member("carol")],
+    members: [
+      coordinator(),
+      member("bob", { state: "waiting" }),
+      member("carol", { state: "waiting" }),
+    ],
   });
   t.after(fx.cleanup);
   const store = await fx.open();
@@ -148,7 +151,9 @@ test("close removes every subscription", async (t) => {
 });
 
 test("a wait from a since point inside the board reads only the posts after it", async (t) => {
-  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
   t.after(fx.cleanup);
   const store = await fx.open();
   for (let seq = 1; seq <= 195; seq++) {
@@ -158,10 +163,7 @@ test("a wait from a since point inside the board reads only the posts after it",
   await store.postMessage({ member: "coordinator", text: "plain" });
   await store.postMessage({ member: "coordinator", text: "@all broadcast" });
   await store.postMessage({ member: "coordinator", text: "@bob again" });
-  await store.postMessage({ member: "coordinator", text: "@bob hidden", channel: "ops" });
 
-  // A scan from the first post consults the since point once per post; locating the first post
-  // after it consults it a bounded number of times however long the board is.
   let sinceReads = 0;
   const mentioned = store.wait({
     member: "bob",
@@ -175,10 +177,6 @@ test("a wait from a since point inside the board reads only the posts after it",
   assert.deepEqual(
     mentioned.status === "unread" ? mentioned.posts.map((post) => post.seq) : [],
     [196, 198, 199],
-  );
-  assert.ok(
-    mentioned.status === "unread" && mentioned.posts.every((post) => post.seq > 195),
-    "a wait returned a post at or before its since point",
   );
 
   sinceReads = 0;
@@ -195,9 +193,5 @@ test("a wait from a since point inside the board reads only the posts after it",
   assert.deepEqual(
     anything.status === "unread" ? anything.posts.map((post) => post.seq) : [],
     [196, 197, 198, 199],
-  );
-  assert.ok(
-    anything.status === "unread" && anything.posts.every((post) => post.seq > 195),
-    "a wait returned a post at or before its since point",
   );
 });

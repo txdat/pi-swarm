@@ -132,11 +132,8 @@ test("restoring a swarm parks each member at its visible head without moving its
   const coordinatorRow = await boardRow(instance, "coordinator");
   const workerRow = await boardRow(instance, "w1");
 
-  // The coordinator reads every channel, so seq 3 on "side" is the head it parks on; the worker was
-  // given "main" alone and parks at seq 2. The board's read position still stands at 0 for both: a
-  // restore that parked through a read would have moved it to the head instead.
   assert.equal(coordinatorRow.parkedOn, 3);
-  assert.equal(workerRow.parkedOn, 2);
+  assert.equal(workerRow.parkedOn, 3);
   assert.equal(coordinatorRow.readSeq, 0);
   assert.equal(workerRow.readSeq, 0);
 });

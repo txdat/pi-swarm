@@ -154,10 +154,12 @@ async function createCacheHarness(
     members: () =>
       roster.members().map((member) => ({
         name: member.name,
-        role: member.role,
         state: member.state,
         model: member.model,
-        channels: [...member.channels],
+        workspace: {
+          mode: member.workspaceRecord?.mode ?? ("inherit" as const),
+          path: member.workspaceRecord?.path ?? "",
+        },
         spawner: member.spawner,
         depth: member.depth,
       })),

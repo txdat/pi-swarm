@@ -1,12 +1,12 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelRuntime, SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { BoardStore, MemberRole } from "../board/board-store.ts";
+import type { BoardStore } from "../board/board-store.ts";
 import type {
   WorkspaceManager,
   WorkspaceMode,
   WorkspaceRecord,
 } from "../workspace/workspace-manager.ts";
-import type { RosterStore } from "./roster.ts";
+import type { MemberRole, RosterStore } from "./roster.ts";
 import type {
   BaseResourceLoaderFactory,
   SessionFactory,

@@ -79,8 +79,7 @@ const modelRef = (model: ExtensionContext["model"]): string | null =>
   model === undefined ? null : `${model.provider}/${model.id}`;
 
 /** One board post as a wake line, so a woken member knows which post reached it. */
-const wakeText = (post: BoardPost): string =>
-  `#${post.seq} ${post.member} in ${post.channel}: ${post.text}`;
+const wakeText = (post: BoardPost): string => `#${post.seq} ${post.member} in main: ${post.text}`;
 
 /**
  * The pi-swarm extension: one `SwarmSession` per Pi session, the coordinator's four tools, lazy
@@ -155,7 +154,7 @@ export const createSwarmExtension = (
   const panelSource = (bound: SwarmSession, cwd: string): SwarmPanelSource => ({
     title: () => bound.roster.title,
     members: () => bound.roster.members(),
-    posts: (limit) => bound.board.recentPosts(COORDINATOR, limit),
+    posts: (limit) => bound.board.recentPosts(limit),
     plan: () => readPlan(path.join(bound.swarmDir, "plan.json")),
     planFile: path.join(bound.swarmDir, "plan.json"),
     // A live member's conversation already sits in memory, so the panel is handed the session itself

@@ -38,7 +38,6 @@ const post = (seq: number, text: string): BoardPost => ({
   seq,
   ts: "2025-01-01T00:00:00.000Z",
   member: "w1",
-  channel: "main",
   text,
   mentions: [],
 });

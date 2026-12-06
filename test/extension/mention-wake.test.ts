@@ -338,7 +338,7 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
   assert.equal((await boardRow(second, "w1")).parkedOn, null);
 });
 
-test("an @all post wakes each live member that can see its channel, once", async (t) => {
+test("an @all post wakes each live member once", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   harness.respond([fauxAssistantMessage("first done"), fauxAssistantMessage("second done")]);
@@ -353,7 +353,6 @@ test("an @all post wakes each live member that can see its channel, once", async
     action: "add",
     name: "w2",
     brief: "second",
-    channels: ["main", "side"],
     model: harness.modelRef,
   });
   await harness.sessionFor("w1").waitForIdle();
@@ -366,20 +365,24 @@ test("an @all post wakes each live member that can see its channel, once", async
   assert.deepEqual(promptsFor(harness, "w1"), ["first"]);
   assert.deepEqual(promptsFor(harness, "w2"), ["second"]);
 
-  harness.respond([fauxAssistantMessage("looked")]);
-  const receipt = await post(instance, "@all take a look", "side");
+  harness.respond([fauxAssistantMessage("looked"), fauxAssistantMessage("looked")]);
+  const receipt = await post(instance, "@all take a look");
 
   assert.deepEqual(receipt.warnings, []);
   await waitFor(
-    () => promptsFor(harness, "w2").length,
-    (count) => count === 2,
-    "the broadcast prompt of the visible member",
+    () => promptsFor(harness, "w1").length === 2 && promptsFor(harness, "w2").length === 2,
+    Boolean,
+    "the broadcast prompt of both members",
   );
-  assert.deepEqual(promptsFor(harness, "w1"), ["first"]);
+  assert.deepEqual(promptsFor(harness, "w1"), [
+    "first",
+    "#3 coordinator in main: @all take a look",
+  ]);
   assert.deepEqual(promptsFor(harness, "w2"), [
     "second",
-    "#3 coordinator in side: @all take a look",
+    "#3 coordinator in main: @all take a look",
   ]);
+  await harness.sessionFor("w1").waitForIdle();
   await harness.sessionFor("w2").waitForIdle();
 
   const woken = await waitFor(
@@ -388,7 +391,7 @@ test("an @all post wakes each live member that can see its channel, once", async
     "the delivered row of the visible member",
   );
   assert.ok(woken.readSeq >= 3);
-  assert.equal((await boardRow(instance, "w1")).readSeq, 0);
+  assert.ok((await boardRow(instance, "w1")).readSeq >= 3);
 });
 
 test("a mention of a killed member still warns and wakes the live member beside it", async (t) => {
@@ -489,42 +492,11 @@ test("a mention wakes a monitor that ended its tick without parking", async (t) 
   assert.equal(promptsFor(harness, "mon").length, 2);
 });
 
-test("a mention the post's channel cannot reach is reported instead of looking successful", async (t) => {
-  const harness = await createExtensionHarness();
-  t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("first job done")]);
-  const instance = await harness.start();
-  await instance.call("swarm", {
-    action: "add",
-    name: "w1",
-    brief: "do the first job",
-    model: harness.modelRef,
-  });
-  await harness.sessionFor("w1").waitForIdle();
-
-  const idle = await idleRow(instance, "w1");
-  assert.equal(idle.readSeq, 0);
-  assert.deepEqual(promptsFor(harness, "w1"), ["do the first job"]);
-
-  const receipt = await post(instance, "@w1 secret", "side");
-
-  assert.deepEqual(receipt.warnings, [
-    'mention @w1 not delivered: the post is on channel "side", which @w1 does not see',
-  ]);
-  assert.equal(receipt.seq, 2);
-  assert.deepEqual(promptsFor(harness, "w1"), ["do the first job"]);
-  const row = await boardRow(instance, "w1");
-  assert.equal(row.readSeq, 0);
-  assert.equal(row.parkedOn, null);
-});
-
-test("a mention of the coordinator on a worker's own channel wakes it without a warning", async (t) => {
+test("a mention of the coordinator wakes it without a warning", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   harness.respond([
-    fauxAssistantMessage([
-      fauxToolCall("post_message", { text: "@coordinator please check", channel: "backend" }),
-    ]),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator please check" })]),
     fauxAssistantMessage("posted"),
   ]);
   const instance = await harness.start();
@@ -533,7 +505,6 @@ test("a mention of the coordinator on a worker's own channel wakes it without a 
     action: "add",
     name: "w1",
     brief: "watch backend",
-    channels: ["main", "backend"],
     model: harness.modelRef,
   });
 
@@ -544,23 +515,19 @@ test("a mention of the coordinator on a worker's own channel wakes it without a 
   );
   await harness.sessionFor("w1").waitForIdle();
 
-  // The brief is seq 1 on "main" and the worker's own post is seq 2 on the channel it was given,
-  // which the coordinator was never assigned: it reaches the coordinator by role, not by a channel.
   const [wake] = instance.pi.sent;
   assert.equal(wake.message.customType, "swarm_wake");
-  assert.equal(wake.message.content, "#2 w1 in backend: @coordinator please check");
+  assert.equal(wake.message.content, "#2 w1 in main: @coordinator please check");
   const posts = (wake.message.details as { posts: Record<string, unknown>[] }).posts;
   assert.equal(posts.length, 1);
   assert.equal(posts[0].seq, 2);
   assert.equal(posts[0].member, "w1");
-  assert.equal(posts[0].channel, "backend");
 
   const receipts = toolResults(harness.sessionFor("w1"))
     .map((result) => JSON.parse(result.text) as Receipt)
     .filter((receipt) => typeof receipt.seq === "number");
   assert.deepEqual(receipts, [{ seq: 2, mentions: ["coordinator"], warnings: [] }]);
 
-  // The park's hand-over and the observer's route must not both take the one post.
   assert.equal(instance.pi.sent.length, 1);
 });
 

@@ -1,9 +1,10 @@
 import { mkdir, open as openFile, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
-import type { MemberRole } from "../board/board-store.ts";
 import type { WorkspaceRecord } from "../workspace/workspace-manager.ts";
 import { SwarmError } from "./errors.ts";
 import { validateName } from "./names.ts";
+
+export type MemberRole = "coordinator" | "worker" | "monitor";
 
 /** A member's lifecycle state; `spawning` exists only before its session does. */
 export type RosterState = "spawning" | "working" | "waiting" | "stopped" | "killed";

@@ -1,5 +1,5 @@
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { COORDINATOR, detail, MAIN_CHANNEL, type RuntimeCore } from "./worker-core.ts";
+import { COORDINATOR, detail, type RuntimeCore } from "./worker-core.ts";
 import { armIdleTimeout, clearIdleTimeout } from "./worker-idle.ts";
 import { flushWakes } from "./worker-wake.ts";
 
@@ -174,6 +174,5 @@ export async function report(core: RuntimeCore, name: string, text: string): Pro
   await core.board.postMessage({
     member: name,
     text: `@${target} ${text}`,
-    channel: member?.channels[0] ?? MAIN_CHANNEL,
   });
 }

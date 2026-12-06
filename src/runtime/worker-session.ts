@@ -13,8 +13,8 @@ import {
   type Theme,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import type { MemberRole } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
+import type { MemberRole } from "./roster.ts";
 import { runInWorkerSpawnContext } from "./spawn-context.ts";
 
 const MAIN_CHANNEL = "main";

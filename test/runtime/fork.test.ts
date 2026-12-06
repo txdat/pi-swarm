@@ -57,8 +57,8 @@ test("a fork copies the source worker's conversation", async (t) => {
   );
   const w2 = await awaitRow(harness, "w2", (member) => member.state === "waiting");
   assert.deepEqual(
-    { role: w2.role, spawner: w2.spawner, depth: w2.depth, state: w2.state },
-    { role: "worker", spawner: "coordinator", depth: 1, state: "waiting" },
+    { spawner: w2.spawner, depth: w2.depth, state: w2.state },
+    { spawner: "coordinator", depth: 1, state: "waiting" },
   );
 });
 

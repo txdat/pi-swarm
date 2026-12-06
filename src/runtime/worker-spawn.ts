@@ -1,7 +1,7 @@
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { WorkspaceRecord } from "../workspace/workspace-manager.ts";
 import { SwarmError } from "./errors.ts";
-import { detail, type LiveWorker, MAIN_CHANNEL, type RuntimeCore } from "./worker-core.ts";
+import { detail, type LiveWorker, type RuntimeCore } from "./worker-core.ts";
 import { startWorkerSession } from "./worker-session.ts";
 import type { SpawnedWorker, SpawnWorkerInput } from "./worker-types.ts";
 
@@ -44,6 +44,7 @@ async function startSpawn(
   const { board, roster, state, workspace } = core;
   if (state.closed) throw new SwarmError("the swarm is shutting down and cannot spawn a worker");
   const model = core.resolveModel(input.model);
+  const spawnStartSeq = board.head();
   await roster.add({
     name: input.name,
     role: input.role,
@@ -159,14 +160,9 @@ async function startSpawn(
   // row then becomes `working` in one write that also records the session file and the workspace,
   // and `dispatch` below finds it already `working` and writes nothing: two durable states, one
   // write each, is the whole cost of a spawn's own roster.
-  const channel = input.channels[0] ?? MAIN_CHANNEL;
   const receipt = await board.postMessage({
     member: input.caller,
     text: `@${input.name} ${input.brief}`.trimEnd(),
-    channel,
-    // The spawn's own `dispatch` below is the brief's delivery, so the post observer must record
-    // that hand-over instead of reporting the mention as one no route took.
-    deliversTo: input.name,
   });
 
   // The turn covers this spawn's brief append, so the names after it cannot append a brief between
@@ -188,6 +184,14 @@ async function startSpawn(
   // `killed` write behind that `working` write, so the row is re-read instead of trusted, and a
   // spawn whose member is no longer live never reports one.
   if (!stillLive()) await abandon();
+
+  // Queue any mention that arrived while this worker was still spawning (before its brief).
+  const window = board.wait({ member: input.name, since: spawnStartSeq, mentionsOnly: true });
+  board.unregisterWait(input.name);
+  if (window.status === "unread") {
+    const earlier = window.posts.filter((post) => post.seq < receipt.seq);
+    if (earlier.length > 0) live.pending.push(...earlier);
+  }
 
   await core.dispatch(input.name, input.brief);
 

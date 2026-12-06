@@ -1,5 +1,4 @@
-import type { MemberRole } from "../board/board-store.ts";
-import type { RosterMember } from "./roster.ts";
+import type { MemberRole, RosterMember } from "./roster.ts";
 
 export type SwarmAction = "add" | "status" | "models" | "model" | "kill" | "title";
 

@@ -416,7 +416,6 @@ test("a mention of the parked coordinator sends one wake message", async (t) => 
   assert.equal(posts.length, 1);
   assert.equal(posts[0].seq, 2);
   assert.equal(posts[0].member, "w1");
-  assert.equal(posts[0].channel, "main");
   assert.equal(posts[0].text, "@coordinator please check");
   assert.deepEqual(posts[0].mentions, ["coordinator"]);
   assert.equal(typeof posts[0].ts, "string");

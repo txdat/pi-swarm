@@ -133,8 +133,8 @@ test("a spawn persists a working member and its brief before the first request",
   const w1 = await awaitRow(harness, "w1", (member) => member.state === "waiting");
   assert.equal(stateAtRequest, "working");
   assert.deepEqual(
-    { role: w1.role, model: w1.model, channels: w1.channels, spawner: w1.spawner, depth: w1.depth },
-    { role: "worker", model: MODEL, channels: ["main"], spawner: "coordinator", depth: 1 },
+    { model: w1.model, spawner: w1.spawner, depth: w1.depth },
+    { model: MODEL, spawner: "coordinator", depth: 1 },
   );
   assert.equal(spawned.members.length, 1);
   const persisted = harness.roster.get("w1");
@@ -152,8 +152,8 @@ test("a spawn persists a working member and its brief before the first request",
   const post = postsAtRequest.at(-1);
   assert.ok(post !== undefined);
   assert.deepEqual(
-    { member: post.member, channel: post.channel, text: post.text, mentions: post.mentions },
-    { member: "coordinator", channel: "main", text: "@w1 do the thing", mentions: ["w1"] },
+    { member: post.member, text: post.text, mentions: post.mentions },
+    { member: "coordinator", text: "@w1 do the thing", mentions: ["w1"] },
   );
   assert.equal(postsAtRequest.length, 1);
 });

@@ -1,12 +1,11 @@
 import { stat } from "node:fs/promises";
-import type { MemberRole } from "../board/board-store.ts";
 import { memberTable, NO_BOARD_STATE, type RosterRow } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import { authorize, DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { SwarmError } from "./errors.ts";
 import { DEFAULT_MAX_LIVE_WORKERS, liveWorkerCount } from "./live-workers.ts";
 import { expandNames, taskNames } from "./names.ts";
-import type { RosterMember, RosterState } from "./roster.ts";
+import type { MemberRole, RosterMember, RosterState } from "./roster.ts";
 import { RosterStore } from "./roster.ts";
 import type {
   KilledWorker,
@@ -372,7 +371,21 @@ export class SwarmOrchestrator {
     // "status" })` reports cannot disagree with the one `read_board({ status: true })` reports. A
     // killed member is absent from both tables and only counted, which is the projection's rule.
     const table =
-      this.options.memberTable?.() ?? memberTable(this.roster.members(), () => NO_BOARD_STATE);
+      this.options.memberTable?.() ??
+      memberTable(
+        this.roster.members().map((m) => ({
+          name: m.name,
+          state: m.state,
+          model: m.model,
+          workspace: {
+            mode: m.workspaceRecord?.mode ?? "inherit",
+            path: m.workspaceRecord?.path ?? "",
+          },
+          spawner: m.spawner,
+          depth: m.depth,
+        })),
+        () => NO_BOARD_STATE,
+      );
     return { title: this.roster.title, members: table.members, killedCount: table.killedCount };
   }
 

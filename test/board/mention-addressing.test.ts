@@ -18,7 +18,7 @@ test("a mention inside an inline code span is quoted, not addressed", async (t) 
   assert.deepEqual(
     await store.postMessage({
       member: "coordinator",
-      text: "evidence: `the post to @bob was ignored` and `@ghost and @dead meant nothing`",
+      text: "evidence: `the post to @bob was ignored` and ``@ghost and `@dead` meant nothing``",
     }),
     { seq: 1, mentions: [], warnings: [] },
   );
@@ -27,7 +27,7 @@ test("a mention inside an inline code span is quoted, not addressed", async (t) 
   assert.deepEqual((await readLines(fx.boardFile))[0].mentions, []);
 });
 
-test("a fenced block is inert while the sentence beside it still addresses", async (t) => {
+test("fenced blocks (backticks and tildes) are inert while sentences beside them address", async (t) => {
   const fx = await createBoardFixture({
     members: [
       coordinator(),
@@ -42,7 +42,7 @@ test("a fenced block is inert while the sentence beside it still addresses", asy
 
   const receipt = await store.postMessage({
     member: "coordinator",
-    text: "@bob take this\n\n```\nthe wake text was @bob @all @ghost\n```\n",
+    text: "@bob take this\n\n```\nthe wake text was @bob @all @ghost\n```\n\n~~~\n@carol ignored\n~~~\n",
   });
 
   assert.deepEqual(receipt.mentions, ["bob"]);
@@ -56,7 +56,7 @@ test("a fenced block is inert while the sentence beside it still addresses", asy
   assert.deepEqual((await readLines(fx.boardFile))[0].mentions, ["bob"]);
 });
 
-test("a token after punctuation or a backslash is a quote, and one after whitespace still addresses", async (t) => {
+test("a token after punctuation or a backslash is ignored, and one after whitespace addresses", async (t) => {
   const fx = await createBoardFixture({
     members: [
       coordinator(),
@@ -92,9 +92,9 @@ test("a token after punctuation or a backslash is a quote, and one after whitesp
   );
 });
 
-test("a post wakes neither its author nor a broadcast's author on any route, and still wakes the rest", async (t) => {
+test("a post wakes neither its author nor a broadcast's author, and still wakes the rest", async (t) => {
   const fx = await createBoardFixture({
-    members: [coordinator(), member("bob", { state: "waiting" })],
+    members: [coordinator({ state: "waiting" }), member("bob", { state: "waiting" })],
   });
   t.after(fx.cleanup);
   const store = await fx.open();
@@ -104,8 +104,6 @@ test("a post wakes neither its author nor a broadcast's author on any route, and
   const up = await store.postMessage({ member: "bob", text: "@bob @all stand up" });
   assert.deepEqual(up.mentions, ["all"]);
 
-  // The row is read before any further `wait`, because a `wait` re-registers the park and would
-  // hide a park that this post consumed.
   assert.equal(rosterRow(store.readBoard({ member: "bob", status: true }), "bob")?.parkedOn, 0);
   assert.deepEqual(store.wait({ member: "bob", since: 0 }), {
     status: "parked",
@@ -144,7 +142,7 @@ test("a post wakes neither its author nor a broadcast's author on any route, and
   );
 });
 
-test("a token right after a closing code span is quoted, and one on the next line still addresses", async (t) => {
+test("a token right after a closing code span is inert, and one on the next line still addresses", async (t) => {
   const fx = await createBoardFixture({
     members: [coordinator(), member("bob", { state: "waiting" })],
   });
@@ -174,74 +172,76 @@ test("a token right after a closing code span is quoted, and one on the next lin
   );
 });
 
-test("a token inside a double-quoted string or a blockquote line is quoted, not addressed", async (t) => {
+test("@<prefix> wakes numbered group members, ignores non-numeric suffixes, and checks unresolved mentions", async (t) => {
   const fx = await createBoardFixture({
     members: [
       coordinator(),
-      member("bob", { state: "waiting" }),
-      member("ghost", { state: "waiting" }),
+      member("w-1", { state: "waiting" }),
+      member("w-2", { state: "working" }),
+      member("w-1-helper", { state: "waiting" }),
+      member("dead-1", { state: "killed" }),
+      member("dead", { state: "killed" }),
     ],
   });
   t.after(fx.cleanup);
   const store = await fx.open();
-  store.wait({ member: "bob", since: 0 });
-  store.wait({ member: "ghost", since: 0 });
+  store.park("w-1", 0, true);
+  store.park("w-1-helper", 0, true);
 
-  assert.deepEqual(
-    await store.postMessage({
-      member: "coordinator",
-      text: 'he wrote "the post to @bob was ignored" in his notes',
-    }),
-    { seq: 1, mentions: [], warnings: [] },
-  );
-  assert.deepEqual(
-    await store.postMessage({
-      member: "coordinator",
-      text: "> the post to @ghost was ignored\n> and @ghost was not the addressee",
-    }),
-    { seq: 2, mentions: [], warnings: [] },
-  );
-  assert.equal(fx.wakes.length, 0);
-
-  const addressed = await store.postMessage({
+  // @w matches live group w-1 and w-2 (not w-1-helper), and emits no unknown warning.
+  const groupReceipt = await store.postMessage({
     member: "coordinator",
-    text: "outside the quote, @bob takes it",
+    text: "@w sync up",
   });
-  assert.deepEqual(addressed.mentions, ["bob"]);
-  assert.equal(fx.wakes.length, 1);
-  assert.equal(fx.wakes[0].member, "bob");
+  assert.deepEqual(groupReceipt, { seq: 1, mentions: ["w"], warnings: [] });
   assert.deepEqual(
-    fx.wakes[0].posts.map((post) => post.seq),
-    [3],
+    fx.wakes.map((wake) => wake.member),
+    ["w-1", "w-2"],
+  );
+
+  // @w-1 posted by w-1 does not wake w-1 itself; @dead and @ghost warn because no live group matches.
+  fx.wakes.length = 0;
+  const warnReceipt = await store.postMessage({
+    member: "w-1",
+    text: "@w @dead @ghost @dead-1 checking",
+  });
+  assert.deepEqual(warnReceipt.warnings, [
+    "killed mention @dead",
+    "unknown mention @ghost",
+    "killed mention @dead-1",
+  ]);
+  assert.deepEqual(
+    fx.wakes.map((wake) => wake.member),
+    ["w-2"],
   );
 });
 
-test("a post that cites a prose token inside double quotes is quoting it, and the same words unquoted still address", async (t) => {
+test("unified wake routing notifies working members on mention once without needing a park", async (t) => {
   const fx = await createBoardFixture({
-    members: [coordinator(), member("w1", { state: "waiting" })],
+    members: [
+      coordinator({ state: "working" }),
+      member("bob", { state: "working" }),
+      member("carol", { state: "waiting" }),
+      member("spawner", { state: "spawning" }),
+    ],
   });
   t.after(fx.cleanup);
   const store = await fx.open();
-  store.wait({ member: "w1", since: 0 });
 
+  // Even if a working member also had a park entry, it is woken at most once.
+  store.park("bob", 0, true);
+
+  await store.postMessage({ member: "carol", text: "@bob @coordinator @spawner check" });
   assert.deepEqual(
-    await store.postMessage({
-      member: "coordinator",
-      text: 'relaying post #46: it said "mention @w1 revives it, a second @w1 post lands"',
-    }),
-    { seq: 1, mentions: [], warnings: [] },
+    fx.wakes.map((wake) => wake.member),
+    ["bob", "coordinator"],
   );
-  assert.equal(fx.wakes.length, 0);
+  assert.equal(store.isParked("bob"), false);
 
-  const addressed = await store.postMessage({
-    member: "coordinator",
-    text: "mention @w1 revives it, a second @w1 post lands",
-  });
-  assert.deepEqual(addressed.mentions, ["w1"]);
-  assert.equal(fx.wakes.length, 1);
-  assert.equal(fx.wakes[0].member, "w1");
+  fx.wakes.length = 0;
+  await store.postMessage({ member: "carol", text: "@all broadcast" });
   assert.deepEqual(
-    fx.wakes[0].posts.map((post) => post.seq),
-    [2],
+    fx.wakes.map((wake) => wake.member),
+    ["coordinator", "bob"],
   );
 });

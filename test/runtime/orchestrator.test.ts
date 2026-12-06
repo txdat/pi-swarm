@@ -41,10 +41,9 @@ test("status lists every live member for any known caller", async () => {
     const rows: RosterRow[] = [
       {
         name: "coordinator",
-        role: "coordinator",
         state: "working",
         model: "anthropic/claude-sonnet-4",
-        channels: ["main"],
+        workspace: { mode: "inherit", path: "" },
         spawner: null,
         depth: 0,
         parkedOn: null,
@@ -55,10 +54,9 @@ test("status lists every live member for any known caller", async () => {
       },
       {
         name: "w1",
-        role: "worker",
         state: "waiting",
         model: "openai/gpt-5",
-        channels: ["main"],
+        workspace: { mode: "inherit", path: "" },
         spawner: "coordinator",
         depth: 1,
         parkedOn: 5,
@@ -69,10 +67,9 @@ test("status lists every live member for any known caller", async () => {
       },
       {
         name: "m1",
-        role: "monitor",
         state: "spawning",
         model: null,
-        channels: ["main"],
+        workspace: { mode: "inherit", path: "" },
         spawner: "coordinator",
         depth: 1,
         parkedOn: null,

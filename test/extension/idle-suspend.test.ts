@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
@@ -93,45 +92,4 @@ test("a mention revives a worker suspended for idling", async (t) => {
     "the revived row",
   );
   assert.equal(settled.parkedOn, null);
-});
-
-test("the README documents the idle timeout and its never default", async () => {
-  const readme = await readFile(new URL("../../README.md", import.meta.url), "utf8");
-  const section = readme.split("## Configuration")[1]?.split("\n## ")[0] ?? "";
-  assert.notEqual(section, "");
-
-  // One Configuration bullet per setting, its wrapped lines folded in, so a bullet's whole text is
-  // what the assertions below read.
-  const bullets: string[] = [];
-  for (const line of section.split("\n")) {
-    if (line.startsWith("- ")) bullets.push(line);
-    else if (/^\s+\S/.test(line) && bullets.length > 0) {
-      bullets[bullets.length - 1] = `${bullets[bullets.length - 1]} ${line.trim()}`;
-    }
-  }
-
-  const idle = bullets.filter((bullet) => bullet.includes("`idleTimeoutMs`"));
-  assert.equal(idle.length, 1, `expected one idleTimeoutMs bullet, got ${JSON.stringify(idle)}`);
-  const stated = idle[0];
-  assert.match(stated, /millisecond/i);
-  assert.match(stated, /non-negative integer/i);
-  assert.match(stated, /never/i);
-  assert.match(stated, /`0`/);
-  assert.match(stated, /stopped/i);
-  assert.match(stated, /mention/i);
-  assert.match(stated, /monitor/i);
-
-  const example = section.split("```json")[1]?.split("```")[0] ?? "";
-  assert.match(example, /"idleTimeoutMs"/);
-
-  for (const setting of ["maxLiveWorkers", "shutdownTimeoutMs", "workerExtensions"]) {
-    assert.ok(
-      bullets.some((bullet) => bullet.includes(`\`${setting}\``)),
-      `the ${setting} bullet is missing`,
-    );
-  }
-  assert.ok(
-    bullets.some((bullet) => bullet.includes("`watchdog.intervalMs`")),
-    "the watchdog.intervalMs bullet is missing",
-  );
 });

@@ -71,7 +71,7 @@ const result = (value: unknown) => ({
 const postView = (post: BoardPost) => ({
   seq: post.seq,
   member: post.member,
-  channel: post.channel,
+  channel: "main",
   text: post.text,
 });
 
@@ -148,8 +148,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     description:
       "Append a message to the shared board as the calling member. Mention @name, @all, or @coordinator to wake a parked member.",
     parameters: postParameters,
-    execute: async (_toolCallId, params) =>
-      result(await runtime.post(caller, params.text, params.channel)),
+    execute: async (_toolCallId, params) => result(await runtime.post(caller, params.text)),
   };
 
   const readBoard: ToolDefinition<typeof readParameters> = {
@@ -165,7 +164,6 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
             ...(params.since === undefined ? {} : { since: params.since }),
             ...(params.limit === undefined ? {} : { limit: params.limit }),
             ...(params.seqs === undefined ? {} : { seqs: params.seqs }),
-            ...(params.channel === undefined ? {} : { channel: params.channel }),
             ...(params.status === undefined ? {} : { status: params.status }),
           }),
         ),

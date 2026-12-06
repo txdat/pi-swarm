@@ -208,13 +208,11 @@ const postLines = (
     .map((line) => `  ${formatScreenshotLine(line, options, baseDir)}`);
   const seq = paint.fg("dim", `#${post.seq}`);
   const author = paint.fg("accent", post.member);
-  const where = post.channel === "main" ? "" : paint.fg("dim", ` #${post.channel}`);
-  // A post that is only a screenshot keeps its `#seq` marker and prints the path on the same line.
   if (prose === "") {
     const [first] = shots;
-    return first === undefined ? [] : [`${seq} ${author}${where}:${first.trimStart()}`];
+    return first === undefined ? [] : [`${seq} ${author}:${first.trimStart()}`];
   }
-  return [`${seq} ${author}${where}: ${prose}`, ...shots];
+  return [`${seq} ${author}: ${prose}`, ...shots];
 };
 
 /** A summary comes only from the plan's own entries, so a worker named `constructor` borrows none. */

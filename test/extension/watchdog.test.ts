@@ -81,7 +81,6 @@ const post = (seq: number, from: string, text: string, mentions: string[] = []):
   seq,
   ts: "2025-01-01T00:00:00.000Z",
   member: from,
-  channel: "main",
   text,
   mentions,
 });

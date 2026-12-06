@@ -73,7 +73,6 @@ const waitingInBoth = (view: Tables): boolean =>
 
 /** The twelve fields a status row reports, sorted, so a row that gains or loses one is named. */
 const ROW_FIELDS = [
-  "channels",
   "depth",
   "lastPostSeq",
   "lastPostTs",
@@ -82,9 +81,9 @@ const ROW_FIELDS = [
   "parkedMode",
   "parkedOn",
   "readSeq",
-  "role",
   "spawner",
   "state",
+  "workspace",
 ];
 
 /** One untyped status row, so a test can assert the field set a table reports. */

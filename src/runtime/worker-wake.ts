@@ -3,8 +3,7 @@ import type { RuntimeCore } from "./worker-core.ts";
 import { revive } from "./worker-revival.ts";
 
 /** The text a wake dispatches, so the worker knows which post woke it without reading the board. */
-const wakeText = (post: BoardPost): string =>
-  `#${post.seq} ${post.member} in ${post.channel}: ${post.text}`;
+const wakeText = (post: BoardPost): string => `#${post.seq} ${post.member} in main: ${post.text}`;
 
 /** The `BoardStore` wake handler: queue the posts and hand them to the session when it can take them. */
 export async function wake(
@@ -108,9 +107,7 @@ export function parkedAt(core: RuntimeCore, name: string): number | null {
 }
 
 /** The seq of the last post a member may see, where a member that holds no park re-parks. */
-export function visibleHead(core: RuntimeCore, name: string): number {
-  // Reading here must not look like a read by the member: the newest visible post comes from
-  // `recentPosts`, which moves no read position, the same expression a restore parks at.
-  const recent = core.board.recentPosts(name, 1);
+export function visibleHead(core: RuntimeCore, _name: string): number {
+  const recent = core.board.recentPosts(1);
   return recent.at(-1)?.seq ?? 0;
 }

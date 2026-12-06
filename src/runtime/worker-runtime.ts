@@ -169,12 +169,10 @@ export class WorkerRuntime {
   async post(
     caller: string,
     text: string,
-    channel?: string,
   ): Promise<{ seq: number; mentions: string[]; warnings: string[] }> {
     const receipt = await this.#core.board.postMessage({
       member: caller,
       text,
-      ...(channel === undefined ? {} : { channel }),
     });
     // A revival a mention starts runs after its post is durable, so the board's synchronous wake
     // cannot carry the outcome, and the reopen is awaited here instead: this receipt is the one
