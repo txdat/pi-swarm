@@ -662,3 +662,53 @@ test("a @coordinator post between flushCoordinatorWake and agent_start is never 
   assert.equal(running.state, "working");
   assert.equal(running.parkedOn, null);
 });
+
+test("mid-turn read_board or swarm_wait suppresses redundant swarm_wake follow-ups at agent_settled", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ready-1"), fauxAssistantMessage("ready-2")]);
+  const instance = await harness.start();
+  await instance.call("swarm", { action: "add", name: "w1", brief: "s1", model: harness.modelRef });
+  await harness.sessionFor("w1").waitForIdle();
+  await instance.call("swarm", { action: "add", name: "w2", brief: "s2", model: harness.modelRef });
+  await harness.sessionFor("w2").waitForIdle();
+
+  await instance.emit("agent_start", {});
+
+  // w1 mentions coordinator while working; coordinator consumes it via read_board.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator ping-1" })]),
+    fauxAssistantMessage("ok-1"),
+  ]);
+  await post(instance, "@w1 step-1");
+  await harness.sessionFor("w1").waitForIdle();
+  await instance.call("read_board", { since: 2 });
+
+  // w2 mentions coordinator while working; coordinator consumes it via swarm_wait.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator ping-2" })]),
+    fauxAssistantMessage("ok-2"),
+  ]);
+  await post(instance, "@w2 step-2");
+  await harness.sessionFor("w2").waitForIdle();
+  await instance.call("swarm_wait", { since: 4 });
+
+  // No wakes sent during working, and none replayed on agent_settled since all were read.
+  await instance.emit("agent_settled", {});
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(instance.pi.sent.length, 0);
+
+  // An unread mention arriving while working flushes once on agent_settled.
+  await instance.emit("agent_start", {});
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator unread-ping" })]),
+    fauxAssistantMessage("ok-3"),
+  ]);
+  await post(instance, "@w1 step-3");
+  await harness.sessionFor("w1").waitForIdle();
+  assert.equal(instance.pi.sent.length, 0);
+
+  await instance.emit("agent_settled", {});
+  assert.equal(instance.pi.sent.length, 1);
+  assert.match(String(instance.pi.sent[0].message.content), /#8 w1: @coordinator unread-ping/);
+});

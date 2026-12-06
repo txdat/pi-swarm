@@ -198,13 +198,16 @@ export const createSwarmExtension = (
 
   const flushCoordinatorWake = (): void => {
     wakeTimer = undefined;
-    if (closed || wakeBuffer.length === 0) {
+    const bound = session;
+    if (closed || bound === undefined || wakeBuffer.length === 0) {
       wakeBuffer = [];
       return;
     }
+    const readSeq = bound.board.counters(COORDINATOR).readSeq;
+    const posts = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
+    if (posts.length === 0) return;
     // Keep the buffer park armed until `agent_start` transitions coordinator to `"working"` so
     // any `@coordinator` post arriving between sendMessage and `agent_start` is never dropped.
-    const posts = wakeBuffer.splice(0, wakeBuffer.length);
     pi.sendMessage(
       {
         customType: "swarm_wake",
@@ -217,14 +220,15 @@ export const createSwarmExtension = (
   };
 
   const queueCoordinatorWake = (posts: readonly BoardPost[]): void => {
-    if (closed || posts.length === 0) return;
+    const bound = session;
+    if (closed || bound === undefined || posts.length === 0) return;
     wakeBuffer.push(...posts);
-    // Keep coordinator reachable inside #waits during the debounce window while still `waiting`.
-    if (session?.roster.get(COORDINATOR)?.state === "waiting") {
-      const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
-      session.board.park(COORDINATOR, highest, true);
-      bufferParked = true;
-    }
+    // While coordinator is actively working, hold wakes until `agent_settled` so posts read
+    // mid-turn via `read_board`/`swarm_wait` do not replay as redundant follow-up turns.
+    if (bound.roster.get(COORDINATOR)?.state === "working") return;
+    const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
+    bound.board.park(COORDINATOR, highest, true);
+    bufferParked = true;
     if (wakeTimer !== undefined) clearTimeout(wakeTimer);
     wakeTimer = setTimeout(flushCoordinatorWake, wakeDebounceMs);
     wakeTimer.unref?.();
@@ -387,6 +391,10 @@ export const createSwarmExtension = (
   pi.on("agent_start", async () => {
     const bound = session;
     if (bound === undefined) return;
+    if (wakeTimer !== undefined) {
+      clearTimeout(wakeTimer);
+      wakeTimer = undefined;
+    }
     if (bufferParked) {
       bufferParked = false;
       bound.board.unregisterWait(COORDINATOR);
@@ -398,12 +406,28 @@ export const createSwarmExtension = (
     const bound = session;
     if (bound === undefined) return;
     bound.setCoordinatorState("waiting");
-    if (!active) return;
+    if (!active) {
+      clearWakeTimer();
+      return;
+    }
     try {
       await bound.parkCoordinator();
     } catch (error) {
       notifyTui(ctx, `pi-swarm: the coordinator could not be parked: ${detail(error)}`, "error");
     }
+    const readSeq = bound.board.counters(COORDINATOR).readSeq;
+    const unread = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
+    if (unread.length === 0) return;
+    bufferParked = true;
+    pi.sendMessage(
+      {
+        customType: "swarm_wake",
+        content: unread.map(wakeText).join("\n"),
+        display: true,
+        details: { posts: unread },
+      },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
   });
 
   pi.on("model_select", async (event, ctx) => {

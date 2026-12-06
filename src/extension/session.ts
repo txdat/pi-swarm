@@ -382,7 +382,15 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     },
 
     wait(caller: string, since: number, mentionsOnly?: boolean) {
-      return deps.runtime.wait(caller, since, mentionsOnly);
+      const result = deps.runtime.wait(caller, since, mentionsOnly);
+      if (result.status === "unread") {
+        const lastSeq = result.posts.at(-1)?.seq ?? 0;
+        if (lastSeq > 0) deps.board.advanceReadSeq(caller, lastSeq);
+      } else {
+        const seen = Math.min(since, deps.board.head());
+        if (seen > 0) deps.board.advanceReadSeq(caller, seen);
+      }
+      return result;
     },
   };
 }

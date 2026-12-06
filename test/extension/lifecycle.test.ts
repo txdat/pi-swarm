@@ -480,21 +480,21 @@ test("a mention that lands while the coordinator runs without a park is handed o
   assert.match(String(instance.pi.sent[0].message.content), /#2 w1: @coordinator first/);
   await instance.emit("agent_start", {});
 
-  // The post observer hands that second mention over as it lands, once.
+  // While coordinator works, wakes are held until `agent_settled` and only unread mentions
+  // flush once; `agent_settled` leaves the park armed so the next `agent_start` clears it.
   harness.respond(post("@coordinator [done]"));
   await spawn(instance, harness.modelRef, "w2");
   await harness.sessionFor("w2").waitForIdle();
-  await waitFor(
-    () => instance.pi.sent.length,
-    (count) => count === 2,
-    "the handover without a park",
-  );
-  assert.match(String(instance.pi.sent[1].message.content), /#4 w2: @coordinator \[done\]/);
+  assert.equal(instance.pi.sent.length, 1);
 
-  // The settle parks behind a post already handed over, so it is never delivered a second time.
   await instance.emit("agent_settled", {});
   assert.equal(instance.pi.sent.length, 2);
+  assert.match(String(instance.pi.sent[1].message.content), /#4 w2: @coordinator \[done\]/);
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
+  await instance.emit("agent_start", {});
+  const cleared = await rosterRow(instance, "coordinator");
+  assert.equal(cleared.state, "working");
+  assert.equal(cleared.parkedOn, null);
 });
 
 test("a mention dispatched to the settle park is not handed over again at the next settle", async (t) => {
@@ -519,19 +519,19 @@ test("a mention dispatched to the settle park is not handed over again at the ne
   await instance.emit("agent_settled", {});
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
 
-  // A mention that lands during the next turn is dispatched to that park, and because that
-  // consumes the subscription the settle that follows must park at the new head without handing
-  // the same post over again.
+  // A mention that lands during the next turn is held while working and delivered once at settle;
+  // a second turn without new mentions does not deliver it again.
   await instance.emit("agent_start", {});
   harness.respond(post("@coordinator [done]"));
   await spawn(instance, harness.modelRef, "w2");
   await harness.sessionFor("w2").waitForIdle();
-  await waitFor(
-    () => instance.pi.sent.length,
-    (count) => count === 2,
-    "the dispatched wake",
-  );
+  assert.equal(instance.pi.sent.length, 1);
 
+  await instance.emit("agent_settled", {});
+  assert.equal(instance.pi.sent.length, 2);
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
+
+  await instance.emit("agent_start", {});
   await instance.emit("agent_settled", {});
   assert.equal(instance.pi.sent.length, 2);
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
