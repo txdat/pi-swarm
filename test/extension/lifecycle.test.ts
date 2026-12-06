@@ -393,7 +393,7 @@ test("a mention of the parked coordinator sends one wake message", async (t) => 
   const [wake] = instance.pi.sent;
   assert.equal(wake.message.customType, "swarm_wake");
   assert.equal(wake.message.display, true);
-  assert.match(String(wake.message.content), /#2 w1 in main: @coordinator please check/);
+  assert.match(String(wake.message.content), /#2 w1: @coordinator please check/);
   const posts = (wake.message.details as { posts: Record<string, unknown>[] }).posts;
   assert.equal(posts.length, 1);
   assert.equal(posts[0].seq, 2);
@@ -434,7 +434,7 @@ test("ending a coordinator turn parks it, so a later mention wakes it without sw
 
   // The turn ends without an explicit swarm_wait; the settle parks at the point the turn began,
   // so the mention already handed over is not delivered a second time.
-  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_start", {});
   await instance.emit("agent_settled", {});
   assert.equal(instance.pi.sent.length, 1);
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
@@ -451,7 +451,7 @@ test("ending a coordinator turn parks it, so a later mention wakes it without sw
   );
   const [, wake] = instance.pi.sent;
   assert.equal(wake.message.customType, "swarm_wake");
-  assert.match(String(wake.message.content), /#4 w2 in main: @coordinator \[done\]/);
+  assert.match(String(wake.message.content), /#4 w2: @coordinator \[done\]/);
   const cleared = await waitFor(
     () => rosterRow(instance, "coordinator"),
     (row) => row.parkedOn === null,
@@ -479,8 +479,8 @@ test("a mention that lands while the coordinator runs without a park is handed o
     (count) => count === 1,
     "the first wake",
   );
-  assert.match(String(instance.pi.sent[0].message.content), /#2 w1 in main: @coordinator first/);
-  await instance.emit("before_agent_start", {});
+  assert.match(String(instance.pi.sent[0].message.content), /#2 w1: @coordinator first/);
+  await instance.emit("agent_start", {});
 
   // The post observer hands that second mention over as it lands, once.
   harness.respond(post("@coordinator [done]"));
@@ -491,7 +491,7 @@ test("a mention that lands while the coordinator runs without a park is handed o
     (count) => count === 2,
     "the handover without a park",
   );
-  assert.match(String(instance.pi.sent[1].message.content), /#4 w2 in main: @coordinator \[done\]/);
+  assert.match(String(instance.pi.sent[1].message.content), /#4 w2: @coordinator \[done\]/);
 
   // The settle parks behind a post already handed over, so it is never delivered a second time.
   await instance.emit("agent_settled", {});
@@ -517,14 +517,14 @@ test("a mention dispatched to the settle park is not handed over again at the ne
     (count) => count === 1,
     "the first wake",
   );
-  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_start", {});
   await instance.emit("agent_settled", {});
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
 
   // A mention that lands during the next turn is dispatched to that park, and because that
   // consumes the subscription the settle that follows must park at the new head without handing
   // the same post over again.
-  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_start", {});
   harness.respond(post("@coordinator [done]"));
   await spawn(instance, harness.modelRef, "w2");
   await harness.sessionFor("w2").waitForIdle();
@@ -549,7 +549,7 @@ test("a settle never replaces an explicit swarm_wait with mentions_only false", 
 
   await instance.call("post_message", { text: "note" });
   await instance.call("swarm_wait", { since: 2, mentions_only: false });
-  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_start", {});
   await instance.emit("agent_settled", {});
 
   // The explicit park keeps its point and its mentions_only, which the roster and the wake of a
@@ -566,7 +566,7 @@ test("a settle never replaces an explicit swarm_wait with mentions_only false", 
     (count) => count === 1,
     "the explicit park's wake",
   );
-  assert.match(String(instance.pi.sent[0].message.content), /#3 coordinator in main: @w2 work/);
+  assert.match(String(instance.pi.sent[0].message.content), /#3 coordinator: @w2 work/);
 });
 
 /** One member's durable `roster.json` row, as the file holds it now. */
@@ -603,8 +603,11 @@ test("a coordinator settle parks in the board without writing the roster", async
 
   const rosterFile = path.join(harness.swarmDir, "roster.json");
   const before = await readFile(rosterFile, "utf8");
-  await instance.emit("before_agent_start", {});
+  assert.equal((await rosterRow(instance, "coordinator")).state, "waiting");
+  await instance.emit("agent_start", {});
+  assert.equal((await rosterRow(instance, "coordinator")).state, "working");
   await instance.emit("agent_settled", {});
+  assert.equal((await rosterRow(instance, "coordinator")).state, "waiting");
   const settled = await readFile(rosterFile, "utf8");
 
   // The board alone holds the park a settle arms: the roster document is untouched.

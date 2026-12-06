@@ -48,7 +48,7 @@ test("a reloaded [done] swarm schedules no watchdog interval until a new post ar
   t.after(harness.cleanup);
   await restoreSwarm(harness, [
     boardLine({ seq: 1, member: "coordinator", channel: "main", text: "@w1 finish up" }),
-    boardLine({ seq: 2, member: "coordinator", channel: "main", text: "shipped — [done]" }),
+    boardLine({ seq: 2, member: "coordinator", channel: "main", text: "[done] shipped" }),
   ]);
 
   const { scheduler, timers } = fakeScheduler();
@@ -59,6 +59,24 @@ test("a reloaded [done] swarm schedules no watchdog interval until a new post ar
   assert.equal(timers.length, 0);
 
   await instance.call("post_message", { text: "@w1 one more thing" });
+  assert.equal(timers.length, 1);
+});
+
+test("a restored swarm whose coordinator brief mentions [done] starts active", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await restoreSwarm(harness, [
+    boardLine({
+      seq: 1,
+      member: "coordinator",
+      text: "@w1 implement feature and report [done]",
+      mentions: ["w1"],
+    }),
+  ]);
+
+  const { scheduler, timers } = fakeScheduler();
+  await harness.start({ watchdog: { scheduler } });
+
   assert.equal(timers.length, 1);
 });
 

@@ -500,7 +500,7 @@ test("a mention of the coordinator wakes it without a warning", async (t) => {
 
   const [wake] = instance.pi.sent;
   assert.equal(wake.message.customType, "swarm_wake");
-  assert.equal(wake.message.content, "#2 w1 in main: @coordinator please check");
+  assert.equal(wake.message.content, "#2 w1: @coordinator please check");
   const posts = (wake.message.details as { posts: Record<string, unknown>[] }).posts;
   assert.equal(posts.length, 1);
   assert.equal(posts[0].seq, 2);
@@ -575,4 +575,43 @@ test("a mention posted while a failed revival runs is reported instead of droppe
     (row) => row.state === "stopped",
     "w1 to remain stopped after the failed revival",
   );
+});
+
+test("rapid sibling @coordinator posts coalesce into a single swarm_wake sendMessage", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ready-1"), fauxAssistantMessage("ready-2")]);
+  const instance = await harness.start();
+  await instance.call("swarm", { action: "add", name: "w1", brief: "s1", model: harness.modelRef });
+  await harness.sessionFor("w1").waitForIdle();
+  await instance.call("swarm", { action: "add", name: "w2", brief: "s2", model: harness.modelRef });
+  await harness.sessionFor("w2").waitForIdle();
+
+  await instance.emit("agent_start", {});
+  await instance.emit("agent_settled", {});
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator first done" })]),
+    fauxAssistantMessage("ok-1"),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator second done" })]),
+    fauxAssistantMessage("ok-2"),
+  ]);
+  await post(instance, "@w1 report");
+  await harness.sessionFor("w1").waitForIdle();
+  await post(instance, "@w2 report");
+  await harness.sessionFor("w2").waitForIdle();
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "one coalesced coordinator wake",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(instance.pi.sent.length, 1);
+  const [wake] = instance.pi.sent;
+  const content = String(wake.message.content);
+  assert.match(content, /#4 w1: @coordinator first done/);
+  assert.match(content, /#6 w2: @coordinator second done/);
+  const detailsPosts = (wake.message.details as { posts: { seq: number; member: string }[] }).posts;
+  assert.equal(detailsPosts.length, 2);
 });

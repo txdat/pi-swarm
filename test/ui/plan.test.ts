@@ -31,8 +31,6 @@ const snapshot = (
   plan,
   members,
   posts: [],
-  transcript: [],
-  selected: null,
   baseDir: "/work",
 });
 
