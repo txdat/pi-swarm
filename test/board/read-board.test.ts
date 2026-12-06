@@ -206,8 +206,9 @@ test("the tail and since walks hold at the board's edges", async (t) => {
   assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 3 })), []);
   assert.deepEqual(store.wait({ member: "w", since: 99 }), {
     status: "parked",
-    since: 99,
+    since: 3,
     mentionsOnly: true,
+    note: "since clamped from 99 to board head 3",
   });
   assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 2, limit: 1 })), [3]);
   assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 2 })), [2, 3]);

@@ -948,12 +948,16 @@ test("a name that fails mid-batch rolls back only its own workspace and session"
   t.after(harness.cleanup);
 
   harness.respond([fauxAssistantMessage("one"), fauxAssistantMessage("three")]);
-  await assert.rejects(
-    add(harness, { name: "team", n: 3, brief: "work", workspace: "share" }),
-    (error: Error) => {
-      assert.match(error.message, /worker "team-2" could not start a session: session init failed/);
-      return true;
-    },
+  const added = await add(harness, { name: "team", n: 3, brief: "work", workspace: "share" });
+  assert.deepEqual(
+    added.members.map((member) => member.name),
+    ["team-1", "team-3"],
+  );
+  assert.equal(added.failed?.length, 1);
+  assert.equal(added.failed?.[0]?.name, "team-2");
+  assert.match(
+    added.failed?.[0]?.error ?? "",
+    /worker "team-2" could not start a session: session init failed/,
   );
   for (const name of ["team-1", "team-3"]) await idle(harness, name);
 
@@ -1059,7 +1063,16 @@ test("a failing batch starts no further names and reports the lowest index", asy
   );
   openRest();
 
-  await assert.rejects(adding, /worker "team-2" could not start a session: team-2 failed later/);
+  const added = await adding;
+  assert.deepEqual(
+    added.members.map((member) => member.name),
+    ["team-1", "team-3"],
+  );
+  assert.equal(added.failed?.[0]?.name, "team-2");
+  assert.match(
+    added.failed?.[0]?.error ?? "",
+    /worker "team-2" could not start a session: team-2 failed later/,
+  );
   assert.deepEqual([...harness.sessionCreations].sort(), ["team-1", "team-3"]);
   assert.deepEqual(
     (await status(harness)).members.map((member) => member.name),

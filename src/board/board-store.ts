@@ -113,7 +113,7 @@ export type ReadBoardResult =
 
 export type WaitResult =
   | { status: "unread"; head: number; posts: BoardPost[] }
-  | { status: "parked"; since: number; mentionsOnly: boolean };
+  | { status: "parked"; since: number; mentionsOnly: boolean; note?: string };
 
 export interface PostInput {
   member: string;
@@ -332,17 +332,24 @@ export class BoardStore {
 
   wait(input: WaitInput): WaitResult {
     const mentionsOnly = input.mentionsOnly ?? true;
-    const since = input.since;
+    const head = this.head();
+    const since = Math.min(input.since, head);
+    const clamped = input.since > since;
     const unread: BoardPost[] = [];
     for (let index = this.#firstIndexAfter(since); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
       if (mentionsOnly && !this.#mentions(input.member, post)) continue;
       unread.push(post);
     }
-    if (unread.length > 0) return { status: "unread", head: this.head(), posts: unread };
+    if (unread.length > 0) return { status: "unread", head, posts: unread };
 
     this.park(input.member, since, mentionsOnly);
-    return { status: "parked", since, mentionsOnly };
+    return {
+      status: "parked",
+      since,
+      mentionsOnly,
+      ...(clamped ? { note: `since clamped from ${input.since} to board head ${head}` } : {}),
+    };
   }
 
   unregisterWait(member: string): void {

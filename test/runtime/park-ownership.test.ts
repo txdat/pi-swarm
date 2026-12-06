@@ -51,9 +51,14 @@ test("a live member's reported park is the board's, never the roster's copy", as
   const park = harness.board.wait({ member: "w1", since: 5, mentionsOnly: false });
   const updated = await row(harness, "w1");
   const boardUpdated = boardRow(harness, "w1");
-  assert.deepEqual(park, { status: "parked", since: 5, mentionsOnly: false });
+  assert.deepEqual(park, {
+    status: "parked",
+    since: 1,
+    mentionsOnly: false,
+    note: "since clamped from 5 to board head 1",
+  });
   for (const reported of [updated, boardUpdated]) {
-    assert.equal(reported.parkedOn, 5);
+    assert.equal(reported.parkedOn, 1);
     assert.equal(reported.parkedMode, "anything");
   }
 });

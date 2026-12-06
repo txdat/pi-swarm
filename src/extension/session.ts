@@ -1,14 +1,16 @@
 import { rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore } from "../board/board-store.ts";
 import { authorize, DEFAULT_MAX_DEPTH, type SwarmAction } from "../runtime/authorization.ts";
 import { expandNames, groupMembers, taskNames } from "../runtime/names.ts";
 import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import {
+  type AddFailedWorker,
   createWorkerTools,
   type SwarmActionHandler,
   type SwarmAddInput,
+  type SwarmAddResult,
   type SwarmModelInput,
   type SwarmModelResult,
   type SwarmModels,
@@ -57,6 +59,7 @@ export interface SwarmSessionOptions {
   watchdogIntervalMs?: number;
   watchdogScheduler?: WatchdogScheduler;
   shutdownTimeoutMs: number;
+  recordUsage?: (record: UsageRecord) => void;
   notify: (message: string, type: "info" | "warning" | "error") => void;
   wakeCoordinator: (posts: readonly BoardPost[]) => void;
 }
@@ -215,7 +218,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
   };
 
   return {
-    async add(caller: string, input: SwarmAddInput): Promise<{ members: SpawnedWorker[] }> {
+    async add(caller: string, input: SwarmAddInput): Promise<SwarmAddResult> {
       const callerMember = actor(caller);
       if (input.brief.trim() === "") {
         throw new Error(`swarm(add) for "${input.name}" needs a non-empty brief`);
@@ -246,7 +249,8 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         );
       }
 
-      const members: SpawnedWorker[] = new Array(names.length);
+      const slots: (SpawnedWorker | undefined)[] = new Array(names.length);
+      const failures: (AddFailedWorker | undefined)[] = new Array(names.length);
       let failedIndex = -1;
       let failedError: unknown;
       let next = 0;
@@ -265,7 +269,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
           if (index >= names.length || failedIndex >= 0) return;
           next += 1;
           try {
-            members[index] = await deps.runtime.spawn({
+            slots[index] = await deps.runtime.spawn({
               caller: callerMember.name,
               name: names[index],
               brief: briefs[index],
@@ -275,6 +279,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
               ...(forkFrom === undefined ? {} : { forkFrom }),
             });
           } catch (error) {
+            failures[index] = { name: names[index], error: detail(error) };
             if (failedIndex < 0 || index < failedIndex) {
               failedIndex = index;
               failedError = error;
@@ -285,8 +290,10 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       await Promise.all(
         Array.from({ length: Math.min(SPAWN_CONCURRENCY, names.length) }, spawnNext),
       );
-      if (failedIndex >= 0) throw failedError;
-      return { members };
+      const members = slots.filter((entry): entry is SpawnedWorker => entry !== undefined);
+      const failed = failures.filter((entry): entry is AddFailedWorker => entry !== undefined);
+      if (failed.length > 0 && members.length === 0) throw failedError;
+      return failed.length === 0 ? { members } : { members, failed };
     },
 
     async kill(caller: string, name: string): Promise<{ killed: KilledWorker[] }> {
@@ -494,6 +501,7 @@ export class SwarmSession implements SwarmActionHandler {
         ? {}
         : { workerExtensions: options.workerExtensions }),
       ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
+      ...(options.recordUsage === undefined ? {} : { recordUsage: options.recordUsage }),
       customTools: (name) => {
         if (actions === undefined) {
           throw new Error("the worker tools were built before swarm actions existed");
@@ -595,7 +603,7 @@ export class SwarmSession implements SwarmActionHandler {
     this.roster.setLiveState(COORDINATOR, state);
   }
 
-  async parkCoordinator(): Promise<void> {
+  parkCoordinator(): void {
     if (this.board.isParked(COORDINATOR)) return;
     this.board.park(COORDINATOR, this.board.head(), true);
   }

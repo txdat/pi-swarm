@@ -11,7 +11,7 @@ export interface WorkerSpawnAnchor {
 export type WorkerSpawnRun<T> = () => T;
 
 /**
- * The one storage every copy of this module shares. Pi 1.7.0 re-evaluates a package's modules with
+ * The one storage every copy of this module shares. Pi re-evaluates a package's modules with
  * `jiti({ moduleCache: false })` when a `share`/`branch` worker spawns in another `cwd`, so a
  * module-local store would start empty in that copy and the worker would mount this extension —
  * the recursion the guard exists to prevent. Storing the anchor object through `Symbol.for` keeps

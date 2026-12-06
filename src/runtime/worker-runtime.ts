@@ -5,6 +5,7 @@ import {
   type AgentSessionEvent,
   getAgentDir,
   ModelRuntime,
+  type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import type { BoardPost, BoardStore, ReadBoardInput, WaitResult } from "../board/board-store.ts";
 import type {
@@ -57,6 +58,7 @@ export interface WorkerRuntimeOptions {
   workerExtensions?: WorkerExtensions;
   thinkingLevel?: ThinkingLevel;
   maxLiveWorkers?: number;
+  recordUsage?: (record: UsageRecord) => void;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
   createBaseLoader?: BaseResourceLoaderFactory;
@@ -488,6 +490,7 @@ export class WorkerRuntime {
       live.session.dispose();
     }
     await this.#settleHandlers();
+    this.#revivals.clear();
     this.#resources.clear();
   }
 
@@ -530,6 +533,7 @@ export class WorkerRuntime {
       });
     }
     await this.#roster.persistShutdown(updates).catch(() => undefined);
+    this.#revivals.clear();
     this.#resources.clear();
   }
 
@@ -572,10 +576,21 @@ export class WorkerRuntime {
   async #onEvent(name: string, event: AgentSessionEvent): Promise<void> {
     if (event.type === "agent_end") {
       const last = [...event.messages].reverse().find((message) => message.role === "assistant");
-      if (last?.stopReason === "error" && !event.willRetry) {
-        const live = this.#live.get(name);
-        if (live !== undefined && !live.disposed) {
-          live.failure = last.errorMessage ?? "the turn failed";
+      if (last !== undefined) {
+        if (last.usage !== undefined && last.provider && last.model) {
+          this.#options.recordUsage?.({
+            kind: "subagent",
+            provider: last.provider,
+            model: last.model,
+            usage: last.usage,
+            note: name,
+          });
+        }
+        if (last.stopReason === "error" && !event.willRetry) {
+          const live = this.#live.get(name);
+          if (live !== undefined && !live.disposed) {
+            live.failure = last.errorMessage ?? "the turn failed";
+          }
         }
       }
       return;
@@ -718,13 +733,23 @@ export class WorkerRuntime {
   }
 
   async #revivalWarnings(seq: number): Promise<string[]> {
-    const triggered = [...this.#revivals.values()].filter(
-      (revival) => revival.trigger === seq || revival.witnesses.has(seq),
-    );
+    const triggered: Revival[] = [];
+    for (const revival of this.#revivals.values()) {
+      if (revival.trigger === seq || revival.witnesses.has(seq)) {
+        triggered.push(revival);
+      }
+    }
     const warnings: string[] = [];
     for (const revival of triggered) {
       const warning = await revival.outcome;
       if (warning !== null) warnings.push(warning);
+      revival.witnesses.delete(seq);
+      if (revival.trigger === seq) revival.trigger = 0;
+    }
+    for (const [name, revival] of this.#revivals) {
+      if (revival.done && revival.trigger === 0 && revival.witnesses.size === 0) {
+        this.#revivals.delete(name);
+      }
     }
     return warnings;
   }

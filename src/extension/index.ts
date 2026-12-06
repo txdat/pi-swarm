@@ -5,6 +5,7 @@ import type {
   ExtensionContext,
   ModelRuntime,
   ToolDefinition,
+  UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getCapabilities } from "@earendil-works/pi-tui";
@@ -405,7 +406,7 @@ export const createSwarmExtension = (
     bound.setCoordinatorState("working");
   });
 
-  pi.on("agent_settled", async (_event, ctx) => {
+  pi.on("agent_settled", () => {
     const bound = session;
     if (bound === undefined) return;
     bound.setCoordinatorState("waiting");
@@ -413,11 +414,7 @@ export const createSwarmExtension = (
       clearWakeTimer();
       return;
     }
-    try {
-      await bound.parkCoordinator();
-    } catch (error) {
-      notifyTui(ctx, `pi-swarm: the coordinator could not be parked: ${detail(error)}`, "error");
-    }
+    bound.parkCoordinator();
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
     const unread = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
     if (unread.length === 0) return;
@@ -488,6 +485,9 @@ export const createSwarmExtension = (
           ? {}
           : { maxLiveWorkers: settings.maxLiveWorkers }),
         shutdownTimeoutMs: settings.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
+        ...(typeof pi.appendUsage === "function"
+          ? { recordUsage: (record: UsageRecord) => pi.appendUsage(record) }
+          : {}),
         notify: (message, type) => notifyTui(ctx, message, type),
         wakeCoordinator: queueCoordinatorWake,
       });

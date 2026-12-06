@@ -44,8 +44,18 @@ export interface SwarmModels {
   models: string[];
 }
 
+export interface AddFailedWorker {
+  name: string;
+  error: string;
+}
+
+export interface SwarmAddResult {
+  members: SpawnedWorker[];
+  failed?: AddFailedWorker[];
+}
+
 export interface SwarmActionHandler {
-  add(caller: string, input: SwarmAddInput): Promise<{ members: SpawnedWorker[] }>;
+  add(caller: string, input: SwarmAddInput): Promise<SwarmAddResult>;
   kill(caller: string, name: string): Promise<{ killed: KilledWorker[] }>;
   model(caller: string, input: SwarmModelInput): Promise<SwarmModelResult>;
   status(caller: string): Promise<SwarmStatus>;
@@ -137,16 +147,19 @@ export const formatStatusTable = (table: SwarmStatus): string => {
 
 const formatWait = (wait: WaitResult): string =>
   wait.status === "parked"
-    ? `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly})`
+    ? wait.note === undefined
+      ? `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly})`
+      : `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly}) — ${wait.note}`
     : formatPosts(wait.head, wait.posts);
 
-const formatAdded = (members: readonly SpawnedWorker[]): string =>
-  members
-    .flatMap((m) => [
+const formatAdded = (result: SwarmAddResult): string =>
+  [
+    ...result.members.flatMap((m) => [
       `added ${m.name} (#${m.briefSeq}, ${m.workspaceRecord.mode}:${m.workspaceRecord.path})`,
       ...m.briefWarnings.map((w) => `warn: ${m.name}: ${w}`),
-    ])
-    .join("\n");
+    ]),
+    ...(result.failed ?? []).map((f) => `failed ${f.name}: ${f.error}`),
+  ].join("\n");
 
 const formatKilled = (killed: readonly KilledWorker[]): string => {
   const head = `killed ${killed.map((k) => k.name).join(", ")}`;
@@ -187,7 +200,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
             ...(params.tasks === undefined ? {} : { tasks: params.tasks }),
             ...(params.fork === undefined ? {} : { fork: params.fork }),
           });
-          return textResult(formatAdded(added.members));
+          return textResult(formatAdded(added));
         }
         case "model": {
           const switched = await actions.model(caller, {

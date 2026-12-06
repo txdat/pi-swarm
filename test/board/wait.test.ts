@@ -136,11 +136,11 @@ test("close removes every subscription", async (t) => {
   t.after(fx.cleanup);
   const store = await fx.open();
   store.wait({ member: "bob", since: 0 });
-  store.wait({ member: "carol", since: 4 });
+  store.wait({ member: "carol", since: 0, mentionsOnly: false });
 
   const before = store.readBoard({ member: "coordinator", status: true });
   assert.equal(statusOf(before, "bob")?.parkedOn, 0);
-  assert.equal(statusOf(before, "carol")?.parkedOn, 4);
+  assert.equal(statusOf(before, "carol")?.parkedOn, 0);
 
   await store.close();
 
@@ -193,5 +193,32 @@ test("a wait from a since point inside the board reads only the posts after it",
   assert.deepEqual(
     anything.status === "unread" ? anything.posts.map((post) => post.seq) : [],
     [196, 197, 198, 199],
+  );
+});
+
+test("wait clamps future since to board head so the next post wakes an anything-park", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("monitor", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  await store.postMessage({ member: "coordinator", text: "one" });
+
+  const parked = store.wait({ member: "monitor", since: 99, mentionsOnly: false });
+  assert.deepEqual(parked, {
+    status: "parked",
+    since: 1,
+    mentionsOnly: false,
+    note: "since clamped from 99 to board head 1",
+  });
+  assert.equal(
+    statusOf(store.readBoard({ member: "coordinator", status: true }), "monitor")?.parkedOn,
+    1,
+  );
+
+  await store.postMessage({ member: "coordinator", text: "two" });
+  assert.deepEqual(
+    fx.wakes.map((wake) => [wake.member, wake.posts.map((post) => post.seq)]),
+    [["monitor", [2]]],
   );
 });
