@@ -10,6 +10,35 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+### Added
+
+- **Numbered group addressing & kill (`@<prefix>`, `kill({ name: "<prefix>" })`):** pools spawned via `n` or `tasks` (`<prefix>-1..k`) can now be addressed as a unit with `@<prefix>` and killed together with `swarm({ action: "kill", name: "<prefix>" })` (respecting helper authorization).
+- **Bundled coordinator skill (`skills/swarm/SKILL.md`):** ships `agy`-parity coordination protocol alongside `swarm-pane` and `swarm-monitor` (with coordinator-only `swarm`/`swarm-pane` skills excluded from worker prompts and `swarm-monitor` included only for `monitor`/`monitor-N`).
+- **Real coordinator state & workspace paths in status:** `swarm({ action: "status" })` and `read_board({ status: true })` now report the coordinator's real in-memory `working`/`waiting` state and each member's `workspace` (`mode:path`).
+- **Coordinator wake coalescing (~150 ms):** buffers rapid sibling wakes into a single coordinator `followUp` turn and holds wakes while the coordinator is actively working until `agent_settled`.
+
+### Changed
+
+- **Thinnest flat architecture (~4,900 LOC / 15 files, down from ~7,000 LOC / 29 files):**
+  - **Flat board & unified wake router (`BoardStore`):** removed `channels` and the duplicate `onPost` observer; `BoardStore` routes wakes to both parked and live `working`/`waiting` members in one pass, and `read_board` returns `head: N` (default limits 50 for `since`, 20 for tail).
+  - **Zero per-turn `roster.json` I/O:** live turn states (`spawning`, `working`, `waiting`) stay in memory; `roster.json` writes only on durable membership mutations (`add`, `kill`, `model`, `title`, `sessionFile`, `workspaceRecord`, `shutdown`).
+  - **Compact text tool outputs:** `post_message`, `read_board`, `swarm_wait`, and `swarm` actions return concise plain text (with `HH:MM` timestamps in `status`) instead of verbose repeated-key JSON.
+  - **100% static worker system prompt:** moved dynamic worker identity (`name`, `spawner`, `workspace`) to the top of the initial brief message so every worker on the same `(cwd, agentDir)` shares a byte-identical system-prompt prefix for maximum LLM prompt-cache hits.
+  - **Auto-park on `agent_settled`:** both workers and the coordinator auto-park (`mentions_only: true`) when settling idle, eliminating mandatory trailing `swarm_wait` turns while preserving `parkedMode` across reload.
+  - **Lean defaults & surface:** `workerExtensions` simplified to `"none" | "load"` (default `"none"`); removed `role: "monitor"` parameter (monitors are matched by name `/^monitor(-\d+)?$/`); removed `idleTimeoutMs` auto-suspension; watchdog interval defaults to `180_000 ms` (3 minutes); `SwarmPanel` compact widget & `/swarm` overlay are 100% reactive with 0 polling timers.
+  - **`swarm(model)` parity:** omitted `model` defaults to caller's model; supports switching `stopped` workers (persisted for next revival).
+  - **`swarm(add)` parity:** requires non-empty `brief`, advances the new worker's `readSeq` to `briefSeq`, and dispatches `#<briefSeq> <caller>: <brief>`.
+
+### Fixed
+
+- **Helper workspace inheritance:** helpers spawned by a worker in `share` or `branch` now inherit (or branch from) their spawner's workspace path instead of `coordinatorCwd`.
+- **Watchdog `[done]` dormancy:** triggers only on a coordinator post starting with `[done]` and carrying no `@mentions` (`/^\[done\](?:\s|$)/`), preventing briefs that mention `"[done]"` from disabling monitoring on turn 1; resuming from `dormant("no-members")` skips waking monitors when no live non-monitor workers exist.
+- **Revival & spawn kill-safety:** `kill` during `revive` disposes the reopened session and never resurrects a killed worker; spawn-window catch (`post.seq !== receipt.seq`) captures mentions arriving right after `briefSeq` during `roster.update`.
+- **Tracked error recovery:** rejected `prompt()` `failWorker` recoveries and wake flushes are tracked in `handlers` and drained by `shutdown()`.
+- **Overlay initial render:** opening `/swarm` or `alt+s` triggers an immediate refresh so posts and `plan.json` populate without pressing `r`.
+
 ## [0.2.5] - 2026-12-05
 
 ### Added
