@@ -103,22 +103,22 @@ const flush = (): Promise<void> =>
 test("a tick wakes each waiting monitor and no one else", async () => {
   const harness = createHarness([
     coordinator(),
-    member("mon", { role: "monitor", state: "waiting" }),
-    member("w2", { role: "monitor", state: "working" }),
+    member("monitor", { state: "waiting" }),
+    member("monitor-2", { state: "working" }),
     member("w1", { state: "waiting" }),
   ]);
   harness.watchdog.start();
 
   const first = await harness.watchdog.runTick();
-  harness.set("mon", { state: "working" });
-  harness.set("w2", { state: "waiting" });
+  harness.set("monitor", { state: "working" });
+  harness.set("monitor-2", { state: "waiting" });
   const second = await harness.watchdog.runTick();
 
-  assert.deepEqual(first, { outcome: "ticked", woken: ["mon"] });
-  assert.deepEqual(second, { outcome: "ticked", woken: ["w2"] });
+  assert.deepEqual(first, { outcome: "ticked", woken: ["monitor"] });
+  assert.deepEqual(second, { outcome: "ticked", woken: ["monitor-2"] });
   assert.deepEqual(
     harness.woken.map(([name]) => name),
-    ["mon", "w2"],
+    ["monitor", "monitor-2"],
   );
   for (const [, text] of harness.woken) assertPrompt(text);
 });
@@ -152,7 +152,7 @@ test("start schedules one unref'd interval and stop clears it", () => {
 test("a coordinator [done] post makes the watchdog dormant without ticking", async () => {
   const harness = createHarness([
     coordinator(),
-    member("mon", { role: "monitor", state: "waiting" }),
+    member("monitor", { state: "waiting" }),
     member("w1", { state: "waiting" }),
   ]);
   harness.watchdog.start();
@@ -170,7 +170,7 @@ test("a coordinator [done] post makes the watchdog dormant without ticking", asy
 test("a roster with no live worker makes the watchdog dormant on the next tick", async () => {
   const harness = createHarness([
     coordinator(),
-    member("mon", { role: "monitor", state: "waiting" }),
+    member("monitor", { state: "waiting" }),
     member("w1", { state: "stopped" }),
   ]);
   harness.watchdog.start();
@@ -187,7 +187,7 @@ test("a roster with no live worker makes the watchdog dormant on the next tick",
 test("the fifth unchanged idle tick makes the watchdog dormant", async () => {
   const harness = createHarness([
     coordinator(),
-    member("mon", { role: "monitor", state: "waiting" }),
+    member("monitor", { state: "waiting" }),
     member("w1", { state: "waiting" }),
   ]);
   harness.watchdog.start();
@@ -198,10 +198,10 @@ test("the fifth unchanged idle tick makes the watchdog dormant", async () => {
   }
 
   assert.deepEqual(results.slice(0, 4), [
-    { outcome: "ticked", woken: ["mon"] },
-    { outcome: "ticked", woken: ["mon"] },
-    { outcome: "ticked", woken: ["mon"] },
-    { outcome: "ticked", woken: ["mon"] },
+    { outcome: "ticked", woken: ["monitor"] },
+    { outcome: "ticked", woken: ["monitor"] },
+    { outcome: "ticked", woken: ["monitor"] },
+    { outcome: "ticked", woken: ["monitor"] },
   ]);
   assert.deepEqual(results[4], { outcome: "dormant", reason: "idle", woken: [] });
   assert.equal(harness.woken.length, 4);
@@ -212,7 +212,7 @@ test("the fifth unchanged idle tick makes the watchdog dormant", async () => {
 test("a working worker resets the idle run", async () => {
   const harness = createHarness([
     coordinator(),
-    member("mon", { role: "monitor", state: "waiting" }),
+    member("monitor", { state: "waiting" }),
     member("w1", { state: "waiting" }),
   ]);
   harness.watchdog.start();
@@ -247,7 +247,7 @@ test("a working worker resets the idle run", async () => {
 test("a new board post resumes a dormant watchdog and restarts its interval", async () => {
   const harness = createHarness([
     coordinator(),
-    member("mon", { role: "monitor", state: "waiting" }),
+    member("monitor", { state: "waiting" }),
     member("w1", { state: "waiting" }),
   ]);
   harness.watchdog.start();
@@ -262,22 +262,19 @@ test("a new board post resumes a dormant watchdog and restarts its interval", as
   assert.equal(harness.timers[1].ms, TICK_INTERVAL_MS);
   assert.deepEqual(
     harness.woken.map(([name]) => name),
-    ["mon"],
+    ["monitor"],
   );
   assertPrompt(harness.woken[0][1]);
-  assert.deepEqual(await harness.watchdog.runTick(), { outcome: "ticked", woken: ["mon"] });
+  assert.deepEqual(await harness.watchdog.runTick(), { outcome: "ticked", woken: ["monitor"] });
   assert.deepEqual(
     harness.woken.map(([name]) => name),
-    ["mon", "mon"],
+    ["monitor", "monitor"],
   );
   assertPrompt(harness.woken[1][1]);
 });
 
 test("@monitor resume resumes a dormant watchdog while a repeated [done] does not", async () => {
-  const harness = createHarness([
-    coordinator(),
-    member("mon", { role: "monitor", state: "waiting" }),
-  ]);
+  const harness = createHarness([coordinator(), member("monitor", { state: "waiting" })]);
   harness.watchdog.start();
   harness.watchdog.observe(post(4, "coordinator", "[done]"));
   assert.deepEqual(harness.cleared, [harness.timers[0].handle]);
@@ -294,14 +291,14 @@ test("@monitor resume resumes a dormant watchdog while a repeated [done] does no
   assert.equal(harness.timers.length, 2);
   assert.deepEqual(
     harness.woken.map(([name]) => name),
-    ["mon"],
+    ["monitor"],
   );
   assertPrompt(harness.woken[0][1]);
 });
 
 test("a watchdog restored on a [done] post opens dormant and starts only after a new post", async () => {
   const harness = createHarness(
-    [coordinator(), member("mon", { role: "monitor", state: "waiting" })],
+    [coordinator(), member("monitor", { state: "waiting" })],
     post(4, "coordinator", "all shipped — [done]"),
   );
 
@@ -322,7 +319,7 @@ test("a watchdog restored on a [done] post opens dormant and starts only after a
   assert.equal(harness.timers.length, 1);
   assert.deepEqual(
     harness.woken.map(([name]) => name),
-    ["mon"],
+    ["monitor"],
   );
   assertPrompt(harness.woken[0][1]);
 });

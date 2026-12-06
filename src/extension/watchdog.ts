@@ -1,4 +1,5 @@
 import type { BoardPost } from "../board/board-store.ts";
+import { isMonitorName } from "../runtime/names.ts";
 import type { RosterMember } from "../runtime/roster.ts";
 
 /** The interval a stall watchdog ticks at unless its owner configures another one. */
@@ -47,7 +48,6 @@ export interface StallWatchdogOptions {
 }
 
 const COORDINATOR = "coordinator";
-const MONITOR = "monitor";
 const DONE = "[done]";
 
 const nodeScheduler: WatchdogScheduler = {
@@ -163,7 +163,7 @@ export class StallWatchdog {
     if (this.#disposed || this.#state !== "active") return { outcome: "skipped", woken: [] };
     const members = this.#members();
     const workers = members.filter(
-      (member) => member.role !== COORDINATOR && member.role !== MONITOR,
+      (member) => member.name !== COORDINATOR && !isMonitorName(member.name),
     );
     // A stopped member can act again only through a mention, and a mention is a board post that
     // resumes a dormant watchdog, so only spawning, working, and waiting workers count as live.
@@ -188,7 +188,7 @@ export class StallWatchdog {
 
   #signatureOf(members: readonly RosterMember[]): string {
     const states = members
-      .filter((member) => member.role !== COORDINATOR)
+      .filter((member) => member.name !== COORDINATOR)
       .map((member) => `${member.name}:${member.state}`)
       .sort();
     return `${this.#head}|${states.join(",")}`;
@@ -197,7 +197,7 @@ export class StallWatchdog {
   async #wakeMonitors(text: string): Promise<string[]> {
     const woken: string[] = [];
     for (const member of this.#members()) {
-      if (member.role !== MONITOR || member.state !== "waiting") continue;
+      if (!isMonitorName(member.name) || member.state !== "waiting") continue;
       // A monitor that cannot take the prompt now is skipped, never queued: a tick must not turn
       // into a backlog of synthetic turns once the monitor is free again.
       const taken = await this.#wake(member.name, text).catch(() => false);

@@ -8,20 +8,15 @@ import {
   createExtensionHarness,
   type ExtensionInstance,
   member,
-  toolResult,
+  parsePost,
+  parseStatus,
   writeRoster,
 } from "./fixture.ts";
 
-interface Receipt {
-  seq: number;
-  mentions: string[];
-  warnings: string[];
-}
-
 type PostInput = Parameters<BoardStore["postMessage"]>[0];
 
-const post = (instance: ExtensionInstance, text: string): Promise<Receipt> =>
-  instance.call("post_message", { text }).then((result) => toolResult<Receipt>(result));
+const post = (instance: ExtensionInstance, text: string) =>
+  instance.call("post_message", { text }).then(parsePost);
 
 test("a mention to a stopped member whose reopen throws returns a warning naming it", async (t) => {
   const harness = await createExtensionHarness();
@@ -41,9 +36,7 @@ test("a mention to a stopped member whose reopen throws returns a warning naming
     `the receipt of the post that triggered the failed revival must name @w1, got ${JSON.stringify(receipt.warnings)}`,
   );
   // The mention was not delivered: the member is still stopped and takes no turn.
-  const status = toolResult<{ members: { name: string; state: string }[] }>(
-    await instance.call("swarm", { action: "status" }),
-  );
+  const status = parseStatus(await instance.call("swarm", { action: "status" }));
   assert.equal(status.members.find((row) => row.name === "w1")?.state, "stopped");
   assert.equal(harness.prompts.get("w1"), undefined);
 });
@@ -75,12 +68,14 @@ test("a receipt survives a notice that could not be written", async (t) => {
   const lines = (await readFile(path.join(harness.swarmDir, "board.jsonl"), "utf8"))
     .split("\n")
     .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as { seq: number; member: string });
+    .map((line) => JSON.parse(line) as { seq: number; member: string; mentions: string[] });
   assert.ok(
-    lines.some((line) => line.seq === receipt.seq && line.member === "coordinator"),
+    lines.some(
+      (line) =>
+        line.seq === receipt.seq && line.member === "coordinator" && line.mentions.includes("w1"),
+    ),
     `the receipt must report the seq the board committed for its post, got ${receipt.seq} from ${JSON.stringify(lines)}`,
   );
-  assert.deepEqual(receipt.mentions, ["w1"]);
   // The notice that could not be written is still a failed revival: the member takes no turn.
   assert.equal(harness.prompts.get("w1"), undefined);
 });

@@ -14,7 +14,7 @@ import {
   type ExtensionHarness,
   type ExtensionInstance,
   member,
-  toolResult,
+  parseStatus,
   writeRoster,
 } from "./fixture.ts";
 
@@ -340,7 +340,7 @@ test("the overlay falls back to the flat roster without plan.json", async (t) =>
 
   assert.ok(lines.includes("Swarm: Demo · 0 working · 2 waiting · #2"), lines.join("\n"));
   for (const [name, state] of [
-    ["coordinator", "working"],
+    ["coordinator", "waiting"],
     ["w1", "waiting"],
     ["w2", "waiting"],
   ] as const) {
@@ -376,7 +376,7 @@ test("the overlay falls back to the flat roster when plan.json is malformed", as
 
   assert.ok(lines.includes("Swarm: Demo · 0 working · 2 waiting · #2"), lines.join("\n"));
   for (const [name, state] of [
-    ["coordinator", "working"],
+    ["coordinator", "waiting"],
     ["w1", "waiting"],
     ["w2", "waiting"],
   ] as const) {
@@ -637,9 +637,7 @@ test("k in the overlay kills the selected worker after a confirmation", async (t
   );
   assert.ok(lines.includes("killed w1"), lines);
 
-  const status = toolResult<{ members: { name: string; state: string }[]; killedCount: number }>(
-    await instance.call("swarm", { action: "status" }),
-  );
+  const status = parseStatus(await instance.call("swarm", { action: "status" }));
   assert.equal(
     status.members.some((row) => row.name === "w1"),
     false,
@@ -685,7 +683,7 @@ test("the overlay draws a live worker from memory and a stopped member from its 
 
   const first = [...panel.render(100)].join("\n");
   assert.ok(first.includes("Preview: w1"), first);
-  assert.ok(first.includes("user: work"), first);
+  assert.ok(first.includes('user: You are "w1"'), first);
   assert.ok(first.includes("assistant: acknowledged"), first);
   // The live member's own file holds other bytes; a live draw never opens it.
   assert.equal(first.includes("stale file text"), false, first);

@@ -1,4 +1,5 @@
-import type { MemberRole, RosterMember } from "./roster.ts";
+import { isMonitorName } from "./names.ts";
+import type { RosterMember } from "./roster.ts";
 
 export type SwarmAction = "add" | "status" | "models" | "model" | "kill" | "title";
 
@@ -7,8 +8,8 @@ export interface AuthorizationRequest {
   caller: RosterMember;
   /** The member a `model` or `kill` targets; omitted means the caller itself. */
   target?: RosterMember;
-  /** The role an `add` would spawn. */
-  spawnRole?: MemberRole;
+  /** The name an `add` would spawn. */
+  spawnName?: string;
   maxDepth?: number;
 }
 
@@ -20,26 +21,22 @@ const ALLOW: AuthorizationDecision = { allowed: true };
 const deny = (reason: string): AuthorizationDecision => ({ allowed: false, reason });
 
 /**
- * The helper-authorization matrix: the coordinator may act on any member, everyone else may read
- * the roster and touch only itself and the helpers it added. A monitor's extra `CT-1` power is
- * read visibility, so it gets exactly a worker's decisions here. The caller's role, depth, and
- * spawner come from the persisted roster, never from the request's own claim.
+ * Helper-authorization matrix: the coordinator may act on any member; workers may read status/models,
+ * spawn helpers up to maxDepth (never monitors), switch models on self or own helpers, and kill
+ * own helpers only.
  */
 export const authorize = (request: AuthorizationRequest): AuthorizationDecision => {
   const { action, caller, target } = request;
-  // The coordinator is the record holding the role, so seeding one under another name cannot
-  // promote a member and no worker can pass for it by name.
-  if (caller.role === "coordinator") return ALLOW;
+  if (caller.name === "coordinator") return ALLOW;
 
   switch (action) {
     case "status":
     case "models":
       return ALLOW;
     case "add": {
-      const role = request.spawnRole ?? "worker";
-      if (role !== "worker") {
+      if (request.spawnName !== undefined && isMonitorName(request.spawnName)) {
         return deny(
-          `worker "${caller.name}" may not spawn role "${role}": only the coordinator spawns a monitor`,
+          `worker "${caller.name}" may not spawn "${request.spawnName}": only the coordinator spawns a monitor`,
         );
       }
       const maxDepth = request.maxDepth ?? DEFAULT_MAX_DEPTH;
@@ -52,15 +49,14 @@ export const authorize = (request: AuthorizationRequest): AuthorizationDecision 
       return ALLOW;
     }
     case "model": {
-      if (target === undefined || target.name === caller.name) return ALLOW;
-      if (target.spawner === caller.name) return ALLOW;
+      if (target === undefined || target.name === caller.name || target.spawner === caller.name) {
+        return ALLOW;
+      }
       return deny(
         `worker "${caller.name}" may not switch the model of "${target.name}": only itself or helpers it added`,
       );
     }
     case "kill": {
-      // Killing never returns a helper: a worker may kill only the helpers it added, and the
-      // spawner survives because kill touches one member.
       if (target === undefined) {
         return deny(
           `worker "${caller.name}" may not kill without a member name: only helpers it added`,

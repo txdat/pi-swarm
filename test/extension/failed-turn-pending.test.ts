@@ -2,16 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { readBoardFile, waitFor } from "../runtime/spawn-fixture.ts";
-import { createExtensionHarness, type ExtensionInstance, toolResult } from "./fixture.ts";
+import {
+  createExtensionHarness,
+  type ExtensionInstance,
+  parsePost,
+  parseStatus,
+} from "./fixture.ts";
 
-interface Receipt {
-  seq: number;
-  mentions: string[];
-  warnings: string[];
-}
-
-const post = (instance: ExtensionInstance, text: string): Promise<Receipt> =>
-  instance.call("post_message", { text }).then((result) => toolResult<Receipt>(result));
+const post = (instance: ExtensionInstance, text: string) =>
+  instance.call("post_message", { text }).then(parsePost);
 
 const promptsFor = (
   harness: Awaited<ReturnType<typeof createExtensionHarness>>,
@@ -19,9 +18,7 @@ const promptsFor = (
 ): string[] => (harness.prompts.get(name) ?? []).map((entry) => entry.text);
 
 const row = async (instance: ExtensionInstance, name: string) => {
-  const view = toolResult<{
-    members: { name: string; state: string; readSeq: number; parkedOn: number | null }[];
-  }>(await instance.call("swarm", { action: "status" }));
+  const view = parseStatus(await instance.call("swarm", { action: "status" }));
   return view.members.find((entry) => entry.name === name);
 };
 
@@ -30,7 +27,7 @@ test("a post handed over during a turn that then fails is prompted at the next s
   t.after(harness.cleanup);
   const instance = await harness.start();
 
-  let midTurn: Receipt | undefined;
+  let midTurn: { seq: number; warnings: string[] } | undefined;
   harness.respond([
     async () => {
       // The hand-over lands mid-turn: the member is `working`, so the post is queued in `pending`
@@ -52,7 +49,7 @@ test("a post handed over during a turn that then fails is prompted at the next s
     () => midTurn,
     (value) => value !== undefined,
     "the mid-turn post",
-  )) as Receipt;
+  )) as { seq: number; warnings: string[] };
   assert.deepEqual(receipt.warnings, []);
   assert.equal(receipt.seq, 2);
 

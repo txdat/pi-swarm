@@ -13,10 +13,6 @@ import {
   waitFor,
 } from "./spawn-fixture.ts";
 
-/**
- * A worker whose one turn finished, so it sits `waiting` with an idle session and no board park:
- * every hand-over below then reaches `pending` through the test's own `runtime.wake` call alone.
- */
 const idleWorker = async (harness: SpawnHarness): Promise<AgentSession> => {
   harness.respond([fauxAssistantMessage("standing by")]);
   await addWorker(harness, { name: "w1", brief: "stand by" });
@@ -27,11 +23,6 @@ const idleWorker = async (harness: SpawnHarness): Promise<AgentSession> => {
   return session;
 };
 
-/**
- * The board post `runtime.post` just wrote, as a wake carries it. The harness wires no post
- * observer, so a test stands in for the extension's observer — the route that hands a post to a
- * `working` or `waiting` member that holds no park — by passing this post to `runtime.wake`.
- */
 const postOf = async (harness: SpawnHarness, seq: number): Promise<BoardPost> => {
   const post = (await readBoardFile(harness.swarmDir)).find((candidate) => candidate.seq === seq);
   assert.ok(post !== undefined, `no board post #${seq}`);
@@ -58,8 +49,6 @@ test("a prompt that never starts still prompts the post its recovery was handed"
   });
   session.prompt = (text, options) => {
     attempted.push(text);
-    // The first hand-over is the prompt that never starts. It stays pending, so the second post is
-    // handed over while the member is `dispatching`, which is the queued post this test needs.
     return attempted.length === 1 ? neverStarted : dispatch(text, options);
   };
 
@@ -71,13 +60,9 @@ test("a prompt that never starts still prompts the post its recovery was handed"
     "the first hand-over's prompt",
   );
 
+  // readSeq advanced for `first` on dispatch, and does NOT advance for `second` before dispatch.
   const second = await harness.runtime.post("coordinator", "@w1 second");
-  void harness.runtime.wake("w1", [await postOf(harness, second.seq)]);
-  await waitFor(
-    () => harness.board.counters("w1").readSeq,
-    (seq) => seq >= second.seq,
-    "the second post recorded as the member's read",
-  );
+  assert.equal(harness.board.counters("w1").readSeq, first.seq);
 
   harness.respond([fauxAssistantMessage("woken")]);
   failPrompt();
@@ -85,8 +70,6 @@ test("a prompt that never starts still prompts the post its recovery was handed"
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
   assert.equal(harness.board.counters("w1").readSeq, second.seq);
 
-  // The hand-over is already recorded as read, so only the recovery can prompt it: a member that
-  // ends `waiting` here would keep a taken post it was never prompted with.
   await waitFor(
     () => attempted.length,
     (count) => count >= 2,
@@ -113,7 +96,6 @@ test("a post handed over during a recovery waits for it instead of entering the 
     return Promise.reject(new Error("the prompt never started"));
   };
 
-  // Hold the recovery inside its abort, which is the window a hand-over must not prompt in.
   let abortEntered: () => void = () => undefined;
   const entered = new Promise<void>((resolve) => {
     abortEntered = resolve;
@@ -140,20 +122,14 @@ test("a post handed over during a recovery waits for it instead of entering the 
   harness.respond([fauxAssistantMessage("after the recovery")]);
 
   const second = await harness.runtime.post("coordinator", "@w1 second");
-  void harness.runtime.wake("w1", [await postOf(harness, second.seq)]);
-  await waitFor(
-    () => harness.board.counters("w1").readSeq,
-    (seq) => seq >= second.seq,
-    "the second post recorded as the member's read",
-  );
-  // The hand-over is recorded as read, so nothing re-reads it later: give the runtime the window it
-  // would have had in production, then check that no turn entered the session being failed.
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(
     attempted.length,
     1,
     "a post handed over during the recovery dispatched a turn into the session being failed",
   );
+  // readSeq has not moved for second until it is actually dispatched.
+  assert.equal(harness.board.counters("w1").readSeq, first.seq);
 
   releaseAbort();
   await waitFor(
@@ -162,6 +138,7 @@ test("a post handed over during a recovery waits for it instead of entering the 
     "the queued post's prompt after the recovery",
   );
   assert.match(attempted[1], /@w1 second$/);
+  assert.equal(harness.board.counters("w1").readSeq, second.seq);
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
   assert.equal(attempted.filter((text) => text.includes("@w1 second")).length, 1);
 });

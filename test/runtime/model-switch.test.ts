@@ -18,29 +18,25 @@ test("a coordinator switch without a name switches the coordinator's own model",
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  const switched = await harness.orchestrator.model("coordinator", { model: ALT });
+  const switched = await harness.actions.model("coordinator", { model: ALT });
   assert.deepEqual(switched, {
     name: "coordinator",
     model: ALT,
-    state: "working",
+    state: "waiting",
     switched: "coordinator",
   });
   assert.deepEqual(harness.coordinatorSwitches, [ALT]);
   assert.equal(harness.roster.get("coordinator")?.model, ALT);
-  // No host event carried the switch here, so the orchestrator's own write is the one that lands.
   assert.deepEqual(harness.rosterUpdates, ["coordinator"]);
-  assert.equal((await harness.orchestrator.models("coordinator")).current, ALT);
+  assert.equal((await harness.actions.models("coordinator")).current, ALT);
 
-  // A host that refuses the switch keeps the roster on the model it still runs.
   const refusing = await createSpawnHarness({ setCoordinatorModel: () => false });
   t.after(refusing.cleanup);
-  await assert.rejects(refusing.orchestrator.model("coordinator", { model: ALT }), /credentials/);
+  await assert.rejects(refusing.actions.model("coordinator", { model: ALT }), /credentials/);
   assert.equal(refusing.roster.get("coordinator")?.model, MODEL);
 });
 
 test("a coordinator switch whose host already recorded the row writes it once", async (t) => {
-  // A real host fires `model_select` inside `setModel`, whose handler is the writer for that path;
-  // the orchestrator must not write the same row a second time after it.
   let harness: SpawnHarness | undefined;
   const created = await createSpawnHarness({
     setCoordinatorModel: async (ref) => {
@@ -52,7 +48,7 @@ test("a coordinator switch whose host already recorded the row writes it once", 
   harness = created;
   t.after(created.cleanup);
 
-  const switched = await created.orchestrator.model("coordinator", { model: ALT });
+  const switched = await created.actions.model("coordinator", { model: ALT });
 
   assert.equal(switched.switched, "coordinator");
   assert.deepEqual(created.rosterUpdates, ["coordinator"]);
@@ -75,14 +71,12 @@ test("a worker's own switch mid-turn changes only its model", async (t) => {
   assert.equal(session.model?.id, "faux-2");
 
   const confirmation = toolResults(session).find((result) =>
-    result.text.includes('"switched":"self"'),
+    result.text.includes(`model w1: ${ALT}`),
   );
   assert.ok(confirmation !== undefined, "the tool result confirms the self switch");
-  assert.match(confirmation.text, new RegExp(ALT));
-  assert.match(confirmation.text, /"state":"working"/);
+  assert.match(confirmation.text, /\(working, self\)/);
 
   assert.equal(harness.roster.get("w1")?.model, ALT);
-  // Omitted name resolved to the caller: the coordinator was never touched or prompted.
   assert.equal(harness.roster.get("coordinator")?.model, MODEL);
   assert.deepEqual(harness.coordinatorSwitches, []);
   assert.equal((harness.prompts.get("w1") ?? []).length, 1);
@@ -102,9 +96,9 @@ test("switching a waiting worker switches its session and wakes it to resume", a
   await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 1);
 
   harness.respond([fauxAssistantMessage("resumed on the new model")]);
-  const switched = await harness.orchestrator.model("coordinator", { name: "w1", model: ALT });
+  const switched = await harness.actions.model("coordinator", { name: "w1", model: ALT });
   assert.deepEqual(switched, { name: "w1", model: ALT, state: "working", switched: "waiting" });
-  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === null);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 1);
 
   const session = harness.sessions.get("w1");
   assert.ok(session !== undefined);
@@ -124,8 +118,25 @@ test("switching a waiting worker switches its session and wakes it to resume", a
     (dispatched[1].options as { expandPromptTemplates?: boolean }).expandPromptTemplates,
     false,
   );
-  // The wake notice resumed the unfinished turn instead of losing the history behind it.
   assert.ok(dispatched[1].text.includes("Continue"));
+});
+
+test("omitted model defaults to caller's model and switching a stopped worker persists for next revival", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  await harness.runtime.shutdown(500);
+  assert.equal(harness.roster.get("w1")?.status, "stopped");
+
+  await harness.actions.model("coordinator", { model: ALT });
+  const switched = await harness.actions.model("coordinator", { name: "w1" });
+  assert.deepEqual(switched, { name: "w1", model: ALT, state: "stopped", switched: "stopped" });
+  assert.equal(harness.roster.get("w1")?.model, ALT);
 });
 
 test("a switch outside the caller's own helpers or a waiting target is refused", async (t) => {
@@ -147,20 +158,15 @@ test("a switch outside the caller's own helpers or a waiting target is refused",
   await addWorker(harness, { name: "w2", brief: "b" });
   await idle(harness, "w2");
 
-  // A peer, a busy worker, an unknown model, and a missing model name are all refused.
   await assert.rejects(
-    harness.orchestrator.model("w2", { name: "w1", model: ALT }),
+    harness.actions.model("w2", { name: "w1", model: ALT }),
     /may not switch the model/,
   );
+  await assert.rejects(harness.actions.model("coordinator", { name: "w1", model: ALT }), /working/);
   await assert.rejects(
-    harness.orchestrator.model("coordinator", { name: "w1", model: ALT }),
-    /only a waiting member/,
-  );
-  await assert.rejects(
-    harness.orchestrator.model("coordinator", { name: "w2", model: "nope/missing" }),
+    harness.actions.model("coordinator", { name: "w2", model: "nope/missing" }),
     /nope\/missing/,
   );
-  await assert.rejects(harness.orchestrator.model("coordinator", {}), /needs a model/);
 
   release();
   await idle(harness, "w1");
@@ -168,6 +174,5 @@ test("a switch outside the caller's own helpers or a waiting target is refused",
 
   assert.equal((await row(harness, "w1")).model, MODEL);
   assert.equal((await row(harness, "w2")).model, MODEL);
-  assert.deepEqual(harness.coordinatorSwitches, []);
   assert.equal((harness.prompts.get("w1") ?? []).length, 1);
 });

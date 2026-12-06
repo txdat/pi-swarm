@@ -4,27 +4,12 @@ import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { workerExtensionLoaderOptions } from "../../src/runtime/worker-session.ts";
-import {
-  createExtensionHarness,
-  type ExtensionHarness,
-  type ExtensionHarnessOptions,
-} from "./fixture.ts";
+import { createExtensionHarness, type ExtensionHarness } from "./fixture.ts";
 
-test("the allowlist maps to the loader options without granting host-wide discovery", () => {
-  // Each case is compared whole, so a stray key or a missing allowlist fails it.
-  assert.deepEqual(workerExtensionLoaderOptions(undefined), { noExtensions: false });
-  assert.deepEqual(workerExtensionLoaderOptions("load"), { noExtensions: false });
+test("workerExtensions maps load and none without granting host-wide discovery by default", () => {
+  assert.deepEqual(workerExtensionLoaderOptions(undefined), { noExtensions: true });
   assert.deepEqual(workerExtensionLoaderOptions("none"), { noExtensions: true });
-  assert.deepEqual(workerExtensionLoaderOptions([]), { noExtensions: true });
-  assert.deepEqual(workerExtensionLoaderOptions(["/opt/one.js", "/opt/two.js"]), {
-    noExtensions: true,
-    additionalExtensionPaths: ["/opt/one.js", "/opt/two.js"],
-  });
-  // A repeated path keeps the place its first occurrence declared and is listed once.
-  assert.deepEqual(workerExtensionLoaderOptions(["/opt/one.js", "/opt/two.js", "/opt/one.js"]), {
-    noExtensions: true,
-    additionalExtensionPaths: ["/opt/one.js", "/opt/two.js"],
-  });
+  assert.deepEqual(workerExtensionLoaderOptions("load"), { noExtensions: false });
 });
 
 /** The probes' log; `Symbol.for` keeps one log even when a loader evaluates a probe again. */
@@ -63,34 +48,18 @@ const spawnWorkerAndReadLog = async (harness: ExtensionHarness): Promise<string[
   return [...probeLog()];
 };
 
-test("a worker spawned with an allowlist loads it and skips host-wide discovery", async (t) => {
-  // The control harness loads the host's extensions, which proves the fixture can see discovery at
-  // all: without that, the allowlist's empty `host` entry below would prove nothing.
+test("a worker defaults to none and skips host extensions unless workerExtensions is load", async (t) => {
   const control = await createExtensionHarness({ workerExtensions: "load" });
   t.after(control.cleanup);
   await installProbe(path.join(control.agentDir, "extensions", "host-probe.ts"), "host");
 
   const controlLog = await spawnWorkerAndReadLog(control);
-  assert.deepEqual(
-    controlLog,
-    ["host"],
-    `the control worker did not discover the host's extension: ${JSON.stringify(controlLog)}`,
-  );
+  assert.deepEqual(controlLog, ["host"]);
 
-  // The allowlisted probe lives under the harness's own base directory, which exists only once the
-  // harness is created, so the option is set on the object the harness reads it from at start.
-  const allowlistOptions: ExtensionHarnessOptions = {};
-  const allowlisted = await createExtensionHarness(allowlistOptions);
-  t.after(allowlisted.cleanup);
-  const allowedProbe = path.join(allowlisted.base, "allowed", "allowed-probe.ts");
-  await installProbe(allowedProbe, "allowed");
-  await installProbe(path.join(allowlisted.agentDir, "extensions", "host-probe.ts"), "host");
-  allowlistOptions.workerExtensions = [allowedProbe];
+  const isolated = await createExtensionHarness({ workerExtensions: "none" });
+  t.after(isolated.cleanup);
+  await installProbe(path.join(isolated.agentDir, "extensions", "host-probe.ts"), "host");
 
-  const allowlistedLog = await spawnWorkerAndReadLog(allowlisted);
-  assert.deepEqual(
-    allowlistedLog,
-    ["allowed"],
-    `the allowlisted worker loaded the wrong extensions: ${JSON.stringify(allowlistedLog)}`,
-  );
+  const isolatedLog = await spawnWorkerAndReadLog(isolated);
+  assert.deepEqual(isolatedLog, []);
 });

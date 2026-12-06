@@ -22,15 +22,15 @@ import type { Paint } from "../../src/ui/style.ts";
 
 const rosterMember = (name: string, overrides: Partial<RosterMember> = {}): RosterMember => ({
   name,
-  role: "worker",
+  status: "active",
   state: "waiting",
   model: "faux/faux-1",
-  channels: ["main"],
   spawner: "coordinator",
   depth: 1,
   sessionFile: null,
   workspaceRecord: null,
   parkedOn: null,
+  parkedMode: null,
   ...overrides,
 });
 

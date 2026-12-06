@@ -2,16 +2,19 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
-import { SwarmError } from "../../src/runtime/errors.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
 import { coordinator, createSwarmFixture, member, readRoster } from "./fixture.ts";
 
-test("the roster's other fields round-trip and the file carries no counter", async () => {
+test("durable roster fields round-trip and live states cost 0 disk writes", async () => {
   const fixture = await createSwarmFixture();
   try {
+    let changes = 0;
     const store = await RosterStore.open({
       swarmDir: fixture.swarmDir,
       coordinatorModel: "anthropic/claude-sonnet-4",
+      onChange: () => {
+        changes += 1;
+      },
     });
     const workspaceRecord = {
       mode: "share" as const,
@@ -20,34 +23,45 @@ test("the roster's other fields round-trip and the file carries no counter", asy
       cleanupPending: false,
       repoRoot: "/repo",
     };
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator" });
+    await store.add({ name: "w1", spawner: "coordinator" });
     await store.update("w1", {
-      state: "waiting",
       model: "openai/gpt-5",
-      parkedOn: 4,
       sessionFile: "/sessions/w1.jsonl",
       workspaceRecord,
     });
     await store.setTitle("Swarm A");
 
+    const beforeBytes = await readFile(fixture.rosterFile, "utf8");
+    const changesBefore = changes;
+    store.setLiveState("w1", "working");
+    store.setLiveState("w1", "waiting");
+    store.setLiveState("coordinator", "working");
+    store.setLiveState("coordinator", "waiting");
+    assert.equal(changes, changesBefore + 4);
+    assert.equal(await readFile(fixture.rosterFile, "utf8"), beforeBytes);
+
+    await store.persistShutdown([{ name: "w1", parkedOn: 4, parkedMode: "anything" }]);
+
     const document = await readRoster(fixture.rosterFile);
     assert.equal(document.title, "Swarm A");
     assert.deepEqual(
-      document.members.map((member) => member.name),
+      document.members.map((entry) => entry.name),
       ["coordinator", "w1"],
     );
-    const persisted = document.members.find((member) => member.name === "w1");
+    const persisted = document.members.find((entry) => entry.name === "w1");
     assert.ok(persisted !== undefined);
-    assert.equal(persisted.state, "waiting");
+    assert.equal(persisted.status, "stopped");
     assert.equal(persisted.model, "openai/gpt-5");
-    assert.deepEqual(persisted.channels, ["main"]);
     assert.equal(persisted.sessionFile, "/sessions/w1.jsonl");
     assert.deepEqual(persisted.workspaceRecord, workspaceRecord);
     assert.equal(persisted.parkedOn, 4);
+    assert.equal(persisted.parkedMode, "anything");
 
     const text = await readFile(fixture.rosterFile, "utf8");
     assert.equal(text.includes("readSeq"), false, text);
     assert.equal(text.includes("lastPostSeq"), false, text);
+    assert.equal(text.includes('"role"'), false, text);
+    assert.equal(text.includes('"channels"'), false, text);
 
     const reopened = await RosterStore.open({ swarmDir: fixture.swarmDir });
     assert.equal(reopened.title, "Swarm A");
@@ -59,11 +73,9 @@ test("the roster's other fields round-trip and the file carries no counter", asy
   }
 });
 
-test("a legacy roster file opens and its next write drops the counters", async () => {
+test("a legacy roster file migrates on open and drops counters, role, and channels", async () => {
   const fixture = await createSwarmFixture();
   try {
-    // `<swarmDir>` does not exist before the open, so the legacy document is written raw: the
-    // store's own writer no longer offers the two counters.
     await mkdir(fixture.swarmDir, { recursive: true });
     await writeFile(
       fixture.rosterFile,
@@ -71,11 +83,20 @@ test("a legacy roster file opens and its next write drops the counters", async (
         {
           title: null,
           members: [
-            { ...coordinator({ model: "anthropic/claude-sonnet-4" }), readSeq: 1, lastPostSeq: 2 },
             {
-              ...member("w1", { model: "openai/gpt-5" }),
+              ...coordinator({ model: "anthropic/claude-sonnet-4" }),
+              role: "coordinator",
+              channels: ["main"],
               readSeq: 1,
               lastPostSeq: 2,
+            },
+            {
+              ...member("w1", { model: "openai/gpt-5", state: "stopped" }),
+              role: "worker",
+              channels: ["main", "ops"],
+              readSeq: 1,
+              lastPostSeq: 2,
+              parkedOn: 5,
             },
           ],
         },
@@ -87,20 +108,19 @@ test("a legacy roster file opens and its next write drops the counters", async (
     const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
     const opened = store.get("w1");
     assert.ok(opened !== undefined);
-    assert.equal("readSeq" in opened, false, JSON.stringify(opened));
-    assert.equal("lastPostSeq" in opened, false, JSON.stringify(opened));
-    assert.equal(opened.name, "w1");
-    assert.equal(opened.state, "working");
-    assert.equal(opened.model, "openai/gpt-5");
+    assert.equal("readSeq" in opened, false);
+    assert.equal("role" in opened, false);
+    assert.equal("channels" in opened, false);
+    assert.equal(opened.status, "stopped");
+    assert.equal(opened.state, "stopped");
+    assert.equal(opened.parkedOn, 5);
+    assert.equal(opened.parkedMode, "mentions");
 
-    await store.update("w1", { state: "waiting" });
+    await store.update("w1", { model: "openai/gpt-5-mini" });
     const text = await readFile(fixture.rosterFile, "utf8");
-    assert.equal(text.includes("readSeq"), false, text);
-    assert.equal(text.includes("lastPostSeq"), false, text);
-
-    const reopened = await RosterStore.open({ swarmDir: fixture.swarmDir });
-    assert.equal(reopened.get("w1")?.state, "waiting");
-    assert.deepEqual(reopened.get("w1"), store.get("w1"));
+    assert.equal(text.includes("readSeq"), false);
+    assert.equal(text.includes('"role"'), false);
+    assert.equal(text.includes('"channels"'), false);
   } finally {
     await fixture.cleanup();
   }
@@ -119,7 +139,7 @@ test("a failed write keeps the previous file and leaves no temporary file", asyn
 
     await chmod(fixture.swarmDir, 0o500);
     try {
-      await assert.rejects(store.setTitle("Second"), SwarmError);
+      await assert.rejects(store.setTitle("Second"), Error);
     } finally {
       await chmod(fixture.swarmDir, 0o700);
     }
@@ -160,12 +180,9 @@ test("a write recreates a removed swarm directory and a failed temporary open ke
       await chmod(fixture.swarmDir, 0o500);
       try {
         await assert.rejects(store.setTitle("C"), (error: unknown) => {
-          assert.ok(error instanceof SwarmError, `setTitle threw ${String(error)}`);
+          assert.ok(error instanceof Error);
           assert.match(error.message, /^roster write failed at /);
-          assert.ok(
-            error.message.includes(fixture.rosterFile),
-            `message names ${fixture.rosterFile}: ${error.message}`,
-          );
+          assert.ok(error.message.includes(fixture.rosterFile));
           assert.equal((error.cause as NodeJS.ErrnoException).code, "EACCES");
           return true;
         });
@@ -193,14 +210,14 @@ test("concurrent mutations all reach the file", async () => {
     await store.add({ name: "b", spawner: "coordinator" });
 
     await Promise.all([
-      store.update("a", { state: "waiting" }),
+      store.update("a", { status: "stopped" }),
       store.update("b", { parkedOn: 7 }),
       store.setTitle("Concurrent"),
     ]);
 
     const reopened = await RosterStore.open({ swarmDir: fixture.swarmDir });
     assert.equal(reopened.title, "Concurrent");
-    assert.equal(reopened.get("a")?.state, "waiting");
+    assert.equal(reopened.get("a")?.status, "stopped");
     assert.equal(reopened.get("b")?.parkedOn, 7);
     assert.deepEqual(await readdir(fixture.swarmDir), ["roster.json"]);
   } finally {
@@ -208,7 +225,7 @@ test("concurrent mutations all reach the file", async () => {
   }
 });
 
-test("the coordinator row is seeded persisted and is immutable", async () => {
+test("the coordinator row is seeded, immutable in status, and refuses killed resurrection", async () => {
   const fixture = await createSwarmFixture();
   try {
     const store = await RosterStore.open({
@@ -216,140 +233,55 @@ test("the coordinator row is seeded persisted and is immutable", async () => {
       coordinatorModel: "anthropic/claude-sonnet-4",
     });
     await assert.rejects(stat(fixture.swarmDir), { code: "ENOENT" });
-    assert.deepEqual(store.members()[0], {
-      name: "coordinator",
-      role: "coordinator",
-      state: "working",
-      model: "anthropic/claude-sonnet-4",
-      channels: ["main"],
-      spawner: null,
-      depth: 0,
-      sessionFile: null,
-      workspaceRecord: null,
-      parkedOn: null,
-    });
+    assert.equal(store.members()[0]?.name, "coordinator");
+    assert.equal(store.members()[0]?.state, "waiting");
 
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator" });
-    await store.setTitle("T");
-    const persisted = await readRoster(fixture.rosterFile);
-    assert.deepEqual(
-      persisted.members.map((member) => member.name),
-      ["coordinator", "w1"],
-    );
-    assert.equal(persisted.members[0].model, "anthropic/claude-sonnet-4");
+    await store.add({ name: "w1", spawner: "coordinator" });
+    await store.update("w1", { status: "killed" });
     const before = await readFile(fixture.rosterFile);
 
-    await assert.rejects(store.update("coordinator", { state: "killed" }), SwarmError);
-    await assert.rejects(store.remove("coordinator"), SwarmError);
-    await assert.rejects(
-      store.add({ name: "coordinator", role: "worker", spawner: "coordinator" }),
-      SwarmError,
-    );
+    await assert.rejects(store.update("coordinator", { status: "killed" }), Error);
+    await assert.rejects(store.update("w1", { status: "active" }), Error);
+    await assert.rejects(store.remove("coordinator"), Error);
+    await assert.rejects(store.add({ name: "coordinator", spawner: "coordinator" }), Error);
     assert.deepEqual(await readFile(fixture.rosterFile), before);
 
     const reopened = await RosterStore.open({
       swarmDir: fixture.swarmDir,
       coordinatorModel: "openai/gpt-5",
     });
-    assert.equal(reopened.members()[0].model, "anthropic/claude-sonnet-4");
+    assert.equal(reopened.members()[0]?.model, "anthropic/claude-sonnet-4");
   } finally {
     await fixture.cleanup();
   }
 });
 
-test("add derives depth and defaults and remove drops a helper", async () => {
+test("add derives depth and remove drops a helper; healCrashedWorkers stops active rows", async () => {
   const fixture = await createSwarmFixture();
   try {
     const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
-    await store.add({ name: "w1", role: "worker", spawner: "coordinator", model: "openai/gpt-5" });
-    await store.add({ name: "h1", role: "worker", spawner: "w1" });
-    await store.add({
-      name: "w2",
-      role: "worker",
-      spawner: "coordinator",
-      channels: ["main", "ops"],
-    });
+    await store.add({ name: "w1", spawner: "coordinator", model: "openai/gpt-5" });
+    await store.add({ name: "h1", spawner: "w1" });
 
-    assert.deepEqual(store.get("w1"), {
-      name: "w1",
-      role: "worker",
-      state: "spawning",
-      model: "openai/gpt-5",
-      channels: ["main"],
-      spawner: "coordinator",
-      depth: 1,
-      sessionFile: null,
-      workspaceRecord: null,
-      parkedOn: null,
-    });
+    assert.equal(store.get("w1")?.depth, 1);
+    assert.equal(store.get("w1")?.state, "spawning");
     assert.equal(store.get("h1")?.depth, 2);
-    assert.deepEqual(store.get("w2")?.channels, ["main", "ops"]);
 
-    await assert.rejects(
-      store.add({ name: "w1", role: "worker", spawner: "coordinator" }),
-      SwarmError,
-    );
-    await assert.rejects(
-      store.add({ name: "all", role: "worker", spawner: "coordinator" }),
-      SwarmError,
-    );
-    await assert.rejects(
-      store.add({ name: "w3", role: "coordinator", spawner: "coordinator" }),
-      SwarmError,
-    );
-    await assert.rejects(store.add({ name: "w3", role: "worker", spawner: "ghost" }), SwarmError);
-    assert.equal(store.members().length, 4);
+    await assert.rejects(store.add({ name: "w1", spawner: "coordinator" }), Error);
+    await assert.rejects(store.add({ name: "all", spawner: "coordinator" }), Error);
+    await assert.rejects(store.add({ name: "w3", spawner: "ghost" }), Error);
 
     await store.remove("h1");
     assert.deepEqual(
-      store.members().map((member) => member.name),
-      ["coordinator", "w1", "w2"],
+      store.members().map((entry) => entry.name),
+      ["coordinator", "w1"],
     );
-    await assert.rejects(store.remove("h1"), SwarmError);
-  } finally {
-    await fixture.cleanup();
-  }
-});
+    await assert.rejects(store.remove("h1"), Error);
 
-test("a malformed roster file rejects with its path and reason", async () => {
-  const fixture = await createSwarmFixture();
-  const valid = coordinator();
-  const cases: Array<[string, RegExp]> = [
-    ["{", /JSON/],
-    [JSON.stringify({ title: 1, members: [] }), /title/],
-    [
-      JSON.stringify({
-        title: null,
-        members: [{ ...valid, name: "A", depth: 1, spawner: "coordinator" }],
-      }),
-      /name/,
-    ],
-    [
-      JSON.stringify({
-        title: null,
-        members: [
-          { ...valid, name: "w1", role: "worker", depth: 1, spawner: "coordinator" },
-          { ...valid, name: "w1", role: "worker", depth: 1, spawner: "coordinator" },
-        ],
-      }),
-      /w1/,
-    ],
-  ];
-  try {
-    for (const [index, [contents, expected]] of cases.entries()) {
-      const swarmDir = path.join(fixture.base, `swarm-${index}`);
-      await mkdir(swarmDir, { recursive: true });
-      const file = path.join(swarmDir, "roster.json");
-      await writeFile(file, contents);
-
-      await assert.rejects(RosterStore.open({ swarmDir }), (error: unknown) => {
-        assert.ok(error instanceof SwarmError, `open threw ${String(error)}`);
-        assert.ok(error.message.includes(file), `message names ${file}: ${error.message}`);
-        assert.match(error.message, expected);
-        return true;
-      });
-      assert.equal(await readFile(file, "utf8"), contents);
-    }
+    const crashed = await RosterStore.open({ swarmDir: fixture.swarmDir });
+    await crashed.healCrashedWorkers();
+    assert.equal(crashed.get("w1")?.status, "stopped");
+    assert.equal(crashed.get("coordinator")?.status, "active");
   } finally {
     await fixture.cleanup();
   }

@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { createExtensionHarness, toolResult } from "./fixture.ts";
-
-interface AddResult {
-  members: { name: string; briefSeq: number; briefWarnings?: string[] }[];
-}
+import { createExtensionHarness, parseAdded } from "./fixture.ts";
 
 test("the swarm(add) tool result carries the brief's warnings", async (t) => {
   const harness = await createExtensionHarness();
@@ -22,7 +18,7 @@ test("the swarm(add) tool result carries the brief's warnings", async (t) => {
   await harness.sessionFor("w1").waitForIdle();
   await instance.call("swarm", { action: "kill", name: "w1" });
 
-  const added = toolResult<AddResult>(
+  const added = parseAdded(
     await instance.call("swarm", {
       action: "add",
       name: "w2",
@@ -33,11 +29,11 @@ test("the swarm(add) tool result carries the brief's warnings", async (t) => {
 
   assert.equal(added.members[0]?.name, "w2");
   assert.equal(added.members[0]?.briefSeq, 2);
-  // The brief is handed to w2 by the spawn itself, so its own mention is never reported as
-  // undelivered; only the mention of the killed member is a warning that has to reach the caller.
   assert.deepEqual(added.members[0]?.briefWarnings, ["killed mention @w1"]);
   assert.deepEqual(
     (harness.prompts.get("w2") ?? []).map((entry) => entry.text),
-    ["take over from @w1 please"],
+    [
+      `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#2 coordinator: take over from @w1 please`,
+    ],
   );
 });

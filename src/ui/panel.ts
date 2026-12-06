@@ -111,7 +111,7 @@ export class SwarmPanel implements Component {
     this.#options = options;
     const members = source.members();
     this.#selected =
-      members.find((member) => member.role !== "coordinator")?.name ?? members[0]?.name ?? null;
+      members.find((member) => member.name !== "coordinator")?.name ?? members[0]?.name ?? null;
     this.#unwatch = source.watch?.(() => this.#schedule());
     const timer = setInterval(() => this.#schedule(), options.intervalMs ?? 1000);
     timer.unref?.();
@@ -334,7 +334,7 @@ export class SwarmPanel implements Component {
       return;
     }
     const all = this.#source.members();
-    const workers = all.filter((member) => member.role !== "coordinator");
+    const workers = all.filter((member) => member.name !== "coordinator");
     const members = workers.length === 0 ? all : workers;
     if (members.length === 0) return;
     const current = Math.max(
@@ -385,7 +385,7 @@ export class SwarmPanel implements Component {
   /** Arm the confirmation for the selected member; a coordinator is never a kill target. */
   #armKill(): void {
     const member = this.#source.members().find((entry) => entry.name === this.#selected);
-    if (member === undefined || member.role === "coordinator") {
+    if (member === undefined || member.name === "coordinator") {
       this.#notice = "no worker to kill";
       this.#options.tui.requestRender();
       return;

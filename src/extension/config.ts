@@ -1,7 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { WorkerExtensions } from "../runtime/worker-session.ts";
+import type { WorkerExtensions as BaseWorkerExtensions } from "../runtime/worker-session.ts";
+
+export type WorkerExtensions = BaseWorkerExtensions | string[];
 
 /** The file a user may write under the agent directory to configure pi-swarm. */
 export const USER_CONFIG_FILE = "pi-swarm.json";

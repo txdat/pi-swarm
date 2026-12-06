@@ -169,9 +169,8 @@ export const createSwarmExtension = (
     baseDir: cwd,
   });
 
-  /** The overlay's kill action: the orchestrator answers for the coordinator, as its tools do. */
   const killMember = async (bound: SwarmSession, name: string): Promise<string> => {
-    await bound.orchestrator.kill(COORDINATOR, name);
+    await bound.kill(COORDINATOR, name);
     return `killed ${name}`;
   };
 
@@ -234,8 +233,7 @@ export const createSwarmExtension = (
   const register = (bound: SwarmSession): void => {
     const tools = createWorkerTools({
       caller: COORDINATOR,
-      orchestrator: bound.orchestrator,
-      runtime: bound.runtime,
+      actions: bound,
     });
     const [swarm, postMessage, readBoard, swarmWait] = tools;
     if (
@@ -314,6 +312,7 @@ export const createSwarmExtension = (
   // One activation, one brief: the next turn learns the board contract, then the flag clears so
   // a later turn is not handed the same instructions again.
   pi.on("before_agent_start", async () => {
+    session?.setCoordinatorState("working");
     if (!guidancePending) return;
     guidancePending = false;
     return {
@@ -330,7 +329,9 @@ export const createSwarmExtension = (
   // `swarm_wait({ since, mentions_only: false })` keeps its own park point and mentions choice.
   pi.on("agent_settled", async (_event, ctx) => {
     const bound = session;
-    if (bound === undefined || !active) return;
+    if (bound === undefined) return;
+    bound.setCoordinatorState("waiting");
+    if (!active) return;
     try {
       await bound.parkCoordinator();
     } catch (error) {
@@ -385,7 +386,7 @@ export const createSwarmExtension = (
         },
         ...(options.modelRuntime === undefined ? {} : { modelRuntime: options.modelRuntime }),
         ...(options.createSession === undefined ? {} : { createSession: options.createSession }),
-        ...(settings.workerExtensions === undefined
+        ...(settings.workerExtensions === undefined || Array.isArray(settings.workerExtensions)
           ? {}
           : { workerExtensions: settings.workerExtensions }),
         ...(settings.watchdogIntervalMs === undefined
@@ -397,7 +398,6 @@ export const createSwarmExtension = (
         ...(settings.maxLiveWorkers === undefined
           ? {}
           : { maxLiveWorkers: settings.maxLiveWorkers }),
-        ...(settings.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: settings.idleTimeoutMs }),
         shutdownTimeoutMs: settings.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
         notify: (message, type) => notifyTui(ctx, message, type),
         wakeCoordinator: (posts) =>

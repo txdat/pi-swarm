@@ -37,7 +37,7 @@ const restoreSwarm = async (
 ): Promise<void> => {
   await writeRoster(harness.swarmDir, "shipped", [
     coordinator({ model: harness.modelRef, parkedOn: 2 }),
-    member("mon", { role: "monitor", state: "waiting" }),
+    member("monitor", { state: "waiting" }),
     member("w1", { state: "waiting" }),
   ]);
   await writeFile(path.join(harness.swarmDir, "board.jsonl"), boardFile(lines));

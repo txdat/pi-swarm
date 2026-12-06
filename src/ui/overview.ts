@@ -73,7 +73,7 @@ export const snapshotOf = (source: SwarmPanelSource, state: SnapshotState = {}):
 });
 
 const count = (members: readonly RosterMember[], state: RosterMember["state"]): number =>
-  members.filter((member) => member.role !== "coordinator" && member.state === state).length;
+  members.filter((member) => member.name !== "coordinator" && member.state === state).length;
 
 /** The source `Posts` may already be the visible tail; the newest seq still decides the footer. */
 const newestSeq = (posts: readonly BoardPost[]): number =>

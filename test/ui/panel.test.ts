@@ -48,15 +48,15 @@ const deferredTui = (): {
 
 const member = (name: string, overrides: Partial<RosterMember> = {}): RosterMember => ({
   name,
-  role: name === "coordinator" ? "coordinator" : "worker",
+  status: "active",
   state: "waiting",
   model: "faux/faux-1",
-  channels: ["main"],
   spawner: name === "coordinator" ? null : "coordinator",
   depth: name === "coordinator" ? 0 : 1,
   sessionFile: null,
   workspaceRecord: null,
   parkedOn: null,
+  parkedMode: null,
   ...overrides,
 });
 

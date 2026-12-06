@@ -6,33 +6,27 @@ import {
   createExtensionHarness,
   type ExtensionHarness,
   type ExtensionInstance,
-  toolResult,
+  type ParsedStatusRow,
+  parsePost,
+  parseStatus,
 } from "./fixture.ts";
-
-interface RosterRow {
-  name: string;
-  state: string;
-  role: string;
-  parkedOn: number | null;
-  readSeq: number;
-  channels: string[];
-}
 
 interface Receipt {
   seq: number;
-  mentions: string[];
   warnings: string[];
 }
+
+/** Initial brief prompt format sent to a worker on inherit workspace. */
+const briefPrompt = (harness: ExtensionHarness, name: string, seq: number, text: string): string =>
+  `You are "${name}" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#${seq} coordinator: ${text}`;
 
 /** The prompts one member's sessions were dispatched, in dispatch order. */
 const promptsFor = (harness: ExtensionHarness, name: string): string[] =>
   (harness.prompts.get(name) ?? []).map((entry) => entry.text);
 
 /** One member's status row, as `read_board({ status: true })` reports it. */
-const boardRow = async (instance: ExtensionInstance, name: string): Promise<RosterRow> => {
-  const view = toolResult<{ kind: "roster"; members: RosterRow[]; killedCount: number }>(
-    await instance.call("read_board", { status: true }),
-  );
+const boardRow = async (instance: ExtensionInstance, name: string): Promise<ParsedStatusRow> => {
+  const view = parseStatus(await instance.call("read_board", { status: true }));
   const row = view.members.find((entry) => entry.name === name);
   if (row === undefined) throw new Error(`no roster row for "${name}"`);
   return row;
@@ -42,21 +36,15 @@ const boardRow = async (instance: ExtensionInstance, name: string): Promise<Rost
 const countIn = (texts: readonly string[], needle: string): number =>
   texts.reduce((total, text) => total + text.split(needle).length - 1, 0);
 
-const idleRow = (instance: ExtensionInstance, name: string): Promise<RosterRow> =>
+const idleRow = (instance: ExtensionInstance, name: string): Promise<ParsedStatusRow> =>
   waitFor(
     () => boardRow(instance, name),
-    (row) => row.state === "waiting" && row.parkedOn === null,
+    (row) => row.state === "waiting",
     `the idle row of "${name}"`,
   );
 
-const post = async (
-  instance: ExtensionInstance,
-  text: string,
-  channel?: string,
-): Promise<Receipt> =>
-  toolResult<Receipt>(
-    await instance.call("post_message", channel === undefined ? { text } : { text, channel }),
-  );
+const post = async (instance: ExtensionInstance, text: string): Promise<Receipt> =>
+  parsePost(await instance.call("post_message", { text }));
 
 test("a mention wakes a live worker that ended its turn without parking", async (t) => {
   const harness = await createExtensionHarness();
@@ -72,8 +60,9 @@ test("a mention wakes a live worker that ended its turn without parking", async 
   await harness.sessionFor("w1").waitForIdle();
 
   const idle = await idleRow(instance, "w1");
-  assert.equal(idle.readSeq, 0);
-  assert.deepEqual(promptsFor(harness, "w1"), ["do the first job"]);
+  assert.equal(idle.readSeq, 1);
+  assert.equal(idle.parkedOn, 1);
+  assert.deepEqual(promptsFor(harness, "w1"), [briefPrompt(harness, "w1", 1, "do the first job")]);
 
   harness.respond([fauxAssistantMessage("second job done")]);
   const receipt = await post(instance, "@w1 do the second job");
@@ -85,8 +74,8 @@ test("a mention wakes a live worker that ended its turn without parking", async 
     "the wake prompt of the idle worker",
   );
   assert.deepEqual(promptsFor(harness, "w1"), [
-    "do the first job",
-    "#2 coordinator in main: @w1 do the second job",
+    briefPrompt(harness, "w1", 1, "do the first job"),
+    "#2 coordinator: @w1 do the second job",
   ]);
   await harness.sessionFor("w1").waitForIdle();
 
@@ -97,7 +86,7 @@ test("a mention wakes a live worker that ended its turn without parking", async 
     (row) => row.state === "waiting" && row.readSeq >= 2,
     "the delivered row of the woken worker",
   );
-  assert.equal(taken.parkedOn, null);
+  assert.equal(taken.parkedOn, taken.readSeq);
 });
 
 test("the post observer does not hand a post back to the member that wrote it", async (t) => {
@@ -116,7 +105,6 @@ test("the post observer does not hand a post back to the member that wrote it", 
 
   const receipt = await post(instance, "@coordinator @all stand down");
 
-  assert.deepEqual(receipt.mentions, ["all"]);
   assert.deepEqual(receipt.warnings, []);
   assert.deepEqual(instance.pi.sent, []);
   await waitFor(
@@ -125,8 +113,8 @@ test("the post observer does not hand a post back to the member that wrote it", 
     "the wake prompt of the idle worker",
   );
   assert.deepEqual(promptsFor(harness, "w1"), [
-    "work",
-    "#2 coordinator in main: @coordinator @all stand down",
+    briefPrompt(harness, "w1", 1, "work"),
+    "#2 coordinator: @coordinator @all stand down",
   ]);
   await harness.sessionFor("w1").waitForIdle();
   assert.equal(promptsFor(harness, "w1").length, 2);
@@ -177,7 +165,7 @@ test("a parked worker is woken exactly once by a mention and the post counts as 
 
   const row = await waitFor(
     () => boardRow(instance, "w1"),
-    (entry) => entry.readSeq >= 2 && entry.parkedOn === null,
+    (entry) => entry.readSeq >= 2 && (entry.parkedOn ?? 0) >= 2,
     "the delivered row of the parked worker",
   );
   assert.ok(row.readSeq >= 2);
@@ -213,10 +201,7 @@ test("a mention posted while the worker is mid-turn is taken at once and deliver
     "the post landing while the brief's turn runs",
   );
   assert.equal(seen?.state, "working");
-  assert.ok(
-    (seen?.readSeq ?? 0) >= 2,
-    `the mid-turn row must already report the post as taken, got readSeq ${seen?.readSeq}`,
-  );
+  assert.equal(seen?.readSeq, 1);
   await harness.sessionFor("w1").waitForIdle();
 
   await waitFor(
@@ -227,8 +212,8 @@ test("a mention posted while the worker is mid-turn is taken at once and deliver
   await harness.sessionFor("w1").waitForIdle();
 
   assert.deepEqual(promptsFor(harness, "w1"), [
-    "do the first job",
-    "#2 coordinator in main: @w1 a note while you work",
+    briefPrompt(harness, "w1", 1, "do the first job"),
+    "#2 coordinator: @w1 a note while you work",
   ]);
   const session = harness.sessionFor("w1");
   assert.equal(countIn(transcriptText(session, "user"), "a note while you work"), 1);
@@ -238,10 +223,10 @@ test("a mention posted while the worker is mid-turn is taken at once and deliver
     "the delivered row after the settle",
   );
   assert.deepEqual(promptsFor(harness, "w1"), [
-    "do the first job",
-    "#2 coordinator in main: @w1 a note while you work",
+    briefPrompt(harness, "w1", 1, "do the first job"),
+    "#2 coordinator: @w1 a note while you work",
   ]);
-  assert.equal(row.parkedOn, null);
+  assert.equal(row.parkedOn, row.readSeq);
 });
 
 test("a mention posted while a stopped worker's revival runs is delivered once it completes", async (t) => {
@@ -322,9 +307,9 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
   // One prompt per post, in board order: the mention that revived the worker, then the one that
   // landed while its revival ran. The post inside the window is not dropped and not sent twice.
   assert.deepEqual(promptsFor(harness, "w1"), [
-    "work",
-    "#2 coordinator in main: @w1 resume the plan",
-    "#3 coordinator in main: @w1 and then the second part",
+    briefPrompt(harness, "w1", 1, "work"),
+    "#2 coordinator: @w1 resume the plan",
+    "#3 coordinator: @w1 and then the second part",
   ]);
   const revived = harness.sessionFor("w1");
   assert.equal(countIn(transcriptText(revived, "user"), "resume the plan"), 1);
@@ -334,8 +319,7 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
     "back on it",
     "second part done",
   ]);
-  // A live member is not left reported as parked by the park armed for its revival window.
-  assert.equal((await boardRow(second, "w1")).parkedOn, null);
+  assert.equal((await boardRow(second, "w1")).parkedOn, 3);
 });
 
 test("an @all post wakes each live member once", async (t) => {
@@ -360,10 +344,10 @@ test("an @all post wakes each live member once", async (t) => {
 
   const first = await idleRow(instance, "w1");
   const second = await idleRow(instance, "w2");
-  assert.equal(first.readSeq, 0);
-  assert.equal(second.readSeq, 0);
-  assert.deepEqual(promptsFor(harness, "w1"), ["first"]);
-  assert.deepEqual(promptsFor(harness, "w2"), ["second"]);
+  assert.equal(first.readSeq, 1);
+  assert.equal(second.readSeq, 2);
+  assert.deepEqual(promptsFor(harness, "w1"), [briefPrompt(harness, "w1", 1, "first")]);
+  assert.deepEqual(promptsFor(harness, "w2"), [briefPrompt(harness, "w2", 2, "second")]);
 
   harness.respond([fauxAssistantMessage("looked"), fauxAssistantMessage("looked")]);
   const receipt = await post(instance, "@all take a look");
@@ -375,12 +359,12 @@ test("an @all post wakes each live member once", async (t) => {
     "the broadcast prompt of both members",
   );
   assert.deepEqual(promptsFor(harness, "w1"), [
-    "first",
-    "#3 coordinator in main: @all take a look",
+    briefPrompt(harness, "w1", 1, "first"),
+    "#3 coordinator: @all take a look",
   ]);
   assert.deepEqual(promptsFor(harness, "w2"), [
-    "second",
-    "#3 coordinator in main: @all take a look",
+    briefPrompt(harness, "w2", 2, "second"),
+    "#3 coordinator: @all take a look",
   ]);
   await harness.sessionFor("w1").waitForIdle();
   await harness.sessionFor("w2").waitForIdle();
@@ -427,8 +411,8 @@ test("a mention of a killed member still warns and wakes the live member beside 
     "the wake of the live member beside the killed one",
   );
   assert.deepEqual(promptsFor(harness, "w1"), [
-    "first",
-    "#3 coordinator in main: @w1 @w2 please continue",
+    briefPrompt(harness, "w1", 1, "first"),
+    "#3 coordinator: @w1 @w2 please continue",
   ]);
   assert.equal(promptsFor(harness, "w2").length, 1);
   await harness.sessionFor("w1").waitForIdle();
@@ -439,15 +423,13 @@ test("a mention of a killed member still warns and wakes the live member beside 
     "the delivered row beside the killed member",
   );
   assert.ok(row.readSeq >= 3);
-  const view = toolResult<{ kind: "roster"; members: RosterRow[]; killedCount: number }>(
-    await instance.call("read_board", { status: true }),
-  );
+  const view = parseStatus(await instance.call("read_board", { status: true }));
   assert.equal(view.killedCount, 1);
   assert.equal(
     view.members.some((entry) => entry.name === "w2"),
     false,
   );
-  assert.equal(idle.readSeq, 0);
+  assert.equal(idle.readSeq, 1);
 });
 
 test("a mention wakes a monitor that ended its tick without parking", async (t) => {
@@ -457,39 +439,40 @@ test("a mention wakes a monitor that ended its tick without parking", async (t) 
   const instance = await harness.start();
   await instance.call("swarm", {
     action: "add",
-    name: "mon",
+    name: "monitor",
     brief: "watch the swarm",
-    role: "monitor",
     model: harness.modelRef,
   });
-  await harness.sessionFor("mon").waitForIdle();
+  await harness.sessionFor("monitor").waitForIdle();
 
-  const idle = await idleRow(instance, "mon");
-  assert.equal(idle.readSeq, 0);
-  assert.deepEqual(promptsFor(harness, "mon"), ["watch the swarm"]);
+  const idle = await idleRow(instance, "monitor");
+  assert.equal(idle.readSeq, 1);
+  assert.deepEqual(promptsFor(harness, "monitor"), [
+    briefPrompt(harness, "monitor", 1, "watch the swarm"),
+  ]);
 
   harness.respond([fauxAssistantMessage("watching")]);
-  const receipt = await post(instance, "@mon resume the watch");
+  const receipt = await post(instance, "@monitor resume the watch");
 
   assert.deepEqual(receipt.warnings, []);
   await waitFor(
-    () => promptsFor(harness, "mon").length,
+    () => promptsFor(harness, "monitor").length,
     (count) => count === 2,
     "the wake prompt of the idle monitor",
   );
-  assert.deepEqual(promptsFor(harness, "mon"), [
-    "watch the swarm",
-    "#2 coordinator in main: @mon resume the watch",
+  assert.deepEqual(promptsFor(harness, "monitor"), [
+    briefPrompt(harness, "monitor", 1, "watch the swarm"),
+    "#2 coordinator: @monitor resume the watch",
   ]);
-  await harness.sessionFor("mon").waitForIdle();
+  await harness.sessionFor("monitor").waitForIdle();
 
   const row = await waitFor(
-    () => boardRow(instance, "mon"),
+    () => boardRow(instance, "monitor"),
     (entry) => entry.state === "waiting" && entry.readSeq >= 2,
     "the delivered row of the woken monitor",
   );
-  assert.equal(row.parkedOn, null);
-  assert.equal(promptsFor(harness, "mon").length, 2);
+  assert.equal(row.parkedOn, 2);
+  assert.equal(promptsFor(harness, "monitor").length, 2);
 });
 
 test("a mention of the coordinator wakes it without a warning", async (t) => {
@@ -524,9 +507,9 @@ test("a mention of the coordinator wakes it without a warning", async (t) => {
   assert.equal(posts[0].member, "w1");
 
   const receipts = toolResults(harness.sessionFor("w1"))
-    .map((result) => JSON.parse(result.text) as Receipt)
-    .filter((receipt) => typeof receipt.seq === "number");
-  assert.deepEqual(receipts, [{ seq: 2, mentions: ["coordinator"], warnings: [] }]);
+    .filter((result) => result.text.startsWith("#"))
+    .map((result) => parsePost({ content: [{ type: "text", text: result.text }] }));
+  assert.deepEqual(receipts, [{ seq: 2, warnings: [] }]);
 
   assert.equal(instance.pi.sent.length, 1);
 });
@@ -586,7 +569,7 @@ test("a mention posted while a failed revival runs is reported instead of droppe
       `the receipt must report the failed revival, got ${JSON.stringify(receipt.warnings)}`,
     );
   }
-  assert.deepEqual(promptsFor(harness, "w1"), ["work"]);
+  assert.deepEqual(promptsFor(harness, "w1"), [briefPrompt(harness, "w1", 1, "work")]);
   await waitFor(
     () => boardRow(second, "w1"),
     (row) => row.state === "stopped",

@@ -11,7 +11,9 @@ import {
   type ExtensionInstance,
   fauxAssistantMessage,
   member,
-  toolResult,
+  type ParsedStatus,
+  parsePosts,
+  parseStatus,
   writeRoster,
 } from "./fixture.ts";
 
@@ -25,7 +27,7 @@ interface WorkspaceRecordView {
 
 interface RosterRowView {
   name: string;
-  state: string;
+  status: string;
   sessionFile: string | null;
   workspaceRecord: WorkspaceRecordView | null;
 }
@@ -33,11 +35,6 @@ interface RosterRowView {
 interface RosterDocumentView {
   title: string | null;
   members: RosterRowView[];
-}
-
-interface StatusView {
-  title: string | null;
-  members: { name: string; state: string }[];
 }
 
 /** Runs Git with an explicit working directory: never `process.cwd()`, and the stderr text on failure. */
@@ -81,8 +78,8 @@ const assertGone = async (target: string): Promise<void> => {
 
 const listing = async (directory: string): Promise<string[]> => (await readdir(directory)).sort();
 
-const status = async (instance: ExtensionInstance): Promise<StatusView> =>
-  toolResult<StatusView>(await instance.call("swarm", { action: "status" }));
+const status = async (instance: ExtensionInstance): Promise<ParsedStatus> =>
+  parseStatus(await instance.call("swarm", { action: "status" }));
 
 const writePlan = (swarmDir: string): Promise<void> =>
   writeFile(path.join(swarmDir, "plan.json"), '{"goal":{"title":"T","line":"L"}}\n');
@@ -154,7 +151,7 @@ test("a reload, new, resume, or fork shutdown keeps the session directory until 
       ["coordinator", "w1"],
       `the ${reason} shutdown rewrote the roster rows`,
     );
-    assert.equal(row(document, "w1").state, "stopped");
+    assert.equal(row(document, "w1").status, "stopped");
 
     // The quit of the session the reload or the switch re-mounted is the removal this plan adds.
     const next = await harness.start({ sessionId: harness.sessionId });
@@ -208,7 +205,7 @@ test("a locked workspace keeps the directory and a later quit removes it", async
 
   assert.deepEqual(await listing(harness.swarmDir), before);
   const kept = row(await readRoster(harness.swarmDir), "w1");
-  assert.equal(kept.state, "stopped");
+  assert.equal(kept.status, "stopped");
   assert.deepEqual(kept.workspaceRecord, pending.workspaceRecord);
   assert.ok((await stat(share.path)).isDirectory());
   assert.deepEqual(await worktrees(harness.repo), [share.path]);
@@ -282,7 +279,7 @@ test("a failing workspace removal keeps the directory without failing the quit, 
 
   assert.deepEqual(await listing(harness.swarmDir), before);
   const kept = row(await readRoster(harness.swarmDir), "w1");
-  assert.equal(kept.state, "stopped");
+  assert.equal(kept.status, "stopped");
   assert.deepEqual(kept.workspaceRecord, {
     mode: "share",
     path: orphan,
@@ -318,9 +315,7 @@ test("a reload keeps the session directory the next start restores, and its quit
   const restored = await status(second);
   assert.equal(restored.title, "T");
   assert.equal(restored.members.find((entry) => entry.name === "w1")?.state, "stopped");
-  const posts = toolResult<{ posts: { seq: number; text: string }[] }>(
-    await second.call("read_board", {}),
-  );
+  const posts = parsePosts(await second.call("read_board", {}));
   assert.deepEqual(
     posts.posts.map((post) => [post.seq, post.text]),
     [[1, "@w1 work"]],
@@ -355,7 +350,7 @@ test("a worktree a kill already pruned does not keep the directory", async (t) =
   assert.ok(target !== undefined, "the killed row lost its workspace record");
   await assertGone(target);
   assert.deepEqual(await worktrees(harness.repo), []);
-  assert.equal(killed.state, "killed");
+  assert.equal(killed.status, "killed");
   assert.equal(killed.workspaceRecord?.cleanupPending, false);
 
   await instance.emit("session_shutdown", { reason: "quit" });
@@ -388,7 +383,7 @@ test("a pending workspace behind an already-removed one still lets the later qui
   assert.deepEqual(await worktrees(harness.repo), [w2.path]);
   const kept = await readRoster(harness.swarmDir);
   for (const name of ["w1", "w2"]) {
-    assert.equal(row(kept, name).state, row(before, name).state);
+    assert.equal(row(kept, name).status, row(before, name).status);
     assert.deepEqual(row(kept, name).workspaceRecord, row(before, name).workspaceRecord);
   }
 
@@ -423,7 +418,7 @@ test("a reload leaves a stopped member's managed workspace in place until the ne
   assert.ok((await stat(share.path)).isDirectory());
   assert.deepEqual(await worktrees(harness.repo), [share.path]);
   const kept = row(await readRoster(harness.swarmDir), "w1");
-  assert.equal(kept.state, pending.state);
+  assert.equal(kept.status, pending.status);
   assert.deepEqual(kept.workspaceRecord, pending.workspaceRecord);
   assert.deepEqual(await listing(harness.swarmDir), before);
 
