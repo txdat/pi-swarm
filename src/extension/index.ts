@@ -198,14 +198,12 @@ export const createSwarmExtension = (
 
   const flushCoordinatorWake = (): void => {
     wakeTimer = undefined;
-    if (bufferParked) {
-      bufferParked = false;
-      session?.board.unregisterWait(COORDINATOR);
-    }
     if (closed || wakeBuffer.length === 0) {
       wakeBuffer = [];
       return;
     }
+    // Keep the buffer park armed until `agent_start` transitions coordinator to `"working"` so
+    // any `@coordinator` post arriving between sendMessage and `agent_start` is never dropped.
     const posts = wakeBuffer.splice(0, wakeBuffer.length);
     pi.sendMessage(
       {
@@ -387,7 +385,13 @@ export const createSwarmExtension = (
   });
 
   pi.on("agent_start", async () => {
-    session?.setCoordinatorState("working");
+    const bound = session;
+    if (bound === undefined) return;
+    if (bufferParked) {
+      bufferParked = false;
+      bound.board.unregisterWait(COORDINATOR);
+    }
+    bound.setCoordinatorState("working");
   });
 
   pi.on("agent_settled", async (_event, ctx) => {

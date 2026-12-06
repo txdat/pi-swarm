@@ -326,6 +326,13 @@ export class WorkerRuntime {
         session.dispose();
       }
       const cleanup = await this.#workspace.cleanup(input.name, workspaceRecord);
+      if (cleanup.status === "cleanup_pending") {
+        await this.#roster
+          .update(input.name, {
+            workspaceRecord: { ...workspaceRecord, cleanupPending: true },
+          })
+          .catch(() => undefined);
+      }
       const pending = cleanup.status === "cleanup_pending" ? `; ${cleanup.warning}` : "";
       throw new Error(`worker "${input.name}" was killed while starting${pending}`);
     };
@@ -782,6 +789,7 @@ export class WorkerRuntime {
           disposed: false,
         };
         this.#live.set(name, live);
+        let killedDuringRevive = false;
         try {
           live.unsubscribe = this.#observe(name, session);
           await this.#roster.update(name, {
@@ -792,6 +800,7 @@ export class WorkerRuntime {
             parkedMode: null,
           });
           if (live.disposed || this.#roster.get(name)?.status === "killed") {
+            killedDuringRevive = true;
             throw new Error(`member "${name}" was killed while reviving`);
           }
         } catch (error) {
@@ -800,6 +809,7 @@ export class WorkerRuntime {
           if (this.#live.get(name) === live) this.#live.delete(name);
           await session.abort().catch(() => undefined);
           session.dispose();
+          if (killedDuringRevive) return null;
           throw error;
         }
       } finally {

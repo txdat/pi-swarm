@@ -615,3 +615,50 @@ test("rapid sibling @coordinator posts coalesce into a single swarm_wake sendMes
   const detailsPosts = (wake.message.details as { posts: { seq: number; member: string }[] }).posts;
   assert.equal(detailsPosts.length, 2);
 });
+
+test("a @coordinator post between flushCoordinatorWake and agent_start is never dropped", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ready-1"), fauxAssistantMessage("ready-2")]);
+  const instance = await harness.start();
+  await instance.call("swarm", { action: "add", name: "w1", brief: "s1", model: harness.modelRef });
+  await harness.sessionFor("w1").waitForIdle();
+  await instance.call("swarm", { action: "add", name: "w2", brief: "s2", model: harness.modelRef });
+  await harness.sessionFor("w2").waitForIdle();
+
+  await instance.emit("agent_start", {});
+  await instance.emit("agent_settled", {});
+
+  // First wake flushes after the debounce window, while `agent_start` has NOT fired yet.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator first" })]),
+    fauxAssistantMessage("ok-1"),
+  ]);
+  await post(instance, "@w1 report");
+  await harness.sessionFor("w1").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the first flushed coordinator wake",
+  );
+  assert.equal((await boardRow(instance, "coordinator")).state, "waiting");
+
+  // Second `@coordinator` arrives in the gap between flushCoordinatorWake and agent_start.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator in the gap" })]),
+    fauxAssistantMessage("ok-2"),
+  ]);
+  await post(instance, "@w2 report");
+  await harness.sessionFor("w2").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 2,
+    "the gap wake after flushCoordinatorWake",
+  );
+  assert.match(String(instance.pi.sent[1].message.content), /@coordinator in the gap/);
+
+  await instance.emit("agent_start", {});
+  const running = await boardRow(instance, "coordinator");
+  assert.equal(running.state, "working");
+  assert.equal(running.parkedOn, null);
+});

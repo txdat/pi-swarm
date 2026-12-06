@@ -416,6 +416,42 @@ test("a kill while the brief is posting leaves a killed member and no worktree",
   assert.equal(rows.killedCount, 1);
 });
 
+test("a kill during spawn that leaves cleanup_pending persists the flag for retryPendingCleanup", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  const originalCleanup = harness.workspace.cleanup.bind(harness.workspace);
+  let failOnce = true;
+  harness.workspace.cleanup = async (name, record) => {
+    if (failOnce && name === "w1") {
+      failOnce = false;
+      return { status: "cleanup_pending", warning: "simulated lock" };
+    }
+    return originalCleanup(name, record);
+  };
+
+  const parked = parkBriefPost(harness);
+  const spawning = add(harness, { name: "w1", brief: "work", workspace: "share" });
+  const outcome = spawning.then(
+    () => ({ spawned: true as const }),
+    (error: unknown) => ({ spawned: false as const, error }),
+  );
+
+  await parked.reached;
+  await harness.actions.kill("coordinator", "w1");
+  parked.release();
+
+  const settled = await outcome;
+  assert.equal(settled.spawned, false);
+  const killedRow = harness.roster.get("w1");
+  assert.equal(killedRow?.status, "killed");
+  assert.equal(killedRow?.workspaceRecord?.cleanupPending, true);
+
+  await harness.runtime.retryPendingCleanup();
+  assert.equal(harness.roster.get("w1")?.workspaceRecord?.cleanupPending, false);
+  assert.deepEqual(await worktrees(harness.repo), []);
+});
+
 test("kill during revive disposes the reopened session and never resurrects a killed worker", async (t) => {
   let releaseReopen: () => void = () => undefined;
   let reopenStarted: () => void = () => undefined;
@@ -467,6 +503,12 @@ test("kill during revive disposes the reopened session and never resurrects a ki
     false,
   );
   assert.equal(table.killedCount, 1);
+  const posts = await readBoardFile(harness.swarmDir);
+  assert.equal(
+    posts.some((post) => post.text.includes("could not be revived")),
+    false,
+    JSON.stringify(posts),
+  );
 });
 
 test("helper workspace inheritance uses spawner's share worktree, never coordinatorCwd", async (t) => {

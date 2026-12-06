@@ -153,7 +153,7 @@ test("a token right after a closing code span is inert, and one on the next line
   assert.deepEqual(
     await store.postMessage({
       member: "coordinator",
-      text: "CHECKS (all exit 0)\n- `dev-check.js pcs`: 8/8 PASS against `master`@61d3dc2.",
+      text: "CHECKS (all exit 0)\n- `npm test`: 8/8 PASS against `master`@61d3dc2.",
     }),
     { seq: 1, mentions: [], warnings: [] },
   );
