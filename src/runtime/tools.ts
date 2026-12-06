@@ -53,6 +53,7 @@ export interface AddFailedWorker {
 export interface SwarmAddResult {
   members: SpawnedWorker[];
   failed?: AddFailedWorker[];
+  skipped?: string[];
 }
 
 export interface SwarmActionHandler {
@@ -160,6 +161,9 @@ const formatAdded = (result: SwarmAddResult): string =>
       ...m.briefWarnings.map((w) => `warn: ${m.name}: ${w}`),
     ]),
     ...(result.failed ?? []).map((f) => `failed ${f.name}: ${f.error}`),
+    ...(result.skipped !== undefined && result.skipped.length > 0
+      ? [`skipped ${result.skipped.join(", ")} (batch stopped after failure)`]
+      : []),
   ].join("\n");
 
 const formatKilled = (killed: readonly KilledWorker[]): string => {

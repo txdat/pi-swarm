@@ -270,8 +270,11 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       );
       const members = slots.filter((entry): entry is SpawnedWorker => entry !== undefined);
       const failed = failures.filter((entry): entry is AddFailedWorker => entry !== undefined);
+      const skipped = names.slice(next);
       if (failed.length > 0 && members.length === 0) throw failedError;
-      return failed.length === 0 ? { members } : { members, failed };
+      return failed.length === 0
+        ? { members }
+        : { members, failed, ...(skipped.length > 0 ? { skipped } : {}) };
     },
 
     async kill(caller: string, name: string): Promise<{ killed: KilledWorker[] }> {

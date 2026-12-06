@@ -240,4 +240,40 @@ test("swarm(add) batch formats surviving members and failed entries without thro
     }),
     /all bad/,
   );
+
+  let releaseGate: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let inGate = 0;
+  const partialSkipped = await createSpawnHarness({
+    maxLiveWorkers: 8,
+    beforeSession: async (name) => {
+      inGate += 1;
+      if (inGate === 4) releaseGate();
+      await gate;
+      if (name === "pool-2") throw new Error("boom");
+    },
+  });
+  t.after(partialSkipped.cleanup);
+  partialSkipped.respond([
+    fauxAssistantMessage("ok1"),
+    fauxAssistantMessage("ok3"),
+    fauxAssistantMessage("ok4"),
+  ]);
+  const skippedText = await callTool(partialSkipped, "coordinator", "swarm", {
+    action: "add",
+    name: "pool",
+    n: 6,
+    brief: "run",
+  });
+  for (const name of ["pool-1", "pool-3", "pool-4"]) {
+    if (partialSkipped.runtime.isLive(name)) await idle(partialSkipped, name);
+  }
+  assert.match(skippedText, /added pool-1/);
+  assert.match(skippedText, /added pool-3/);
+  assert.match(skippedText, /added pool-4/);
+  assert.doesNotMatch(skippedText, /added pool-[256]/);
+  assert.match(skippedText, /failed pool-2: worker "pool-2" could not start a session: boom/);
+  assert.match(skippedText, /skipped pool-5, pool-6 \(batch stopped after failure\)/);
 });

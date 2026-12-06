@@ -1073,6 +1073,7 @@ test("a failing batch starts no further names and reports the lowest index", asy
     added.failed?.[0]?.error ?? "",
     /worker "team-2" could not start a session: team-2 failed later/,
   );
+  assert.deepEqual(added.skipped, ["team-5", "team-6"]);
   assert.deepEqual([...harness.sessionCreations].sort(), ["team-1", "team-3"]);
   assert.deepEqual(
     (await status(harness)).members.map((member) => member.name),
