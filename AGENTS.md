@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.7.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with three design priorities: **thinnest footprint**, **highest `agy` parity**, and **highest performance**.
+`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.8.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with three design priorities: **thinnest footprint**, **highest `agy` parity**, and **highest performance**.
 
 ## Architecture
 
@@ -13,7 +13,7 @@ The system design contract lives in [`docs/architecture/0_pi-swarm-extension.htm
 
 ## Stack & Toolchain Constraints
 
-- **Runtime:** Node.js 24+ (ESM) and Pi 1.7.0+.
+- **Runtime:** Node.js 24+ (ESM) and Pi 1.8.0+.
 - **Build:** `src/` stays the source of truth and runs unbundled under Node 24 type-stripping (tests) — no bundler. `npm run build` runs `tsc -p tsconfig.build.json` to emit plain ESM JavaScript plus source maps into `dist/`, the artifact Pi and npm consumers load. `tsconfig.build.json` sets `rewriteRelativeImportExtensions`, so the `.ts` relative imports are emitted as `.js`.
 - **Pi entry point:** `package.json` `pi.extensions` points at `./dist/extension/index.js`, so `dist/` must exist before `pi install .` / `pi -e .` for a local checkout; `prepare` and `prepack` build it for `npm install` and for git/npm installs. Never point `pi.extensions` back at `src/`.
 - **Erasable TypeScript:** Use `import type` (`verbatimModuleSyntax`), `.ts` extensions in relative imports, and no `enum`, `namespace`, or constructor parameter properties.
@@ -25,7 +25,7 @@ The system design contract lives in [`docs/architecture/0_pi-swarm-extension.htm
 ## Invariants (Do Not Break)
 
 1. **Never mutate `process.cwd()`:** Always pass explicit `cwd` to `createAgentSession` and tools. Helpers inherit their **spawner's** workspace path, never silently falling back to `coordinatorCwd`.
-2. **Global recursion guard:** Anchor `AsyncLocalStorage<boolean>` on `globalThis[Symbol.for("pi-swarm.workerSpawnContext")]` so it survives Pi 1.7.0's `jiti({ moduleCache: false })` re-evaluation when spawning `share`/`branch` workers in a different `cwd`.
+2. **Global recursion guard:** Anchor `AsyncLocalStorage<boolean>` on `globalThis[Symbol.for("pi-swarm.workerSpawnContext")]` so it survives Pi's `jiti({ moduleCache: false })` re-evaluation when spawning `share`/`branch` workers in a different `cwd`.
 3. **Settle-and-prompt `swarm_wait` + auto-park:** Never hold an unresolved promise inside `swarm_wait`. Return `{ status: "parked", since, mentionsOnly }` immediately so `agent_settled` fires cleanly with no dangling `toolCall` in JSONL. Any live member settling without an explicit park auto-parks at its `readSeq` (mentions-only).
 4. **Zero per-turn `roster.json` I/O:** Live turn/park state (`spawning`, `working`, `waiting`, `parkedOn`, `parkedMode`, `readSeq`) lives in memory; `roster.json` is written only on durable membership changes (`add`, `kill`, `model`, `title`, `sessionFile`, `workspaceRecord`, and `shutdown`).
 5. **No slash-command interception on board prompts:** Always pass `{ expandPromptTemplates: false }` to `workerSession.prompt(...)` for briefs, wakeups, and switch notices.

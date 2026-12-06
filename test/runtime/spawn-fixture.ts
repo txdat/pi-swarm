@@ -31,7 +31,6 @@ export interface SpawnHarnessOptions {
   coordinatorSessionFile?: () => string | undefined;
   setCoordinatorModel?: (ref: string) => boolean | Promise<boolean>;
   maxLiveWorkers?: number;
-  maxDepth?: number;
   scopedModels?: () => readonly ModelRef[];
   allModels?: () => readonly ModelRef[];
   recordCommits?: boolean;
@@ -83,7 +82,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   const repo = path.join(base, "repo");
   const swarmDir = path.join(base, "swarm");
   const agentDir = path.join(base, "agent");
-  const sessionDir = path.join(base, "sessions");
+  const sessionDir = path.join(swarmDir, "sessions");
   await mkdir(repo, { recursive: true });
   await mkdir(agentDir, { recursive: true });
   await writeFile(path.join(repo, "README.md"), "# fixture\n");
@@ -194,7 +193,6 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     workspace,
     modelRuntime,
     agentDir,
-    sessionDir,
     workerExtensions: options.workerExtensions ?? "none",
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
     customTools: (name) => {
@@ -222,7 +220,6 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
         : await options.setCoordinatorModel(ref);
     },
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
-    ...(options.maxDepth === undefined ? {} : { maxDepth: options.maxDepth }),
   });
   tools.set("coordinator", createWorkerTools({ caller: "coordinator", actions }));
 

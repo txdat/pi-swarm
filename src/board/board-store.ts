@@ -39,19 +39,7 @@ export interface PostReceipt {
   warnings: string[];
 }
 
-export interface RosterRow {
-  name: string;
-  state: MemberState;
-  model: string | null;
-  workspace: MemberWorkspace;
-  spawner: string | null;
-  depth: number;
-  parkedOn: number | null;
-  parkedMode: "mentions" | "anything" | null;
-  readSeq: number;
-  lastPostSeq: number;
-  lastPostTs: string | null;
-}
+export interface RosterRow extends BoardMember, MemberBoardState {}
 
 export interface MemberBoardState {
   parkedOn: number | null;
@@ -61,20 +49,12 @@ export interface MemberBoardState {
   lastPostTs: string | null;
 }
 
-export const NO_BOARD_STATE: MemberBoardState = {
-  parkedOn: null,
-  parkedMode: null,
-  readSeq: 0,
-  lastPostSeq: 0,
-  lastPostTs: null,
-};
-
 export interface MemberTable {
   members: RosterRow[];
   killedCount: number;
 }
 
-export function projectMember(member: BoardMember, state: MemberBoardState): RosterRow {
+function projectMember(member: BoardMember, state: MemberBoardState): RosterRow {
   return {
     name: member.name,
     state: member.state,
@@ -102,18 +82,14 @@ export function memberTable(
   };
 }
 
-export interface MemberCounters {
+interface MemberCounters {
   readSeq: number;
   lastPostSeq: number;
 }
 
-export type ReadBoardResult =
-  | { kind: "posts"; head: number; posts: BoardPost[] }
-  | ({ kind: "roster" } & MemberTable);
-
 export type WaitResult =
   | { status: "unread"; head: number; posts: BoardPost[] }
-  | { status: "parked"; since: number; mentionsOnly: boolean };
+  | { status: "parked"; since: number; mentionsOnly: boolean; note?: string };
 
 export interface PostInput {
   member: string;
@@ -125,10 +101,9 @@ export interface ReadBoardInput {
   since?: number;
   limit?: number;
   seqs?: number[];
-  status?: boolean;
 }
 
-export interface WaitInput {
+interface WaitInput {
   member: string;
   since: number;
   mentionsOnly?: boolean;
@@ -203,7 +178,11 @@ interface ParkSubscription {
   mentionsOnly: boolean;
 }
 
-const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+export const detail = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+export const formatPostLine = (post: Pick<BoardPost, "seq" | "member" | "text">): string =>
+  `#${post.seq} ${post.member}: ${post.text}`;
 
 /**
  * Flat append-only shared board and unified reactive wake router for one swarm session.
@@ -252,13 +231,7 @@ export class BoardStore {
     return appended;
   }
 
-  readBoard(input: ReadBoardInput): ReadBoardResult {
-    return input.status === true
-      ? { kind: "roster", ...this.memberTable() }
-      : this.readPosts(input);
-  }
-
-  readPosts(input: Omit<ReadBoardInput, "status">): {
+  readPosts(input: ReadBoardInput): {
     kind: "posts";
     head: number;
     posts: BoardPost[];
@@ -332,17 +305,24 @@ export class BoardStore {
 
   wait(input: WaitInput): WaitResult {
     const mentionsOnly = input.mentionsOnly ?? true;
-    const since = input.since;
+    const head = this.head();
+    const since = Math.min(input.since, head);
+    const clamped = input.since > since;
     const unread: BoardPost[] = [];
     for (let index = this.#firstIndexAfter(since); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
       if (mentionsOnly && !this.#mentions(input.member, post)) continue;
       unread.push(post);
     }
-    if (unread.length > 0) return { status: "unread", head: this.head(), posts: unread };
+    if (unread.length > 0) return { status: "unread", head, posts: unread };
 
     this.park(input.member, since, mentionsOnly);
-    return { status: "parked", since, mentionsOnly };
+    return {
+      status: "parked",
+      since,
+      mentionsOnly,
+      ...(clamped ? { note: `since clamped from ${input.since} to board head ${head}` } : {}),
+    };
   }
 
   unregisterWait(member: string): void {

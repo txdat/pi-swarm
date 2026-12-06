@@ -21,24 +21,22 @@ test("read modes return tail (default 20), since window (default 50), exact seqs
     await store.postMessage({ member: "coordinator", text: `m${seq}` });
   }
 
-  const tail = store.readBoard({ member: "coordinator" });
-  assert.equal(tail.kind, "posts");
-  if (tail.kind === "posts") assert.equal(tail.head, 65);
+  const tail = store.readPosts({ member: "coordinator" });
+  assert.equal(tail.head, 65);
   assert.deepEqual(postSeqs(tail), range(46, 65));
 
-  const since = store.readBoard({ member: "coordinator", since: 5 });
-  assert.equal(since.kind, "posts");
-  if (since.kind === "posts") assert.equal(since.head, 65);
+  const since = store.readPosts({ member: "coordinator", since: 5 });
+  assert.equal(since.head, 65);
   assert.deepEqual(postSeqs(since), range(6, 55));
 
   assert.deepEqual(
-    postSeqs(store.readBoard({ member: "coordinator", since: 5, limit: 2 })),
+    postSeqs(store.readPosts({ member: "coordinator", since: 5, limit: 2 })),
     [6, 7],
   );
-  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", limit: 100 })), range(1, 65));
-  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", limit: 0 })), []);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", seqs: [3, 7, 99] })), [3, 7]);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "coordinator", seqs: [7, 3, 7] })), [3, 7]);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "coordinator", limit: 100 })), range(1, 65));
+  assert.deepEqual(postSeqs(store.readPosts({ member: "coordinator", limit: 0 })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "coordinator", seqs: [3, 7, 99] })), [3, 7]);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "coordinator", seqs: [7, 3, 7] })), [3, 7]);
 });
 
 test("readSeq follows the highest returned post, advanceReadSeq moves it forward, and never rewinds", async (t) => {
@@ -49,16 +47,10 @@ test("readSeq follows the highest returned post, advanceReadSeq moves it forward
     await store.postMessage({ member: "coordinator", text: `m${seq}` });
   }
 
-  assert.deepEqual(postSeqs(store.readBoard({ member: "dev", limit: 2 })), [4, 5]);
-  assert.equal(
-    rosterRow(store.readBoard({ member: "coordinator", status: true }), "dev")?.readSeq,
-    5,
-  );
-  assert.deepEqual(postSeqs(store.readBoard({ member: "dev", since: 0, limit: 1 })), [1]);
-  assert.equal(
-    rosterRow(store.readBoard({ member: "coordinator", status: true }), "dev")?.readSeq,
-    5,
-  );
+  assert.deepEqual(postSeqs(store.readPosts({ member: "dev", limit: 2 })), [4, 5]);
+  assert.equal(rosterRow(store.memberTable(), "dev")?.readSeq, 5);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "dev", since: 0, limit: 1 })), [1]);
+  assert.equal(rosterRow(store.memberTable(), "dev")?.readSeq, 5);
 
   store.advanceReadSeq("dev", 3);
   assert.equal(store.counters("dev").readSeq, 5);
@@ -84,9 +76,8 @@ test("status joins roster fields (including workspace) with board counters and c
   store.wait({ member: "bob", since: 2 });
 
   const lines = await readLines(fx.boardFile);
-  const status = store.readBoard({ member: "coordinator", status: true });
-  assert.equal(status.kind, "roster");
-  assert.deepEqual(status.kind === "roster" ? status.members : [], [
+  const status = store.memberTable();
+  assert.deepEqual(status.members, [
     {
       name: "coordinator",
       state: "working",
@@ -114,7 +105,7 @@ test("status joins roster fields (including workspace) with board counters and c
       lastPostTs: lines[1]?.ts,
     },
   ]);
-  assert.equal(status.kind === "roster" ? status.killedCount : -1, 1);
+  assert.equal(status.killedCount, 1);
 });
 
 test("status omits killed members from the table and still counts them", async (t) => {
@@ -136,13 +127,12 @@ test("status omits killed members from the table and still counts them", async (
     ["killed mention @dead"],
   );
 
-  const status = store.readBoard({ member: "coordinator", status: true });
-  assert.equal(status.kind, "roster");
-  assert.deepEqual(status.kind === "roster" ? status.members.map((row) => row.name) : [], [
-    "coordinator",
-    "bob",
-  ]);
-  assert.equal(status.kind === "roster" ? status.killedCount : -1, 1);
+  const status = store.memberTable();
+  assert.deepEqual(
+    status.members.map((row) => row.name),
+    ["coordinator", "bob"],
+  );
+  assert.equal(status.killedCount, 1);
 });
 
 test("status reports the mode each parked member waits in and clears it with the park", async (t) => {
@@ -159,7 +149,7 @@ test("status reports the mode each parked member waits in and clears it with the
   store.wait({ member: "bob", since: 1 });
   store.wait({ member: "carol", since: 1, mentionsOnly: false });
 
-  const parked = store.readBoard({ member: "coordinator", status: true });
+  const parked = store.memberTable();
   assert.equal(rosterRow(parked, "bob")?.parkedOn, 1);
   assert.equal(rosterRow(parked, "bob")?.parkedMode, "mentions");
   assert.equal(rosterRow(parked, "carol")?.parkedOn, 1);
@@ -168,7 +158,7 @@ test("status reports the mode each parked member waits in and clears it with the
   assert.equal(rosterRow(parked, "coordinator")?.parkedMode, null);
 
   await store.postMessage({ member: "coordinator", text: "@bob wake" });
-  const woken = store.readBoard({ member: "coordinator", status: true });
+  const woken = store.memberTable();
   for (const name of ["bob", "carol"]) {
     assert.equal(rosterRow(woken, name)?.parkedOn, null);
     assert.equal(rosterRow(woken, name)?.parkedMode, null);
@@ -176,7 +166,7 @@ test("status reports the mode each parked member waits in and clears it with the
 
   store.wait({ member: "bob", since: 2 });
   store.wait({ member: "carol", since: 2, mentionsOnly: false });
-  const parkedAgain = store.readBoard({ member: "coordinator", status: true });
+  const parkedAgain = store.memberTable();
   assert.equal(rosterRow(parkedAgain, "bob")?.parkedMode, "mentions");
   assert.equal(rosterRow(parkedAgain, "carol")?.parkedMode, "anything");
 });
@@ -186,14 +176,14 @@ test("the tail and since walks hold at the board's edges", async (t) => {
   t.after(fx.cleanup);
   const store = await fx.open();
 
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w" })), []);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0 })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w" })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", since: 0 })), []);
   assert.deepEqual(store.recentPosts(5), []);
 
   await store.postMessage({ member: "coordinator", text: "only" });
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w" })), [1]);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 100 })), [1]);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0, limit: 100 })), [1]);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w" })), [1]);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", limit: 100 })), [1]);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", since: 0, limit: 100 })), [1]);
   assert.deepEqual(
     store.recentPosts(100).map((post) => post.seq),
     [1],
@@ -202,24 +192,25 @@ test("the tail and since walks hold at the board's edges", async (t) => {
   await store.postMessage({ member: "coordinator", text: "second" });
   await store.postMessage({ member: "coordinator", text: "third" });
 
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 99 })), []);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 3 })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", since: 99 })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", since: 3 })), []);
   assert.deepEqual(store.wait({ member: "w", since: 99 }), {
     status: "parked",
-    since: 99,
+    since: 3,
     mentionsOnly: true,
+    note: "since clamped from 99 to board head 3",
   });
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 2, limit: 1 })), [3]);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 2 })), [2, 3]);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", since: 2, limit: 1 })), [3]);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", limit: 2 })), [2, 3]);
   assert.deepEqual(
     store.recentPosts(2).map((post) => post.seq),
     [2, 3],
   );
 
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: 0 })), []);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", limit: -3 })), []);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0, limit: 0 })), []);
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", since: 0, limit: -3 })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", limit: 0 })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", limit: -3 })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", since: 0, limit: 0 })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", since: 0, limit: -3 })), []);
   assert.deepEqual(store.recentPosts(0), []);
   assert.deepEqual(store.recentPosts(-3), []);
 });
@@ -242,10 +233,10 @@ test("a seqs read locates the posts it names through the binary search", async (
   const store = await fx.open();
 
   assert.deepEqual(
-    postSeqs(store.readBoard({ member: "w", seqs: [1199, 1003, 1007, 1007] })),
+    postSeqs(store.readPosts({ member: "w", seqs: [1199, 1003, 1007, 1007] })),
     [1003, 1007, 1199],
   );
-  assert.deepEqual(postSeqs(store.readBoard({ member: "w", seqs: [999] })), []);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w", seqs: [999] })), []);
 
   const source = await readFile(new URL("../../src/board/board-store.ts", import.meta.url), "utf8");
   const start = source.indexOf("if (input.seqs !== undefined) {");

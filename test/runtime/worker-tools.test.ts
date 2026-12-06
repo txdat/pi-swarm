@@ -159,6 +159,12 @@ test("tools return compact text outputs for post_message, read_board, swarm_wait
   const parked = await callTool(harness, "w1", "swarm_wait", { since: 3 });
   assert.equal(parked, "parked (since=3, mentions_only=true)");
 
+  const clamped = await callTool(harness, "w1", "swarm_wait", { since: 99, mentions_only: false });
+  assert.equal(
+    clamped,
+    "parked (since=3, mentions_only=false) — since clamped from 99 to board head 3",
+  );
+
   const modelsText = await callTool(harness, "coordinator", "swarm", { action: "models" });
   assert.match(modelsText, /^current: faux\/faux-1\nfaux\/faux-1\nfaux\/faux-2$/);
 
@@ -187,4 +193,87 @@ test("swarm(add) rejects missing or whitespace-only brief", async (t) => {
     callTool(harness, "coordinator", "swarm", { action: "add", name: "w1", brief: "   " }),
     /needs a non-empty brief/,
   );
+});
+
+test("swarm(add) batch formats surviving members and failed entries without throwing on partial failure", async (t) => {
+  const harness = await createSpawnHarness({
+    beforeSession: (name) => {
+      if (name === "pair-2") throw new Error("boom");
+    },
+  });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ok")]);
+
+  const text = await callTool(harness, "coordinator", "swarm", {
+    action: "add",
+    name: "pair",
+    tasks: ["alpha", "beta"],
+    brief: "run",
+  });
+  await idle(harness, "pair-1");
+
+  assert.match(text, /^added pair-1 \(#1, inherit:/);
+  assert.match(text, /\nfailed pair-2: worker "pair-2" could not start a session: boom$/);
+
+  await assert.rejects(
+    callTool(harness, "coordinator", "swarm", {
+      action: "add",
+      name: "pair",
+      tasks: ["alpha"],
+      brief: "retry",
+    }),
+    /already exists/,
+  );
+
+  const allFail = await createSpawnHarness({
+    beforeSession: () => {
+      throw new Error("all bad");
+    },
+  });
+  t.after(allFail.cleanup);
+  await assert.rejects(
+    callTool(allFail, "coordinator", "swarm", {
+      action: "add",
+      name: "team",
+      n: 2,
+      brief: "run",
+    }),
+    /all bad/,
+  );
+
+  let releaseGate: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let inGate = 0;
+  const partialSkipped = await createSpawnHarness({
+    maxLiveWorkers: 8,
+    beforeSession: async (name) => {
+      inGate += 1;
+      if (inGate === 4) releaseGate();
+      await gate;
+      if (name === "pool-2") throw new Error("boom");
+    },
+  });
+  t.after(partialSkipped.cleanup);
+  partialSkipped.respond([
+    fauxAssistantMessage("ok1"),
+    fauxAssistantMessage("ok3"),
+    fauxAssistantMessage("ok4"),
+  ]);
+  const skippedText = await callTool(partialSkipped, "coordinator", "swarm", {
+    action: "add",
+    name: "pool",
+    n: 6,
+    brief: "run",
+  });
+  for (const name of ["pool-1", "pool-3", "pool-4"]) {
+    if (partialSkipped.runtime.isLive(name)) await idle(partialSkipped, name);
+  }
+  assert.match(skippedText, /added pool-1/);
+  assert.match(skippedText, /added pool-3/);
+  assert.match(skippedText, /added pool-4/);
+  assert.doesNotMatch(skippedText, /added pool-[256]/);
+  assert.match(skippedText, /failed pool-2: worker "pool-2" could not start a session: boom/);
+  assert.match(skippedText, /skipped pool-5, pool-6 \(batch stopped after failure\)/);
 });

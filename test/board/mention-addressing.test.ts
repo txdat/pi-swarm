@@ -104,7 +104,7 @@ test("a post wakes neither its author nor a broadcast's author, and still wakes 
   const up = await store.postMessage({ member: "bob", text: "@bob @all stand up" });
   assert.deepEqual(up.mentions, ["all"]);
 
-  assert.equal(rosterRow(store.readBoard({ member: "bob", status: true }), "bob")?.parkedOn, 0);
+  assert.equal(rosterRow(store.memberTable(), "bob")?.parkedOn, 0);
   assert.deepEqual(store.wait({ member: "bob", since: 0 }), {
     status: "parked",
     since: 0,
@@ -123,10 +123,7 @@ test("a post wakes neither its author nor a broadcast's author, and still wakes 
   });
   assert.deepEqual(down.mentions, ["all"]);
 
-  assert.equal(
-    rosterRow(store.readBoard({ member: "coordinator", status: true }), "coordinator")?.parkedOn,
-    1,
-  );
+  assert.equal(rosterRow(store.memberTable(), "coordinator")?.parkedOn, 1);
   assert.deepEqual(store.wait({ member: "coordinator", since: 1 }), {
     status: "parked",
     since: 1,

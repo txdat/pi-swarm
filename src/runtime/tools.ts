@@ -1,12 +1,13 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
-import type {
-  BoardPost,
-  MemberTable,
-  PostReceipt,
-  ReadBoardInput,
-  RosterRow,
-  WaitResult,
+import {
+  type BoardPost,
+  formatPostLine,
+  type MemberTable,
+  type PostReceipt,
+  type ReadBoardInput,
+  type RosterRow,
+  type WaitResult,
 } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 import type { RosterState } from "./roster.ts";
@@ -44,8 +45,19 @@ export interface SwarmModels {
   models: string[];
 }
 
+export interface AddFailedWorker {
+  name: string;
+  error: string;
+}
+
+export interface SwarmAddResult {
+  members: SpawnedWorker[];
+  failed?: AddFailedWorker[];
+  skipped?: string[];
+}
+
 export interface SwarmActionHandler {
-  add(caller: string, input: SwarmAddInput): Promise<{ members: SpawnedWorker[] }>;
+  add(caller: string, input: SwarmAddInput): Promise<SwarmAddResult>;
   kill(caller: string, name: string): Promise<{ killed: KilledWorker[] }>;
   model(caller: string, input: SwarmModelInput): Promise<SwarmModelResult>;
   status(caller: string): Promise<SwarmStatus>;
@@ -54,7 +66,7 @@ export interface SwarmActionHandler {
   post(caller: string, text: string): Promise<PostReceipt>;
   read(
     caller: string,
-    input: Omit<ReadBoardInput, "member" | "status">,
+    input: Omit<ReadBoardInput, "member">,
   ): { kind: "posts"; head: number; posts: BoardPost[] };
   wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult;
 }
@@ -115,7 +127,7 @@ const formatPost = (receipt: PostReceipt): string =>
 const formatPosts = (head: number, posts: readonly BoardPost[]): string =>
   posts.length === 0
     ? `head: ${head}\n(no posts)`
-    : `head: ${head}\n${posts.map((p) => `#${p.seq} ${p.member}: ${p.text}`).join("\n")}`;
+    : `head: ${head}\n${posts.map(formatPostLine).join("\n")}`;
 
 const formatRow = (m: RosterRow): string => {
   const model = m.model ?? "-";
@@ -137,16 +149,22 @@ export const formatStatusTable = (table: SwarmStatus): string => {
 
 const formatWait = (wait: WaitResult): string =>
   wait.status === "parked"
-    ? `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly})`
+    ? wait.note === undefined
+      ? `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly})`
+      : `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly}) — ${wait.note}`
     : formatPosts(wait.head, wait.posts);
 
-const formatAdded = (members: readonly SpawnedWorker[]): string =>
-  members
-    .flatMap((m) => [
+const formatAdded = (result: SwarmAddResult): string =>
+  [
+    ...result.members.flatMap((m) => [
       `added ${m.name} (#${m.briefSeq}, ${m.workspaceRecord.mode}:${m.workspaceRecord.path})`,
       ...m.briefWarnings.map((w) => `warn: ${m.name}: ${w}`),
-    ])
-    .join("\n");
+    ]),
+    ...(result.failed ?? []).map((f) => `failed ${f.name}: ${f.error}`),
+    ...(result.skipped !== undefined && result.skipped.length > 0
+      ? [`skipped ${result.skipped.join(", ")} (batch stopped after failure)`]
+      : []),
+  ].join("\n");
 
 const formatKilled = (killed: readonly KilledWorker[]): string => {
   const head = `killed ${killed.map((k) => k.name).join(", ")}`;
@@ -187,7 +205,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
             ...(params.tasks === undefined ? {} : { tasks: params.tasks }),
             ...(params.fork === undefined ? {} : { fork: params.fork }),
           });
-          return textResult(formatAdded(added.members));
+          return textResult(formatAdded(added));
         }
         case "model": {
           const switched = await actions.model(caller, {

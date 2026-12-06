@@ -1,6 +1,6 @@
 # pi-swarm
 
-A standalone, thin [Pi](https://pi.dev) package adapting Antigravity's (`agy`) native swarm model to `@earendil-works/pi-coding-agent` (1.7.0+) using Pi's in-process SDK (`createAgentSession`).
+A standalone, thin [Pi](https://pi.dev) package adapting Antigravity's (`agy`) native swarm model to `@earendil-works/pi-coding-agent` (1.8.0+) using Pi's in-process SDK (`createAgentSession`).
 
 ## Features
 
@@ -14,7 +14,7 @@ A standalone, thin [Pi](https://pi.dev) package adapting Antigravity's (`agy`) n
 ## Requirements
 
 - Node.js 24+
-- Pi (`@earendil-works/pi-coding-agent`) 1.7.0+
+- Pi (`@earendil-works/pi-coding-agent`) 1.8.0+
 - Git (required for `workspace: "share"` and `workspace: "branch"`)
 
 ## Install

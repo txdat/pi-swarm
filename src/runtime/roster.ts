@@ -1,5 +1,6 @@
 import { mkdir, open as openFile, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
+import { detail } from "../board/board-store.ts";
 import type { WorkspaceRecord } from "../workspace/workspace-manager.ts";
 import { validateName } from "./names.ts";
 
@@ -48,7 +49,6 @@ export interface RosterStoreOptions {
 
 const COORDINATOR = "coordinator";
 const MODES = new Set<string>(["inherit", "share", "branch"]);
-const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const isCounter = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= 0;
 

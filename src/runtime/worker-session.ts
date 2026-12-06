@@ -1,4 +1,3 @@
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
@@ -10,7 +9,6 @@ import {
   type ResourceLoader,
   SessionManager,
   SettingsManager,
-  type Theme,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { isMonitorName } from "./names.ts";
@@ -90,12 +88,21 @@ export const workerExtensionLoaderOptions = (
   noExtensions: workerExtensions !== "load",
 });
 
-export interface StaticResourceLoaderOptions {
-  noSkills: true;
-  noPromptTemplates: true;
-  noThemes: true;
-  noContextFiles: true;
-}
+type DefaultLoaderOptions = ConstructorParameters<typeof DefaultResourceLoader>[0];
+
+export type StaticResourceLoaderOptions = Pick<
+  DefaultLoaderOptions,
+  | "noSkills"
+  | "noPromptTemplates"
+  | "noThemes"
+  | "noContextFiles"
+  | "skillsOverride"
+  | "promptsOverride"
+  | "themesOverride"
+  | "agentsFilesOverride"
+  | "systemPromptOverride"
+  | "appendSystemPromptOverride"
+>;
 
 export interface BaseResourceLoaderInput {
   cwd: string;
@@ -116,13 +123,6 @@ export const defaultBaseResourceLoader: BaseResourceLoaderFactory = (input) =>
     ...input.extensionOptions,
   });
 
-const EXTENSION_ONLY_STATIC_OPTIONS: StaticResourceLoaderOptions = {
-  noSkills: true,
-  noPromptTemplates: true,
-  noThemes: true,
-  noContextFiles: true,
-};
-
 const COORDINATOR_ONLY_SKILLS = new Set(["swarm", "swarm-pane"]);
 const MONITOR_SKILL = "swarm-monitor";
 
@@ -135,14 +135,29 @@ const compareStrings = (left: string, right: string): number =>
 const byNameAndPath = <T extends { name: string; filePath: string }>(left: T, right: T): number =>
   compareStrings(left.name, right.name) || compareStrings(left.filePath, right.filePath);
 
+const mergeBy = <T>(base: T[], own: T[], key: (item: T) => string | undefined): T[] => {
+  if (own.length === 0) return base;
+  const seen = new Set(base.map(key).filter((value): value is string => value !== undefined));
+  return [
+    ...base,
+    ...own.filter((item) => {
+      const value = key(item);
+      return value === undefined || !seen.has(value);
+    }),
+  ];
+};
+
 interface StaticResources {
   regularSkills: ReturnType<ResourceLoader["getSkills"]>;
   monitorSkills: ReturnType<ResourceLoader["getSkills"]>;
   prompts: ReturnType<ResourceLoader["getPrompts"]>;
+  themes: ReturnType<ResourceLoader["getThemes"]>;
   agentsFiles: ReturnType<ResourceLoader["getAgentsFiles"]>;
+  systemPrompt: string | undefined;
+  appendSystemPrompt: string[];
 }
 
-const fixedStaticResources = (base: ResourceLoader): StaticResources => {
+const snapshotStatic = (base: ResourceLoader): StaticResources => {
   const rawSkills = base.getSkills();
   const sortedSkills = [...rawSkills.skills].sort(byNameAndPath);
   const prompts = base.getPrompts();
@@ -159,196 +174,71 @@ const fixedStaticResources = (base: ResourceLoader): StaticResources => {
       prompts: [...prompts.prompts].sort(byNameAndPath),
       diagnostics: prompts.diagnostics,
     },
+    themes: base.getThemes(),
     agentsFiles: {
       agentsFiles: [...base.getAgentsFiles().agentsFiles].sort((left, right) =>
         compareStrings(left.path, right.path),
       ),
     },
+    systemPrompt: base.getSystemPrompt(),
+    appendSystemPrompt: base.getAppendSystemPrompt(),
   };
 };
 
-class StaticResourceLoader implements ResourceLoader {
-  readonly #base: ResourceLoader;
-  #static: StaticResources;
-
-  constructor(base: ResourceLoader) {
-    this.#base = base;
-    this.#static = fixedStaticResources(base);
-  }
-
-  getExtensions(): ReturnType<ResourceLoader["getExtensions"]> {
-    return this.#base.getExtensions();
-  }
-
-  getSkills(monitor = false): ReturnType<ResourceLoader["getSkills"]> {
-    return monitor ? this.#static.monitorSkills : this.#static.regularSkills;
-  }
-
-  getPrompts(): ReturnType<ResourceLoader["getPrompts"]> {
-    return this.#static.prompts;
-  }
-
-  getThemes(): ReturnType<ResourceLoader["getThemes"]> {
-    return this.#base.getThemes();
-  }
-
-  getAgentsFiles(): ReturnType<ResourceLoader["getAgentsFiles"]> {
-    return this.#static.agentsFiles;
-  }
-
-  getSystemPrompt(): string | undefined {
-    return this.#base.getSystemPrompt();
-  }
-
-  getSystemPromptSource(): ReturnType<ResourceLoader["getSystemPromptSource"]> {
-    return this.#base.getSystemPromptSource();
-  }
-
-  getAppendSystemPrompt(): string[] {
-    return this.#base.getAppendSystemPrompt();
-  }
-
-  getAppendSystemPromptSources(): ReturnType<ResourceLoader["getAppendSystemPromptSources"]> {
-    return this.#base.getAppendSystemPromptSources();
-  }
-
-  extendResources(paths: Parameters<ResourceLoader["extendResources"]>[0]): void {
-    this.#base.extendResources(paths);
-    this.#static = fixedStaticResources(this.#base);
-  }
-
-  async reload(options?: Parameters<ResourceLoader["reload"]>[0]): Promise<void> {
-    await this.#base.reload(options);
-    this.#static = fixedStaticResources(this.#base);
-  }
-}
-
-const mergeByPath = <T extends { filePath: string }>(base: T[], own: T[]): T[] => {
-  const seen = new Set(base.map((entry) => entry.filePath));
-  return [...base, ...own.filter((entry) => !seen.has(entry.filePath))];
-};
-
-const mergeThemes = (base: Theme[], own: Theme[]): Theme[] => {
-  const identity = (theme: Theme): string | undefined => theme.name ?? theme.sourcePath;
-  const seen = new Set(base.map(identity).filter((value): value is string => value !== undefined));
-  return [
-    ...base,
-    ...own.filter((theme) => {
-      const id = identity(theme);
-      return id === undefined || !seen.has(id);
+const workerOverrides = (
+  shared: StaticResources,
+  monitor: boolean,
+): StaticResourceLoaderOptions => {
+  const staticSkills = monitor ? shared.monitorSkills : shared.regularSkills;
+  return {
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    skillsOverride: (own) => ({
+      skills: mergeBy(
+        staticSkills.skills,
+        own.skills.filter((skill) => allowSkillFor(skill.name, monitor)),
+        (skill) => skill.filePath,
+      ),
+      diagnostics: [...staticSkills.diagnostics, ...own.diagnostics],
     }),
-  ];
+    promptsOverride: (own) => ({
+      prompts: mergeBy(shared.prompts.prompts, own.prompts, (prompt) => prompt.filePath),
+      diagnostics: [...shared.prompts.diagnostics, ...own.diagnostics],
+    }),
+    themesOverride: (own) => ({
+      themes: mergeBy(shared.themes.themes, own.themes, (theme) => theme.name ?? theme.sourcePath),
+      diagnostics: [...shared.themes.diagnostics, ...own.diagnostics],
+    }),
+    agentsFilesOverride: () => shared.agentsFiles,
+    systemPromptOverride: () => shared.systemPrompt,
+    appendSystemPromptOverride: (own) => [
+      ...new Set([...shared.appendSystemPrompt, ...own]),
+      workerSystemPrompt(),
+    ],
+  };
 };
-
-class WorkerResourceLoader implements ResourceLoader {
-  readonly #base: ResourceLoader;
-  readonly #extensions: ResourceLoader | undefined;
-  readonly #role: string;
-  readonly #monitor: boolean;
-
-  constructor(base: ResourceLoader, role: string, monitor: boolean, extensions?: ResourceLoader) {
-    this.#base = base;
-    this.#role = role;
-    this.#monitor = monitor;
-    this.#extensions = extensions;
-  }
-
-  getExtensions(): ReturnType<ResourceLoader["getExtensions"]> {
-    return this.#extensions === undefined
-      ? this.#base.getExtensions()
-      : this.#extensions.getExtensions();
-  }
-
-  getSkills(): ReturnType<ResourceLoader["getSkills"]> {
-    const base =
-      this.#base instanceof StaticResourceLoader
-        ? this.#base.getSkills(this.#monitor)
-        : this.#base.getSkills();
-    const own = this.#extensions?.getSkills();
-    if (own === undefined || (own.skills.length === 0 && own.diagnostics.length === 0)) return base;
-    const filteredOwn = own.skills.filter((skill) => allowSkillFor(skill.name, this.#monitor));
-    return {
-      skills: mergeByPath(base.skills, filteredOwn),
-      diagnostics: [...base.diagnostics, ...own.diagnostics],
-    };
-  }
-
-  getPrompts(): ReturnType<ResourceLoader["getPrompts"]> {
-    const base = this.#base.getPrompts();
-    const own = this.#extensions?.getPrompts();
-    if (own === undefined || (own.prompts.length === 0 && own.diagnostics.length === 0))
-      return base;
-    return {
-      prompts: mergeByPath(base.prompts, own.prompts),
-      diagnostics: [...base.diagnostics, ...own.diagnostics],
-    };
-  }
-
-  getThemes(): ReturnType<ResourceLoader["getThemes"]> {
-    const base = this.#base.getThemes();
-    const own = this.#extensions?.getThemes();
-    if (own === undefined || (own.themes.length === 0 && own.diagnostics.length === 0)) return base;
-    return {
-      themes: mergeThemes(base.themes, own.themes),
-      diagnostics: [...base.diagnostics, ...own.diagnostics],
-    };
-  }
-
-  getAgentsFiles(): ReturnType<ResourceLoader["getAgentsFiles"]> {
-    return this.#base.getAgentsFiles();
-  }
-
-  getSystemPrompt(): string | undefined {
-    return this.#base.getSystemPrompt();
-  }
-
-  getSystemPromptSource(): ReturnType<ResourceLoader["getSystemPromptSource"]> {
-    return this.#base.getSystemPromptSource();
-  }
-
-  getAppendSystemPrompt(): string[] {
-    const base = this.#base.getAppendSystemPrompt();
-    const own = this.#extensions?.getAppendSystemPrompt() ?? [];
-    return [...new Set([...base, ...own]), this.#role];
-  }
-
-  getAppendSystemPromptSources(): ReturnType<ResourceLoader["getAppendSystemPromptSources"]> {
-    return this.#base.getAppendSystemPromptSources();
-  }
-
-  extendResources(paths: Parameters<ResourceLoader["extendResources"]>[0]): void {
-    (this.#extensions ?? this.#base).extendResources(paths);
-  }
-
-  async reload(options?: Parameters<ResourceLoader["reload"]>[0]): Promise<void> {
-    await this.#base.reload(options);
-    await this.#extensions?.reload(options);
-  }
-}
 
 export class ResourceLoaderCache {
-  readonly #loaders = new Map<string, Promise<ResourceLoader>>();
+  readonly #entries = new Map<string, Promise<unknown>>();
 
-  acquire(
-    cwd: string,
-    agentDir: string,
-    load: () => Promise<ResourceLoader>,
-  ): Promise<ResourceLoader> {
+  acquire<T>(cwd: string, agentDir: string, load: () => Promise<T>): Promise<T> {
     const key = `${cwd}\u0000${agentDir}`;
-    const cached = this.#loaders.get(key);
+    const cached = this.#entries.get(key) as Promise<T> | undefined;
     if (cached !== undefined) return cached;
     const loading = Promise.resolve()
       .then(load)
       .catch((error: unknown) => {
-        if (this.#loaders.get(key) === loading) this.#loaders.delete(key);
+        if (this.#entries.get(key) === loading) this.#entries.delete(key);
         throw error;
       });
-    this.#loaders.set(key, loading);
+    this.#entries.set(key, loading);
     return loading;
   }
 
   clear(): void {
-    this.#loaders.clear();
+    this.#entries.clear();
   }
 }
 
@@ -356,7 +246,6 @@ export interface WorkerSessionConfig {
   agentDir: string;
   modelRuntime: ModelRuntime;
   sessionDir: string;
-  thinkingLevel?: ThinkingLevel;
   workerExtensions?: WorkerExtensions;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
@@ -392,9 +281,7 @@ const resourceLoaderFor = async (
   extensionOptions: WorkerExtensionLoaderOptions,
 ): Promise<ResourceLoader> => {
   const create = config.createBaseLoader ?? defaultBaseResourceLoader;
-  const role = workerSystemPrompt();
-  const monitor = isMonitorName(input.worker.name);
-  const loadStaticBase = async (): Promise<ResourceLoader> => {
+  const loadStatic = async (): Promise<StaticResources> => {
     const loader = create({
       cwd: input.cwd,
       agentDir: config.agentDir,
@@ -402,22 +289,22 @@ const resourceLoaderFor = async (
       extensionOptions: { noExtensions: true },
     });
     await loader.reload();
-    return new StaticResourceLoader(loader);
+    return snapshotStatic(loader);
   };
-  const base =
+  const shared =
     config.resourceCache === undefined
-      ? await loadStaticBase()
-      : await config.resourceCache.acquire(input.cwd, config.agentDir, loadStaticBase);
-  if (extensionOptions.noExtensions) return new WorkerResourceLoader(base, role, monitor);
-  const extensions = create({
+      ? await loadStatic()
+      : await config.resourceCache.acquire(input.cwd, config.agentDir, loadStatic);
+  const perWorkerCreate = extensionOptions.noExtensions ? defaultBaseResourceLoader : create;
+  const loader = perWorkerCreate({
     cwd: input.cwd,
     agentDir: config.agentDir,
     settingsManager,
     extensionOptions,
-    staticOptions: EXTENSION_ONLY_STATIC_OPTIONS,
+    staticOptions: workerOverrides(shared, isMonitorName(input.worker.name)),
   });
-  await extensions.reload();
-  return new WorkerResourceLoader(base, role, monitor, extensions);
+  await loader.reload();
+  return loader;
 };
 
 const createWorkerSession = async (
@@ -438,7 +325,6 @@ const createWorkerSession = async (
       cwd: input.cwd,
       agentDir: config.agentDir,
       model: input.model,
-      ...(config.thinkingLevel === undefined ? {} : { thinkingLevel: config.thinkingLevel }),
       modelRuntime: config.modelRuntime,
       resourceLoader,
       sessionManager,

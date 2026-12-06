@@ -13,10 +13,7 @@ import {
 } from "./spawn-fixture.ts";
 
 const boardRow = (harness: SpawnHarness, name: string) => {
-  const status = harness.board.readBoard({ member: "coordinator", status: true });
-  assert.equal(status.kind, "roster");
-  if (status.kind !== "roster") throw new Error("the board reported no status table");
-  const found = status.members.find((member) => member.name === name);
+  const found = harness.board.memberTable().members.find((member) => member.name === name);
   assert.ok(found !== undefined, `no board row for "${name}"`);
   return found;
 };
@@ -51,9 +48,14 @@ test("a live member's reported park is the board's, never the roster's copy", as
   const park = harness.board.wait({ member: "w1", since: 5, mentionsOnly: false });
   const updated = await row(harness, "w1");
   const boardUpdated = boardRow(harness, "w1");
-  assert.deepEqual(park, { status: "parked", since: 5, mentionsOnly: false });
+  assert.deepEqual(park, {
+    status: "parked",
+    since: 1,
+    mentionsOnly: false,
+    note: "since clamped from 5 to board head 1",
+  });
   for (const reported of [updated, boardUpdated]) {
-    assert.equal(reported.parkedOn, 5);
+    assert.equal(reported.parkedOn, 1);
     assert.equal(reported.parkedMode, "anything");
   }
 });

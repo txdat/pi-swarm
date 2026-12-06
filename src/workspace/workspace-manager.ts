@@ -52,7 +52,7 @@ const within = (container: string, candidate: string): boolean => {
 };
 
 /** Whether target exists, whatever its type. */
-const exists = async (target: string): Promise<boolean> => {
+export const exists = async (target: string): Promise<boolean> => {
   try {
     await stat(target);
     return true;

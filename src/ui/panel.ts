@@ -133,7 +133,7 @@ export class SwarmPanel implements Component {
   }
 
   handleInput(data: string): void {
-    if (data === "r") {
+    if (matchesKey(data, "r")) {
       this.#planKey = undefined;
       this.#schedule();
       return;

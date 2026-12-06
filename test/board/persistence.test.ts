@@ -56,10 +56,9 @@ test("concurrent posts receive consecutive seqs and a reopened store continues t
   });
 
   const reopened = await fx.open();
-  const restored = reopened.readBoard({ member: "coordinator" });
-  assert.equal(restored.kind, "posts");
+  const restored = reopened.readPosts({ member: "coordinator" });
   assert.deepEqual(
-    restored.kind === "posts" ? restored.posts.map((post) => post.seq) : [],
+    restored.posts.map((post) => post.seq),
     [1, 2, 3],
   );
 
@@ -78,10 +77,10 @@ test("a wake handler and a reader never observe a post before its line is commit
   let store: BoardStore | undefined;
   store = await fx.open({
     onWake: () => {
-      const read = store?.readBoard({ member: "bob", since: 0 });
+      const read = store?.readPosts({ member: "bob", since: 0 });
       observed = {
         last: readLinesSync(fx.boardFile).at(-1),
-        read: read?.kind === "posts" ? read.posts.map((post) => post.seq) : [],
+        read: read?.posts.map((post) => post.seq) ?? [],
       };
     },
   });
@@ -110,9 +109,9 @@ test("every post after the first reuses one handle that close closes, and a post
   await unlink(fx.boardFile);
   assert.equal((await store.postMessage({ member: "coordinator", text: "two" })).seq, 2);
   assert.equal(await exists(fx.boardFile), false);
-  const restored = store.readBoard({ member: "coordinator" });
+  const restored = store.readPosts({ member: "coordinator" });
   assert.deepEqual(
-    restored.kind === "posts" ? restored.posts.map((post) => [post.seq, post.text]) : [],
+    restored.posts.map((post) => [post.seq, post.text]),
     [
       [1, "one"],
       [2, "two"],
@@ -167,8 +166,11 @@ test("an append that cannot open the board file changes nothing and leaves the s
     [[1, "one"]],
   );
   assert.deepEqual(fx.wakes, []);
-  const history = store.readBoard({ member: "coordinator" });
-  assert.deepEqual(history.kind === "posts" ? history.posts.map((post) => post.seq) : [], [1]);
+  const history = store.readPosts({ member: "coordinator" });
+  assert.deepEqual(
+    history.posts.map((post) => post.seq),
+    [1],
+  );
 
   assert.equal((await store.postMessage({ member: "coordinator", text: "@bob ok" })).seq, 2);
   assert.deepEqual(
@@ -215,9 +217,7 @@ test("a reopened store reports each member's newest post in the status table", a
   const lines = await readLines(fx.boardFile);
 
   const reopened = await fx.open();
-  const status = reopened.readBoard({ member: "coordinator", status: true });
-  assert.equal(status.kind, "roster");
-  if (status.kind !== "roster") return;
+  const status = reopened.memberTable();
   const row = (name: string) => {
     const found = status.members.find((entry) => entry.name === name);
     assert.ok(found !== undefined, `no status row for "${name}"`);
@@ -288,25 +288,23 @@ test("a board whose seqs ascend opens and ignores legacy channel fields", async 
   );
 
   const store = await fx.open();
-  const read = store.readBoard({ member: "coordinator" });
-  assert.equal(read.kind, "posts");
-  assert.deepEqual(read.kind === "posts" ? read.posts.map((post) => [post.seq, post.text]) : [], [
-    [1, "a"],
-    [2, "b"],
-    [3, "c"],
-  ]);
-  if (read.kind === "posts") {
-    assert.equal("channel" in read.posts[0], false);
-  }
-  const since = store.readBoard({ member: "coordinator", since: 1 });
-  assert.deepEqual(since.kind === "posts" ? since.posts.map((post) => post.seq) : [], [2, 3]);
-  const status = store.readBoard({ member: "coordinator", status: true });
-  assert.equal(
-    status.kind === "roster"
-      ? status.members.find((row) => row.name === "coordinator")?.lastPostSeq
-      : undefined,
-    3,
+  const read = store.readPosts({ member: "coordinator" });
+  assert.deepEqual(
+    read.posts.map((post) => [post.seq, post.text]),
+    [
+      [1, "a"],
+      [2, "b"],
+      [3, "c"],
+    ],
   );
+  assert.equal("channel" in read.posts[0], false);
+  const since = store.readPosts({ member: "coordinator", since: 1 });
+  assert.deepEqual(
+    since.posts.map((post) => post.seq),
+    [2, 3],
+  );
+  const status = store.memberTable();
+  assert.equal(status.members.find((row) => row.name === "coordinator")?.lastPostSeq, 3);
 
   assert.equal((await store.postMessage({ member: "coordinator", text: "d" })).seq, 4);
 });
@@ -321,20 +319,13 @@ test("a reopened store keeps readSeq at 0 and still delivers the posts it restor
   await store.postMessage({ member: "bob", text: "one" });
   await store.postMessage({ member: "bob", text: "two" });
   await store.postMessage({ member: "coordinator", text: "three" });
-  const read = store.readBoard({ member: "bob", since: 0 });
-  assert.equal(read.kind === "posts" ? read.posts.length : 0, 3);
-  const before = store.readBoard({ member: "bob", status: true });
-  assert.equal(
-    before.kind === "roster"
-      ? before.members.find((row) => row.name === "bob")?.readSeq
-      : undefined,
-    3,
-  );
+  const read = store.readPosts({ member: "bob", since: 0 });
+  assert.equal(read.posts.length, 3);
+  const before = store.memberTable();
+  assert.equal(before.members.find((row) => row.name === "bob")?.readSeq, 3);
 
   const reopened = await fx.open();
-  const status = reopened.readBoard({ member: "bob", status: true });
-  assert.equal(status.kind, "roster");
-  if (status.kind !== "roster") return;
+  const status = reopened.memberTable();
   const bob = status.members.find((row) => row.name === "bob");
   assert.equal(bob?.readSeq, 0);
   assert.equal(bob?.lastPostSeq, 2);

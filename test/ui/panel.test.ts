@@ -327,3 +327,23 @@ test("plan.json is read only when its mtime and size move", async () => {
   assert.equal([...panel.render(80)].join("\n").includes("Goal:"), false);
   panel.dispose();
 });
+
+test("CSI-u / Kitty r key triggers panel refresh", async () => {
+  const fake = fakeSource({ members: [member("coordinator"), member("w1")] });
+  const tui = deferredTui();
+  const panel = new SwarmPanel(fake.source, { compact: false, tui: tui.tui });
+  await panel.refresh();
+  assert.equal(fake.planCalls(), 1);
+
+  const kittyPlain = tui.next();
+  panel.handleInput("\x1b[114u");
+  await kittyPlain;
+  assert.equal(fake.planCalls(), 2);
+
+  const kittyModified = tui.next();
+  panel.handleInput("\x1b[114;1u");
+  await kittyModified;
+  assert.equal(fake.planCalls(), 3);
+
+  panel.dispose();
+});

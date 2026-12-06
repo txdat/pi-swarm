@@ -17,6 +17,7 @@ import {
   ModelRuntime,
   type RegisteredCommand,
   type ToolDefinition,
+  type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import {
   createSwarmExtension,
@@ -48,6 +49,7 @@ export interface FakePi {
   handlers: Map<string, Handler[]>;
   sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[];
   sentUser: { content: unknown; options: Record<string, unknown> | undefined }[];
+  usages: UsageRecord[];
 }
 
 export interface ExtensionInstance {
@@ -128,11 +130,13 @@ export interface ExtensionHarness {
     idle?: boolean;
     /** The models the host scoped this session to, as Pi resolves `--models`; empty is unscoped. */
     scopedModels?: readonly Model<string>[];
-    watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
+    watchdog?: { scheduler?: WatchdogScheduler };
     /** The live-worker cap the host configures; omitted keeps the extension's default. */
     maxLiveWorkers?: number;
     /** How long a worker may stay `waiting` before it is suspended; omitted never suspends. */
     idleTimeoutMs?: number;
+    /** Omit `pi.appendUsage` to simulate a minimal host mock. */
+    omitAppendUsage?: boolean;
   }) => Promise<ExtensionInstance>;
   sessionsFor: (name: string) => AgentSession[];
   sessionFor: (name: string) => AgentSession;
@@ -258,9 +262,10 @@ export async function createExtensionHarness(
       idle?: boolean;
       /** The models the host scoped this session to, as Pi resolves `--models`; empty is unscoped. */
       scopedModels?: readonly Model<string>[];
-      watchdog?: { intervalMs?: number; scheduler?: WatchdogScheduler };
+      watchdog?: { scheduler?: WatchdogScheduler };
       maxLiveWorkers?: number;
       idleTimeoutMs?: number;
+      omitAppendUsage?: boolean;
     } = {},
   ): Promise<ExtensionInstance> => {
     const pi: FakePi = {
@@ -271,6 +276,7 @@ export async function createExtensionHarness(
       handlers: new Map(),
       sent: [],
       sentUser: [],
+      usages: [],
     };
     // The host's own switch, assigned once `emit` exists: it moves `ctx.model` and fires
     // `model_select` for a model it was not already on, the way `pi.setModel` does.
@@ -306,6 +312,13 @@ export async function createExtensionHarness(
       sendUserMessage: (content: unknown, sendOptions?: Record<string, unknown>) => {
         pi.sentUser.push({ content, options: sendOptions });
       },
+      ...(startOptions.omitAppendUsage
+        ? {}
+        : {
+            appendUsage: (record: UsageRecord) => {
+              pi.usages.push(record);
+            },
+          }),
       setModel: async (model: Model<string>) => {
         const selectable = models.some(
           (entry) => entry.provider === model.provider && entry.id === model.id,

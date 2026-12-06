@@ -6,7 +6,7 @@ import type {
   BoardMember,
   BoardPost,
   BoardStoreOptions,
-  ReadBoardResult,
+  MemberTable,
   RosterRow,
 } from "../../src/board/board-store.ts";
 import { BoardStore } from "../../src/board/board-store.ts";
@@ -112,10 +112,10 @@ export async function countDescriptors(file: string): Promise<number | undefined
   return targets.filter((target) => target !== undefined && wanted.has(target)).length;
 }
 
-export function postSeqs(result: ReadBoardResult): number[] {
-  return result.kind === "posts" ? result.posts.map((post) => post.seq) : [];
+export function postSeqs(result: { posts: BoardPost[] }): number[] {
+  return result.posts.map((post) => post.seq);
 }
 
-export function rosterRow(result: ReadBoardResult, name: string): RosterRow | undefined {
-  return result.kind === "roster" ? result.members.find((row) => row.name === name) : undefined;
+export function rosterRow(result: MemberTable, name: string): RosterRow | undefined {
+  return result.members.find((row) => row.name === name);
 }

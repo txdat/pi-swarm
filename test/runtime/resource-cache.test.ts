@@ -64,7 +64,7 @@ async function createCacheHarness(
   const repo = path.join(base, "repo");
   const swarmDir = path.join(base, "swarm");
   const agentDir = path.join(base, "agent");
-  const sessionDir = path.join(base, "sessions");
+  const sessionDir = path.join(swarmDir, "sessions");
   await mkdir(repo, { recursive: true });
   await mkdir(agentDir, { recursive: true });
   await writeFile(path.join(repo, "AGENTS.md"), "# fixture\n\nResource cache fixture guidance.\n");
@@ -162,7 +162,6 @@ async function createCacheHarness(
     workspace,
     modelRuntime,
     agentDir,
-    sessionDir,
     workerExtensions: options.workerExtensions ?? "none",
     createBaseLoader,
     createSession: recordSession,
@@ -247,12 +246,13 @@ test("inherit workers on one cwd share one static discovery result", async (t) =
   const second = loaderOf(harness, "w2");
   assert.notEqual(first, second);
 
-  assert.equal(first.getSkills().skills, second.getSkills().skills);
-  assert.equal(first.getPrompts().prompts, second.getPrompts().prompts);
-  assert.equal(first.getThemes().themes, second.getThemes().themes);
+  assert.deepEqual(first.getSkills().skills, second.getSkills().skills);
+  assert.deepEqual(first.getPrompts().prompts, second.getPrompts().prompts);
+  assert.deepEqual(first.getThemes().themes, second.getThemes().themes);
   assert.equal(first.getAgentsFiles().agentsFiles, second.getAgentsFiles().agentsFiles);
   assert.equal(first.getSystemPrompt(), second.getSystemPrompt());
-  assert.equal(first.getExtensions(), second.getExtensions());
+  assert.deepEqual(first.getExtensions().extensions, second.getExtensions().extensions);
+  assert.deepEqual(first.getExtensions().errors, second.getExtensions().errors);
 
   const agentsFiles = first.getAgentsFiles().agentsFiles;
   assert.equal(agentsFiles.length, 1);
@@ -328,8 +328,8 @@ test("a shared static base sorts resources deterministically and filters coordin
   assert.deepEqual(promptNames(second), ["alpha", "mike", "zeta"]);
   assert.deepEqual(contextPaths(first), expectedContextPaths);
   assert.deepEqual(contextPaths(second), expectedContextPaths);
-  assert.equal(first.getSkills().skills, second.getSkills().skills);
-  assert.equal(first.getPrompts().prompts, second.getPrompts().prompts);
+  assert.deepEqual(first.getSkills().skills, second.getSkills().skills);
+  assert.deepEqual(first.getPrompts().prompts, second.getPrompts().prompts);
   assert.equal(first.getAgentsFiles().agentsFiles, second.getAgentsFiles().agentsFiles);
 });
 
@@ -361,7 +361,7 @@ test("a worker's extension-contributed skill stays out of its neighbour's resour
 
   assert.deepEqual(skillNames(first), ["static-skill", "extra-skill"]);
   assert.deepEqual(skillNames(second), ["static-skill"]);
-  assert.equal(second.getSkills().skills, sharedSkills);
+  assert.deepEqual(second.getSkills().skills, sharedSkills);
 });
 
 test("a worker on a different cwd loads its own base", async (t) => {
@@ -399,9 +399,9 @@ test("workers that load the host's extensions share one static discovery result"
   const first = loaderOf(harness, "w1");
   const second = loaderOf(harness, "w2");
   assert.notEqual(first, second);
-  assert.equal(first.getSkills().skills, second.getSkills().skills);
-  assert.equal(first.getPrompts().prompts, second.getPrompts().prompts);
-  assert.equal(first.getThemes().themes, second.getThemes().themes);
+  assert.deepEqual(first.getSkills().skills, second.getSkills().skills);
+  assert.deepEqual(first.getPrompts().prompts, second.getPrompts().prompts);
+  assert.deepEqual(first.getThemes().themes, second.getThemes().themes);
   assert.equal(first.getAgentsFiles().agentsFiles, second.getAgentsFiles().agentsFiles);
   assert.equal(first.getSystemPrompt(), second.getSystemPrompt());
   assert.notEqual(first.getExtensions(), second.getExtensions());

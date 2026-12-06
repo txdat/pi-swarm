@@ -193,6 +193,11 @@ test("a mention after a reload revives a stopped worker with its history", async
     "the revived worker to park",
   );
 
+  const sessionsDir = `${path.join(harness.swarmDir, "sessions")}${path.sep}`;
+  assert.ok(
+    revived.sessionFile?.startsWith(sessionsDir),
+    `expected revived sessionFile under ${sessionsDir}, got ${revived.sessionFile}`,
+  );
   assert.equal(revived.sessionFile, firstSession.sessionFile);
   assert.deepEqual(transcriptText(revived, "user"), [
     `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: work`,
@@ -654,4 +659,62 @@ test("a crash-healed row restores at the visible head, not at its stale park poi
     .split("\n")
     .filter((line) => line.trim() !== "");
   assert.equal(lines.length, 2);
+});
+
+test("worker agent_end forwards subagent usage to pi.appendUsage", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+
+  const instance = await harness.start();
+  await spawn(instance, harness.modelRef);
+  const worker = harness.sessionFor("w1");
+  await worker.waitForIdle();
+
+  const lastAssistant = [...worker.messages].reverse().find((entry) => entry.role === "assistant");
+  assert.ok(lastAssistant !== undefined);
+  assert.equal(instance.pi.usages.length, 1);
+  const recorded = instance.pi.usages[0];
+  assert.equal(recorded.kind, "subagent");
+  assert.equal(recorded.note, "w1");
+  assert.equal(`${recorded.provider}/${recorded.model}`, harness.modelRef);
+  assert.deepEqual(recorded.usage, lastAssistant.usage);
+});
+
+test("worker agent_end forwards usage for every assistant step in a multi-tool turn", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator [done] finished" })], {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage("posted"),
+  ]);
+
+  const instance = await harness.start();
+  await spawn(instance, harness.modelRef);
+  const worker = harness.sessionFor("w1");
+  await worker.waitForIdle();
+
+  const assistants = worker.messages.filter((entry) => entry.role === "assistant");
+  assert.equal(assistants.length, 2);
+  assert.equal(instance.pi.usages.length, 2);
+  assert.deepEqual(
+    instance.pi.usages.map((entry) => entry.usage),
+    assistants.map((entry) => entry.usage),
+  );
+});
+
+test("worker agent_end is safe when pi.appendUsage is absent", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+
+  const instance = await harness.start({ omitAppendUsage: true });
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+
+  assert.deepEqual(instance.pi.usages, []);
+  const row = await rosterRow(instance, "w1");
+  assert.ok(row.state === "working" || row.state === "waiting");
 });

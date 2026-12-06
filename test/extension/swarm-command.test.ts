@@ -96,37 +96,26 @@ test("/swarm opens the overlay once the swarm is active in the TUI", async (t) =
   assert.deepEqual(sorted(instance.activeTools()), activeAfterFirst);
 });
 
-test("guidance is injected once after activation", async (t) => {
+test("coordinator swarm tool carries promptGuidelines and injects no before_agent_start message", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   const instance = await harness.start({ mode: "json" });
 
-  const before = await instance.emit("before_agent_start", {
-    messageType: "user",
-    prompt: "hello",
-  });
-  assert.equal(before, undefined);
-
-  await instance.command("swarm");
-  const first = (await instance.emit("before_agent_start", {
-    messageType: "user",
-    prompt: "hello",
-  })) as { message?: { customType?: string; content?: unknown; display?: boolean } };
-  assert.equal(first.message?.customType, "swarm_guidance");
-  assert.equal(first.message?.display, false);
-  const content = String(first.message?.content);
+  const guidelines = instance.tools.get("swarm")?.promptGuidelines ?? [];
+  assert.ok(guidelines.length > 0);
+  const combined = guidelines.join(" ");
   for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
-    assert.ok(content.includes(name), `${name} missing from ${content}`);
+    assert.ok(combined.includes(name), `${name} missing from ${combined}`);
   }
 
-  const second = await instance.emit("before_agent_start", {
-    messageType: "user",
-    prompt: "hello",
-  });
-  assert.equal(second, undefined);
+  await instance.command("swarm");
+  assert.equal(
+    await instance.emit("before_agent_start", { messageType: "user", prompt: "hello" }),
+    undefined,
+  );
 });
 
-test("/swarm <goal> activates swarm mode, queues the brief, and dispatches the goal", async (t) => {
+test("/swarm <goal> activates swarm mode and dispatches the goal", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   const instance = await harness.start({ mode: "tui" });
@@ -145,20 +134,10 @@ test("/swarm <goal> activates swarm mode, queues the brief, and dispatches the g
   ]);
   assert.deepEqual(instance.uiCalls.custom, []);
 
-  const brief = (await instance.emit("before_agent_start", {
-    messageType: "user",
-    prompt: "fix the failing tests",
-  })) as { message?: { customType?: string } };
-  assert.equal(brief.message?.customType, "swarm_guidance");
-
   await instance.command("swarm", "report status");
   assert.deepEqual(
     instance.pi.sentUser.map((sent) => sent.content),
     ["fix the failing tests", "report status"],
-  );
-  assert.equal(
-    await instance.emit("before_agent_start", { messageType: "user", prompt: "report status" }),
-    undefined,
   );
 });
 

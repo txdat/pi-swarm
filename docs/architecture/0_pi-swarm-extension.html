@@ -75,7 +75,7 @@ Issue: none
 <h2>Goal and Constraints</h2>
 
 <p>
-  <strong>Problem:</strong> Pi (<code>@earendil-works/pi-coding-agent</code> 1.7.0+) runs a single interactive
+  <strong>Problem:</strong> Pi (<code>@earendil-works/pi-coding-agent</code> 1.8.0+) runs a single interactive
   <code>AgentSession</code> per terminal. Adapting Antigravity's (<code>agy</code>) native swarm model to Pi
   requires a multi-agent orchestration layer shipped as a standalone Pi package (<code>pi-swarm</code>) with three
   explicit design priorities:
@@ -100,7 +100,7 @@ Issue: none
   <strong>Hard Constraints:</strong>
 </p>
 <ul>
-  <li>Must run as a standard Pi package (<code>pi install .</code>) targeting <code>@earendil-works/pi-coding-agent</code> 1.7.0+ without patching Pi core; runtime <code>dependencies</code> stay empty (Node.js 24+ built-ins only).</li>
+  <li>Must run as a standard Pi package (<code>pi install .</code>) targeting <code>@earendil-works/pi-coding-agent</code> 1.8.0+ without patching Pi core; runtime <code>dependencies</code> stay empty (Node.js 24+ built-ins only).</li>
   <li>Must not mutate <code>process.cwd()</code>; every worker session and Git command receives an explicit <code>cwd</code>.</li>
   <li>Must degrade cleanly in non-TUI modes (<code>rpc</code>, <code>json</code>, <code>print</code>) by skipping all UI calls when <code>ctx.mode !== "tui"</code>.</li>
   <li>Must prevent infinite recursion: worker sessions must never mount the coordinator's <code>pi-swarm</code> extension instance.</li>
