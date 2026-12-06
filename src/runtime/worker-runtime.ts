@@ -575,22 +575,24 @@ export class WorkerRuntime {
 
   async #onEvent(name: string, event: AgentSessionEvent): Promise<void> {
     if (event.type === "agent_end") {
-      const last = [...event.messages].reverse().find((message) => message.role === "assistant");
-      if (last !== undefined) {
-        if (last.usage !== undefined && last.provider && last.model) {
+      let last: (typeof event.messages)[number] | undefined;
+      for (const message of event.messages) {
+        if (message.role !== "assistant") continue;
+        last = message;
+        if (message.usage !== undefined && message.provider && message.model) {
           this.#options.recordUsage?.({
             kind: "subagent",
-            provider: last.provider,
-            model: last.model,
-            usage: last.usage,
+            provider: message.provider,
+            model: message.model,
+            usage: message.usage,
             note: name,
           });
         }
-        if (last.stopReason === "error" && !event.willRetry) {
-          const live = this.#live.get(name);
-          if (live !== undefined && !live.disposed) {
-            live.failure = last.errorMessage ?? "the turn failed";
-          }
+      }
+      if (last?.role === "assistant" && last.stopReason === "error" && !event.willRetry) {
+        const live = this.#live.get(name);
+        if (live !== undefined && !live.disposed) {
+          live.failure = last.errorMessage ?? "the turn failed";
         }
       }
       return;

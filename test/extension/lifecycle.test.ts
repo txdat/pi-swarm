@@ -681,6 +681,30 @@ test("worker agent_end forwards subagent usage to pi.appendUsage", async (t) => 
   assert.deepEqual(recorded.usage, lastAssistant.usage);
 });
 
+test("worker agent_end forwards usage for every assistant step in a multi-tool turn", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator [done] finished" })], {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage("posted"),
+  ]);
+
+  const instance = await harness.start();
+  await spawn(instance, harness.modelRef);
+  const worker = harness.sessionFor("w1");
+  await worker.waitForIdle();
+
+  const assistants = worker.messages.filter((entry) => entry.role === "assistant");
+  assert.equal(assistants.length, 2);
+  assert.equal(instance.pi.usages.length, 2);
+  assert.deepEqual(
+    instance.pi.usages.map((entry) => entry.usage),
+    assistants.map((entry) => entry.usage),
+  );
+});
+
 test("worker agent_end is safe when pi.appendUsage is absent", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
