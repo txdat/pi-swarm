@@ -253,8 +253,16 @@ export class BoardStore {
   }
 
   readBoard(input: ReadBoardInput): ReadBoardResult {
-    if (input.status === true) return { kind: "roster", ...this.memberTable() };
+    return input.status === true
+      ? { kind: "roster", ...this.memberTable() }
+      : this.readPosts(input);
+  }
 
+  readPosts(input: Omit<ReadBoardInput, "status">): {
+    kind: "posts";
+    head: number;
+    posts: BoardPost[];
+  } {
     let posts: BoardPost[];
     if (input.seqs !== undefined) {
       const wanted = [...new Set(input.seqs)].sort((left, right) => left - right);
@@ -483,7 +491,9 @@ export class BoardStore {
       wake(name);
     }
     for (const member of members) {
-      if (member.state !== "working" || woken.has(member.name)) continue;
+      if ((member.state !== "working" && member.state !== "waiting") || woken.has(member.name)) {
+        continue;
+      }
       if (this.#mentions(member.name, post)) wake(member.name);
     }
   }

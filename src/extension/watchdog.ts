@@ -118,21 +118,15 @@ export class StallWatchdog {
       return;
     }
     if (this.#state !== "dormant") return;
+    const wakeMonitors = this.#reason !== "no-members" || this.#hasLiveWorker(this.#members());
     this.#activate();
-    void this.#wakeMonitors(RESUME_PROMPT);
+    if (wakeMonitors) void this.#wakeMonitors(RESUME_PROMPT);
   }
 
   async runTick(): Promise<TickResult> {
     if (this.#disposed || this.#state !== "active") return { outcome: "skipped", woken: [] };
     const members = this.#members();
-    const workers = members.filter(
-      (member) => member.name !== COORDINATOR && !isMonitorName(member.name),
-    );
-    const live = workers.some(
-      (member) =>
-        member.state === "spawning" || member.state === "working" || member.state === "waiting",
-    );
-    if (!live) return this.#dormant("no-members");
+    if (!this.#hasLiveWorker(members)) return this.#dormant("no-members");
 
     const working = members.some(
       (member) => !isMonitorName(member.name) && member.state === "working",
@@ -145,6 +139,15 @@ export class StallWatchdog {
     if (!working && this.#idleTicks >= WATCHDOG_IDLE_TICKS) return this.#dormant("idle");
 
     return { outcome: "ticked", woken: await this.#wakeMonitors(TICK_PROMPT) };
+  }
+
+  #hasLiveWorker(members: readonly RosterMember[]): boolean {
+    return members.some(
+      (member) =>
+        member.name !== COORDINATOR &&
+        !isMonitorName(member.name) &&
+        (member.state === "spawning" || member.state === "working" || member.state === "waiting"),
+    );
   }
 
   #signatureOf(members: readonly RosterMember[]): string {

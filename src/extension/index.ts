@@ -287,8 +287,8 @@ export const createSwarmExtension = (
   const openOverlay = async (ctx: ExtensionContext, bound: SwarmSession): Promise<void> => {
     const source = panelSource(bound, ctx.cwd);
     await ctx.ui.custom(
-      (tui, theme, _keybindings, done) =>
-        new SwarmPanel(source, {
+      (tui, theme, _keybindings, done) => {
+        const panel = new SwarmPanel(source, {
           compact: false,
           fill: true,
           paint: theme,
@@ -296,7 +296,10 @@ export const createSwarmExtension = (
           done,
           onStatus: (text) => ctx.ui.setStatus(STATUS_KEY, text),
           hyperlinks: getCapabilities().hyperlinks,
-        }),
+        });
+        void panel.refresh().then(() => tui.requestRender());
+        return panel;
+      },
       {
         overlay: true,
         overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%", margin: 0 },

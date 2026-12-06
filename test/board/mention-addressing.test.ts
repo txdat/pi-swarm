@@ -216,7 +216,7 @@ test("@<prefix> wakes numbered group members, ignores non-numeric suffixes, and 
   );
 });
 
-test("unified wake routing notifies working members on mention once without needing a park", async (t) => {
+test("unified wake routing notifies working and waiting members on mention once without needing a park", async (t) => {
   const fx = await createBoardFixture({
     members: [
       coordinator({ state: "working" }),
@@ -228,13 +228,13 @@ test("unified wake routing notifies working members on mention once without need
   t.after(fx.cleanup);
   const store = await fx.open();
 
-  // Even if a working member also had a park entry, it is woken at most once.
+  // Even if a live member also had a park entry, it is woken at most once.
   store.park("bob", 0, true);
 
-  await store.postMessage({ member: "carol", text: "@bob @coordinator @spawner check" });
+  await store.postMessage({ member: "coordinator", text: "@bob @carol @spawner check" });
   assert.deepEqual(
     fx.wakes.map((wake) => wake.member),
-    ["bob", "coordinator"],
+    ["bob", "carol"],
   );
   assert.equal(store.isParked("bob"), false);
 

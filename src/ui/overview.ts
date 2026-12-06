@@ -18,8 +18,6 @@ export const PLAIN: Paint = {
   bold: (text: string) => text,
 };
 
-export const POINTER = "▸";
-
 export const STATE_MARK: Readonly<Record<RosterState, string>> = {
   spawning: "⚪",
   working: "▶️",
@@ -156,10 +154,7 @@ const postLines = (
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "");
-  const prose = body
-    .filter((line) => !line.startsWith("Screenshot:"))
-    .map((line) => formatScreenshotLine(line, options, baseDir))
-    .join(" ");
+  const prose = body.filter((line) => !line.startsWith("Screenshot:")).join(" ");
   const shots = body
     .filter((line) => line.startsWith("Screenshot:"))
     .slice(0, SCREENSHOTS_PER_POST)

@@ -4,11 +4,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import {
-  type AgentSession,
-  createAgentSession,
-  type SessionEntry,
-} from "@earendil-works/pi-coding-agent";
+import { type AgentSession, createAgentSession } from "@earendil-works/pi-coding-agent";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import {
   createSpawnHarness,
@@ -77,23 +73,6 @@ const transcriptText = (session: AgentSession, role: string): string[] => {
     }
   }
   return texts;
-};
-
-const drawnLines = (entries: readonly SessionEntry[]): string[] => {
-  const lines: string[] = [];
-  for (const entry of entries) {
-    if (entry.type !== "message") continue;
-    const message = entry.message;
-    if (message.role !== "user" && message.role !== "assistant") continue;
-    const content = message.content;
-    const text =
-      typeof content === "string"
-        ? content
-        : content.map((block) => (block.type === "text" ? block.text : "")).join(" ");
-    const flat = text.replace(/\s+/g, " ").trim();
-    if (flat !== "") lines.push(`${message.role}: ${flat}`);
-  }
-  return lines;
 };
 
 const lastPost = async (harness: SpawnHarness): Promise<BoardPost> => {
@@ -1118,30 +1097,28 @@ test("each member of a batch is briefed exactly once", async (t) => {
   );
 });
 
-test("a live member's transcript is its in-memory entries and a killed member has none", async (t) => {
+test("a mention landing during roster.update after receipt.seq is caught in the spawn window", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("acknowledged")]);
 
+  const originalUpdate = harness.roster.update.bind(harness.roster);
+  let intercepted = false;
+  harness.roster.update = async (name, patch) => {
+    const result = await originalUpdate(name, patch);
+    if (!intercepted && name === "w1" && patch.sessionFile !== undefined) {
+      intercepted = true;
+      await harness.runtime.post("coordinator", "@w1 late window note");
+    }
+    return result;
+  };
+
+  harness.respond([fauxAssistantMessage("brief done"), fauxAssistantMessage("late note done")]);
   await add(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 2);
 
-  const live = harness.runtime.liveTranscript("w1");
-  assert.ok(live !== undefined);
-  const session = harness.sessions.get("w1");
-  assert.ok(session !== undefined);
-  assert.equal(live.getEntryCount(), session.sessionManager.getEntryCount());
-  assert.deepEqual(drawnLines(live.getEntries()), [
-    `user: You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}). #1 coordinator: work`,
-    "assistant: acknowledged",
-  ]);
-  assert.equal(harness.runtime.isLive("w1"), true);
-
-  await harness.actions.kill("coordinator", "w1");
-
-  assert.equal(harness.runtime.liveTranscript("w1"), undefined);
-  assert.equal(harness.runtime.isLive("w1"), false);
-  const file = harness.runtime.sessionFile("w1");
-  if (file === undefined) throw new Error("the killed member lost its session file");
-  assert.ok((await stat(file)).isFile(), file);
+  const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
+  assert.equal(dispatched.length, 2);
+  assert.match(dispatched[0], /#1 coordinator: work$/);
+  assert.equal(dispatched[1], "#2 coordinator: @w1 late window note");
 });

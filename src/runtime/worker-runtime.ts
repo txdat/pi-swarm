@@ -5,15 +5,8 @@ import {
   type AgentSessionEvent,
   getAgentDir,
   ModelRuntime,
-  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import type {
-  BoardPost,
-  BoardStore,
-  ReadBoardInput,
-  ReadBoardResult,
-  WaitResult,
-} from "../board/board-store.ts";
+import type { BoardPost, BoardStore, ReadBoardInput, WaitResult } from "../board/board-store.ts";
 import type {
   CleanupResult,
   WorkspaceManager,
@@ -67,12 +60,6 @@ export interface WorkerRuntimeOptions {
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
   createBaseLoader?: BaseResourceLoaderFactory;
-}
-
-export interface LiveTranscript {
-  getSessionId(): string;
-  getEntryCount(): number;
-  getEntries(): SessionEntry[];
 }
 
 export interface SpawnBriefOrder {
@@ -186,11 +173,6 @@ export class WorkerRuntime {
     return this.#liveSession(name) !== undefined;
   }
 
-  liveTranscript(name: string): LiveTranscript | undefined {
-    const live = this.#liveSession(name);
-    return live === undefined ? undefined : live.session.sessionManager;
-  }
-
   sessionFile(name: string): string | undefined {
     const live = this.#liveSession(name);
     if (live !== undefined) return live.session.sessionFile;
@@ -225,8 +207,11 @@ export class WorkerRuntime {
     return receipt;
   }
 
-  read(caller: string, input: Omit<ReadBoardInput, "member">): ReadBoardResult {
-    return this.#board.readBoard({ ...input, member: caller });
+  read(
+    caller: string,
+    input: Omit<ReadBoardInput, "member" | "status">,
+  ): { kind: "posts"; head: number; posts: BoardPost[] } {
+    return this.#board.readPosts({ ...input, member: caller });
   }
 
   wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult {
@@ -369,7 +354,7 @@ export class WorkerRuntime {
     });
     this.#board.unregisterWait(input.name);
     if (window.status === "unread") {
-      const earlier = window.posts.filter((post) => post.seq < receipt.seq);
+      const earlier = window.posts.filter((post) => post.seq !== receipt.seq);
       if (earlier.length > 0) live.pending.push(...earlier);
     }
 

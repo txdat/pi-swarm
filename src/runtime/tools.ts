@@ -5,7 +5,6 @@ import type {
   MemberTable,
   PostReceipt,
   ReadBoardInput,
-  ReadBoardResult,
   RosterRow,
   WaitResult,
 } from "../board/board-store.ts";
@@ -53,7 +52,10 @@ export interface SwarmActionHandler {
   models(caller: string, options?: { all?: boolean }): Promise<SwarmModels>;
   title(caller: string, title: string): Promise<{ title: string }>;
   post(caller: string, text: string): Promise<PostReceipt>;
-  read(caller: string, input: Omit<ReadBoardInput, "member">): ReadBoardResult;
+  read(
+    caller: string,
+    input: Omit<ReadBoardInput, "member" | "status">,
+  ): { kind: "posts"; head: number; posts: BoardPost[] };
   wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult;
 }
 
@@ -122,8 +124,8 @@ const formatRow = (m: RosterRow): string => {
     m.parkedOn === null
       ? "-"
       : `${m.parkedOn}(${m.parkedMode === "anything" ? "any" : "mentions"})`;
-  const last =
-    m.lastPostSeq === 0 ? "-" : `#${m.lastPostSeq}${m.lastPostTs ? `@${m.lastPostTs}` : ""}`;
+  const time = m.lastPostTs ? m.lastPostTs.slice(11, 16) : "";
+  const last = m.lastPostSeq === 0 ? "-" : `#${m.lastPostSeq}${time ? `@${time}` : ""}`;
   return `${m.name}  ${m.state}  ${model}  ${ws}  ${park}  ${m.readSeq}  ${last}`;
 };
 
@@ -243,7 +245,6 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
         ...(params.limit === undefined ? {} : { limit: params.limit }),
         ...(params.seqs === undefined ? {} : { seqs: params.seqs }),
       });
-      if (res.kind !== "posts") return textResult(formatStatusTable({ title: null, ...res }));
       return textResult(formatPosts(res.head, res.posts));
     },
   };

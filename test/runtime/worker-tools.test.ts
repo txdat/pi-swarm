@@ -150,6 +150,7 @@ test("tools return compact text outputs for post_message, read_board, swarm_wait
   assert.equal(statusText, readStatusText);
   assert.match(statusText, /^title: \(none\) \| killed: 0\nname {2}state/);
   assert.match(statusText, /coordinator {2}waiting {2}faux\/faux-1 {2}inherit:/);
+  assert.match(statusText, /#2@\d{2}:\d{2}(?:\n|$)/);
 
   await harness.board.postMessage({ member: "coordinator", text: "@w1 ping" });
   const unread = await callTool(harness, "w1", "swarm_wait", { since: 2 });

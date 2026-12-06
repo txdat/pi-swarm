@@ -133,6 +133,42 @@ test("a swarm without a monitor ticks with an empty wake list", async () => {
   assert.equal(harness.woken.length, 0);
 });
 
+test("resuming from dormant(no-members) wakes monitors only when a live worker exists", async () => {
+  const harness = createHarness([
+    coordinator(),
+    member("monitor", { state: "waiting" }),
+    member("w1", { state: "stopped" }),
+  ]);
+  harness.watchdog.start();
+  assert.deepEqual(await harness.watchdog.runTick(), {
+    outcome: "dormant",
+    reason: "no-members",
+    woken: [],
+  });
+
+  // No live worker: reactivates timer without wasting a RESUME_PROMPT turn on the monitor.
+  harness.watchdog.observe(post(1, "coordinator", "planning"));
+  await flush();
+  assert.equal(harness.watchdog.state(), "active");
+  assert.equal(harness.woken.length, 0);
+
+  // Drop back to dormant(no-members), add a live worker, then post again: monitor IS woken.
+  assert.deepEqual(await harness.watchdog.runTick(), {
+    outcome: "dormant",
+    reason: "no-members",
+    woken: [],
+  });
+  harness.set("w1", { state: "waiting" });
+  harness.watchdog.observe(post(2, "coordinator", "@w1 go", ["w1"]));
+  await flush();
+  assert.equal(harness.watchdog.state(), "active");
+  assert.deepEqual(
+    harness.woken.map(([name]) => name),
+    ["monitor"],
+  );
+  assertPrompt(harness.woken[0][1]);
+});
+
 test("start schedules one unref'd interval and stop clears it", () => {
   const harness = createHarness([coordinator()]);
 

@@ -451,6 +451,33 @@ test("the mounted widget refreshes on board and roster changes without waiting f
   assert.ok(host.count() > before);
 });
 
+test("opening the overlay triggers an initial refresh so plan and posts appear without pressing r", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start({ mode: "tui" });
+  await spawnTwo(harness, instance, "Demo");
+  await writeFile(path.join(harness.swarmDir, "plan.json"), JSON.stringify(planFixture));
+
+  await instance.command("swarm");
+  const call = instance.uiCalls.custom.at(-1);
+  if (call === undefined) throw new Error("no overlay was opened");
+  const factory = call[0] as (
+    tui: TUI,
+    theme: unknown,
+    keybindings: unknown,
+    done: (result: undefined) => void,
+  ) => SwarmPanel;
+  const host = deferredTui();
+  const panel = factory(host.tui, undefined, {}, () => undefined);
+  t.after(() => panel.dispose());
+
+  // Wait for the initial refresh scheduled by openOverlay to trigger a redraw (no manual refresh or `r`).
+  if (host.count() === 0) await host.next();
+  const lines = [...panel.render(100)].join("\n");
+  assert.ok(lines.includes("Goal: Ship DC-4b"), lines);
+  assert.ok(lines.includes("#1 coordinator: @w1 work"), lines);
+});
+
 test("alt+s opens the overlay only for an active swarm in the TUI", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);

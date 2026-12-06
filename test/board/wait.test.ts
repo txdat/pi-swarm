@@ -39,7 +39,7 @@ test("a board with nothing unread parks the member and park helpers inspect stat
 
 test("unread matching posts come back with head without registering a subscription", async (t) => {
   const fx = await createBoardFixture({
-    members: [coordinator(), member("bob", { state: "waiting" })],
+    members: [coordinator(), member("bob", { state: "stopped" })],
   });
   t.after(fx.cleanup);
   const store = await fx.open();
@@ -78,8 +78,8 @@ test("a matching post wakes the parked member within 50 ms and consumes the subs
   const fx = await createBoardFixture({
     members: [
       coordinator(),
-      member("bob", { state: "waiting" }),
-      member("carol", { state: "waiting" }),
+      member("bob", { state: "stopped" }),
+      member("carol", { state: "stopped" }),
     ],
   });
   t.after(fx.cleanup);
@@ -105,7 +105,7 @@ test("a matching post wakes the parked member within 50 ms and consumes the subs
 
 test("unregisterWait removes the subscription", async (t) => {
   const fx = await createBoardFixture({
-    members: [coordinator(), member("bob", { state: "waiting" })],
+    members: [coordinator(), member("bob", { state: "stopped" })],
   });
   t.after(fx.cleanup);
   const store = await fx.open();

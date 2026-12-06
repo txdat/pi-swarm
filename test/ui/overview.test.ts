@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { visibleWidth } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
 import {
   FEED_POSTS,
   type Paint,
-  POINTER,
   renderOverview,
   renderStatus,
   renderWidget,
@@ -187,10 +185,6 @@ test("the widget is one line and the status carries the newest post instead", ()
 test("an empty board has no status line at all", () => {
   assert.equal(renderStatus(snapshot([])), undefined);
   assert.equal(renderStatus(snapshot([post(1, "hi\nthere")])), "#1 w1: hi");
-});
-
-test("the pointer width helper remains single-cell", () => {
-  assert.equal(visibleWidth(POINTER), 1);
 });
 
 test("a themed draw paints the same lines a plain draw prints", () => {
