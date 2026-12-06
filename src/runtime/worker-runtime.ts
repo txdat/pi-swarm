@@ -1,69 +1,151 @@
 import path from "node:path";
-import { type AgentSession, getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import {
+  type AgentSession,
+  type AgentSessionEvent,
+  getAgentDir,
+  ModelRuntime,
+} from "@earendil-works/pi-coding-agent";
+import type { BoardPost, BoardStore, ReadBoardInput, WaitResult } from "../board/board-store.ts";
 import type {
-  BoardPost,
-  ReadBoardInput,
-  ReadBoardResult,
-  WaitResult,
-} from "../board/board-store.ts";
-import { SwarmError } from "./errors.ts";
-import type { RosterState } from "./roster.ts";
-import { type LiveWorker, liveSession, type RuntimeCore, RuntimeState } from "./worker-core.ts";
+  CleanupResult,
+  WorkspaceManager,
+  WorkspaceMode,
+  WorkspaceRecord,
+} from "../workspace/workspace-manager.ts";
+import { isMonitorName } from "./names.ts";
+import type { ParkedMode, RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import {
-  disposeWorkers,
-  killWorker,
-  retryPendingCleanup,
-  shutdownWorkers,
-} from "./worker-lifecycle.ts";
-import { revivalWarnings } from "./worker-revival.ts";
-import {
+  type BaseResourceLoaderFactory,
   ResourceLoaderCache,
+  reopenWorkerSession,
+  type SessionFactory,
+  startWorkerSession,
+  type WorkerExtensions,
   type WorkerModel,
   type WorkerSessionConfig,
+  type WorkerToolFactory,
 } from "./worker-session.ts";
-import { spawnWorker } from "./worker-spawn.ts";
-import {
-  dispatch as dispatchTurn,
-  observe as observeSession,
-  report as reportToBoard,
-} from "./worker-turn.ts";
-import type {
-  KilledWorker,
-  LiveTranscript,
-  SpawnedWorker,
-  SpawnWorkerInput,
-  WorkerRuntimeOptions,
-} from "./worker-types.ts";
-import { wake as wakeMember } from "./worker-wake.ts";
 
 export type { SessionFactory, SessionRequest, WorkerToolFactory } from "./worker-session.ts";
 
-export type {
-  KilledWorker,
-  LiveTranscript,
-  SpawnBriefOrder,
-  SpawnedWorker,
-  SpawnWorkerInput,
-  WorkerRuntimeOptions,
-} from "./worker-types.ts";
+export const DEFAULT_MAX_LIVE_WORKERS = 8;
+
+export const LIVE_WORKER_STATES: ReadonlySet<RosterState> = new Set([
+  "spawning",
+  "working",
+  "waiting",
+]);
+
+export const liveWorkerCount = (members: Iterable<RosterMember>): number => {
+  let live = 0;
+  for (const member of members) {
+    if (member.name !== "coordinator" && LIVE_WORKER_STATES.has(member.state)) live += 1;
+  }
+  return live;
+};
+
+export interface WorkerRuntimeOptions {
+  swarmDir: string;
+  coordinatorCwd: string;
+  roster: RosterStore;
+  board: BoardStore;
+  workspace: WorkspaceManager;
+  modelRuntime?: ModelRuntime;
+  agentDir?: string;
+  sessionDir?: string;
+  workerExtensions?: WorkerExtensions;
+  thinkingLevel?: ThinkingLevel;
+  maxLiveWorkers?: number;
+  customTools?: WorkerToolFactory;
+  createSession?: SessionFactory;
+  createBaseLoader?: BaseResourceLoaderFactory;
+}
+
+export interface SpawnBriefOrder {
+  turn: Promise<void>;
+  release: () => void;
+}
+
+export interface SpawnWorkerInput {
+  caller: string;
+  name: string;
+  brief: string;
+  model: string;
+  workspace: WorkspaceMode;
+  forkFrom?: string;
+  briefOrder?: SpawnBriefOrder;
+}
+
+export interface SpawnedWorker {
+  name: string;
+  state: "working";
+  model: string;
+  sessionFile: string | null;
+  workspaceRecord: WorkspaceRecord;
+  briefSeq: number;
+  briefWarnings: string[];
+}
+
+export interface KilledWorker {
+  name: string;
+  workspace: { status: "noop" | "cleaned" | "cleanup_pending" };
+}
+
+interface LiveWorker {
+  session: AgentSession;
+  unsubscribe: () => void;
+  pending: BoardPost[];
+  failure: string | null;
+  dispatching: boolean;
+  failing: boolean;
+  disposed: boolean;
+}
+
+interface Revival {
+  trigger: number;
+  witnesses: Set<number>;
+  outcome: Promise<string | null>;
+  done: boolean;
+}
+
+const COORDINATOR = "coordinator";
+const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+export const formatWakePost = (post: BoardPost): string =>
+  `#${post.seq} ${post.member}: ${post.text}`;
+
+const started = () => {
+  let resolve: () => void = () => undefined;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+};
 
 /**
- * The live sessions behind roster members: it spawns a worker through the real Pi SDK, dispatches
- * its brief and wakeups, parks it when a turn settles, recovers a failed turn, and tears it down.
- * Authorization and name rules belong to `SwarmOrchestrator`, which is the only caller.
- *
- * This class is the facade the rest of the extension talks to, and the wiring the swarm supplies.
- * The work itself lives in the modules beside it, each over the one `RuntimeCore` this class
- * implements: `worker-spawn.ts` (spawn and its rollback), `worker-wake.ts` (deliver, park, flush),
- * `worker-revival.ts` (reopen a stopped member), `worker-turn.ts` (dispatch and session events),
- * `worker-idle.ts` (the idle suspension), and `worker-lifecycle.ts` (kill, dispose, shutdown).
+ * In-process Pi SDK worker runtime: manages spawning, turn dispatch, auto-parking, revival,
+ * error recovery, model switching, killing, and shutdown. Ephemeral turn state stays in memory.
  */
 export class WorkerRuntime {
-  readonly #core: RuntimeCore;
+  readonly #options: WorkerRuntimeOptions;
+  readonly #roster: RosterStore;
+  readonly #board: BoardStore;
+  readonly #workspace: WorkspaceManager;
+  readonly #sessions: WorkerSessionConfig;
+  readonly #resources: ResourceLoaderCache;
+  readonly #live = new Map<string, LiveWorker>();
+  readonly #revivals = new Map<string, Revival>();
+  readonly #reserved = new Set<string>();
+  readonly #handlers = new Set<Promise<void>>();
+  #closed = false;
 
   private constructor(options: WorkerRuntimeOptions, modelRuntime: ModelRuntime, agentDir: string) {
-    const resources = new ResourceLoaderCache();
-    const sessions: WorkerSessionConfig = {
+    this.#options = options;
+    this.#roster = options.roster;
+    this.#board = options.board;
+    this.#workspace = options.workspace;
+    this.#resources = new ResourceLoaderCache();
+    this.#sessions = {
       agentDir,
       modelRuntime,
       sessionDir: options.sessionDir ?? path.join(options.swarmDir, "sessions"),
@@ -72,20 +154,7 @@ export class WorkerRuntime {
       customTools: options.customTools,
       createSession: options.createSession,
       createBaseLoader: options.createBaseLoader,
-      resourceCache: resources,
-    };
-    this.#core = {
-      options,
-      roster: options.roster,
-      board: options.board,
-      workspace: options.workspace,
-      sessions,
-      resources,
-      state: new RuntimeState(),
-      resolveModel: (ref) => this.#resolveModel(ref),
-      dispatch: (name, text) => this.#dispatch(name, text),
-      report: (name, text) => this.#report(name, text),
-      observe: (name, session) => this.#observe(name, session),
+      resourceCache: this.#resources,
     };
   }
 
@@ -104,35 +173,15 @@ export class WorkerRuntime {
     return this.#liveSession(name) !== undefined;
   }
 
-  /**
-   * A live member's conversation as it already sits in memory, or `undefined` once it is no longer
-   * live; the panel reads a live transcript from here instead of opening the session file.
-   */
-  liveTranscript(name: string): LiveTranscript | undefined {
+  sessionFile(name: string): string | undefined {
     const live = this.#liveSession(name);
-    return live === undefined ? undefined : live.session.sessionManager;
+    if (live !== undefined) return live.session.sessionFile;
+    return this.#roster.get(name)?.sessionFile ?? undefined;
   }
 
-  /**
-   * The live session behind one member, or `undefined` once it is gone. `isLive`, `sessionFile`, and
-   * `liveTranscript` all read the live map through `liveSession`, so no two callers can disagree
-   * about whether a member is live.
-   */
-  #liveSession(name: string): LiveWorker | undefined {
-    return liveSession(this.#core.state, name);
-  }
-
-  /**
-   * Deliver a synthetic prompt to a monitor that is parked and idle. Returns `false` when the
-   * member cannot take one now: a worker or a monitor in any state but `waiting` is never prompted,
-   * and a monitor whose turn is streaming, dispatching, or holding queued board wakes is left alone
-   * so a tick never races or merges into a real wake. Two ticks that overlap for the same reason
-   * cannot prompt one monitor twice.
-   */
   async tickMonitor(name: string, text: string): Promise<boolean> {
-    const core = this.#core;
-    if (core.state.closed) return false;
-    const entry = core.state.live.get(name);
+    if (this.#closed || !isMonitorName(name)) return false;
+    const entry = this.#live.get(name);
     if (entry === undefined || entry.disposed) return false;
     if (
       entry.dispatching ||
@@ -142,149 +191,629 @@ export class WorkerRuntime {
     ) {
       return false;
     }
-    const member = core.roster.get(name);
-    if (member === undefined || member.role !== "monitor" || member.state !== "waiting") {
-      return false;
-    }
+    const member = this.#roster.get(name);
+    if (member?.state !== "waiting") return false;
     await this.#dispatch(name, text);
     return true;
   }
 
-  /**
-   * The session file a member's conversation lives in: the live session's own file, else the file
-   * the roster persisted for a member that was stopped. `undefined` when no file exists, as under
-   * `--no-session` or before a session's first message.
-   */
-  sessionFile(name: string): string | undefined {
-    const live = this.#liveSession(name);
-    if (live !== undefined) return live.session.sessionFile;
-    return this.#core.roster.get(name)?.sessionFile ?? undefined;
-  }
-
-  /**
-   * Post to the board and wait for any revival this post's own seq started. A mention that revives a
-   * `stopped` member reopens its session after the post is durable, so the reopen's outcome reaches
-   * this receipt instead of being lost with the board's synchronous wake.
-   */
   async post(
     caller: string,
     text: string,
-    channel?: string,
   ): Promise<{ seq: number; mentions: string[]; warnings: string[] }> {
-    const receipt = await this.#core.board.postMessage({
-      member: caller,
-      text,
-      ...(channel === undefined ? {} : { channel }),
-    });
-    // A revival a mention starts runs after its post is durable, so the board's synchronous wake
-    // cannot carry the outcome, and the reopen is awaited here instead: this receipt is the one
-    // caller that waits for the reopen its own seq triggered, and no other post's receipt waits
-    // with it.
-    const warnings = await revivalWarnings(this.#core, receipt.seq);
+    const receipt = await this.#board.postMessage({ member: caller, text });
+    const warnings = await this.#revivalWarnings(receipt.seq);
     receipt.warnings.push(...warnings);
     return receipt;
   }
 
-  read(caller: string, input: Omit<ReadBoardInput, "member">): ReadBoardResult {
-    return this.#core.board.readBoard({ ...input, member: caller });
+  read(
+    caller: string,
+    input: Omit<ReadBoardInput, "member" | "status">,
+  ): { kind: "posts"; head: number; posts: BoardPost[] } {
+    return this.#board.readPosts({ ...input, member: caller });
   }
 
-  async wait(caller: string, since: number, mentionsOnly?: boolean): Promise<WaitResult> {
-    // The board is the park's only owner: it records the subscription here and a status row reports
-    // it from that subscription, so a park costs no `roster.json` write.
-    return this.#core.board.wait({
+  wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult {
+    return this.#board.wait({
       member: caller,
       since,
       ...(mentionsOnly === undefined ? {} : { mentionsOnly }),
     });
   }
 
-  /** Spawn a worker; `spawnWorker` owns the rollback that leaves a failed spawn no trace. */
   async spawn(input: SpawnWorkerInput): Promise<SpawnedWorker> {
-    return spawnWorker(this.#core, input);
+    let released = false;
+    const releaseTurn = (): void => {
+      if (released) return;
+      released = true;
+      input.briefOrder?.release();
+    };
+    try {
+      return await this.#startSpawn(input, releaseTurn);
+    } finally {
+      releaseTurn();
+    }
   }
 
-  /** Tear one member down; see `killWorker`. */
+  async #startSpawn(input: SpawnWorkerInput, releaseTurn: () => void): Promise<SpawnedWorker> {
+    if (this.#closed) throw new Error("the swarm is shutting down and cannot spawn a worker");
+    if (input.brief.trim() === "") throw new Error(`swarm(add) for "${input.name}" needs a brief`);
+
+    let parentCwd: string;
+    if (input.caller === COORDINATOR) {
+      parentCwd = this.#options.coordinatorCwd;
+    } else {
+      const spawnerPath = this.#roster.get(input.caller)?.workspaceRecord?.path;
+      if (spawnerPath === undefined) {
+        throw new Error(`spawner "${input.caller}" has no workspace path`);
+      }
+      parentCwd = spawnerPath;
+    }
+
+    const model = this.#resolveModel(input.model);
+    const spawnStartSeq = this.#board.head();
+    await this.#roster.add({ name: input.name, spawner: input.caller, model: input.model });
+
+    let workspaceRecord: WorkspaceRecord;
+    try {
+      workspaceRecord = await this.#workspace.prepare(input.name, input.workspace, parentCwd);
+    } catch (error) {
+      await this.#roster.remove(input.name).catch(() => undefined);
+      throw error;
+    }
+
+    let session: AgentSession;
+    try {
+      session = await startWorkerSession(this.#sessions, {
+        cwd: workspaceRecord.path,
+        model,
+        worker: { name: input.name },
+        forkFrom: input.forkFrom,
+      });
+    } catch (error) {
+      const cleaned = await this.#workspace.cleanup(input.name, workspaceRecord);
+      if (cleaned.status === "cleanup_pending") {
+        await this.#roster
+          .update(input.name, {
+            status: "killed",
+            workspaceRecord: { ...workspaceRecord, cleanupPending: true },
+          })
+          .catch(() => undefined);
+      } else {
+        await this.#roster.remove(input.name).catch(() => undefined);
+      }
+      throw new Error(`worker "${input.name}" could not start a session: ${detail(error)}`, {
+        cause: error,
+      });
+    }
+
+    const live: LiveWorker = {
+      session,
+      unsubscribe: () => undefined,
+      pending: [],
+      failure: null,
+      dispatching: false,
+      failing: false,
+      disposed: false,
+    };
+    live.unsubscribe = this.#observe(input.name, session);
+    this.#live.set(input.name, live);
+
+    await input.briefOrder?.turn;
+
+    const abandon = async (): Promise<never> => {
+      if (!live.disposed) {
+        live.disposed = true;
+        live.unsubscribe();
+        if (this.#live.get(input.name) === live) this.#live.delete(input.name);
+        await session.abort().catch(() => undefined);
+        session.dispose();
+      }
+      const cleanup = await this.#workspace.cleanup(input.name, workspaceRecord);
+      if (cleanup.status === "cleanup_pending") {
+        await this.#roster
+          .update(input.name, {
+            workspaceRecord: { ...workspaceRecord, cleanupPending: true },
+          })
+          .catch(() => undefined);
+      }
+      const pending = cleanup.status === "cleanup_pending" ? `; ${cleanup.warning}` : "";
+      throw new Error(`worker "${input.name}" was killed while starting${pending}`);
+    };
+
+    const stillLive = (): boolean => {
+      if (live.disposed) return false;
+      const current = this.#roster.get(input.name);
+      return current !== undefined && current.status !== "killed";
+    };
+
+    if (!stillLive()) await abandon();
+
+    const briefText = input.brief.trimEnd();
+    const receipt = await this.#board.postMessage({
+      member: input.caller,
+      text: `@${input.name} ${briefText}`,
+    });
+    releaseTurn();
+
+    if (!stillLive()) await abandon();
+
+    await this.#roster.update(input.name, {
+      sessionFile: session.sessionFile ?? null,
+      workspaceRecord,
+    });
+
+    if (!stillLive()) await abandon();
+
+    // Catch any mention that landed in the spawn window before the brief was posted.
+    const window = this.#board.wait({
+      member: input.name,
+      since: spawnStartSeq,
+      mentionsOnly: true,
+    });
+    this.#board.unregisterWait(input.name);
+    if (window.status === "unread") {
+      const earlier = window.posts.filter((post) => post.seq !== receipt.seq);
+      if (earlier.length > 0) live.pending.push(...earlier);
+    }
+
+    this.#board.advanceReadSeq(input.name, receipt.seq);
+    this.#roster.setLiveState(input.name, "working");
+    const identity = `You are "${input.name}" (spawner: ${input.caller}, workspace: ${workspaceRecord.mode} ${workspaceRecord.path}).`;
+    await this.#dispatch(input.name, `${identity}\n#${receipt.seq} ${input.caller}: ${briefText}`);
+
+    return {
+      name: input.name,
+      state: "working",
+      model: input.model,
+      sessionFile: session.sessionFile ?? null,
+      workspaceRecord,
+      briefSeq: receipt.seq,
+      briefWarnings: [...receipt.warnings],
+    };
+  }
+
   async kill(name: string): Promise<KilledWorker> {
-    return killWorker(this.#core, name);
+    const member = this.#roster.get(name);
+    if (member === undefined) throw new Error(`unknown member "${name}"`);
+    if (member.name === COORDINATOR) throw new Error("the coordinator record cannot be killed");
+    if (member.status === "killed") throw new Error(`member "${name}" is already killed`);
+
+    this.#board.unregisterWait(name);
+    const live = this.#live.get(name);
+    if (live !== undefined) {
+      live.disposed = true;
+      live.unsubscribe();
+      this.#live.delete(name);
+      await live.session.abort().catch(() => undefined);
+      live.session.dispose();
+    }
+
+    let cleanup: CleanupResult = { status: "noop" };
+    if (member.workspaceRecord !== null) {
+      cleanup = await this.#workspace.cleanup(name, member.workspaceRecord);
+    }
+
+    const patch: RosterPatch = { status: "killed", parkedOn: null, parkedMode: null };
+    if (cleanup.status === "cleanup_pending" && member.workspaceRecord !== null) {
+      patch.workspaceRecord = { ...member.workspaceRecord, cleanupPending: true };
+    }
+    await this.#roster.update(name, patch);
+    return { name, workspace: { status: cleanup.status } };
   }
 
-  /** Retry the workspace removal a `kill` left outstanding; see `retryPendingCleanup`. */
   async retryPendingCleanup(): Promise<void> {
-    return retryPendingCleanup(this.#core);
+    for (const member of this.#roster.members()) {
+      if (member.status !== "killed") continue;
+      const record = member.workspaceRecord;
+      if (record === null || !record.cleanupPending) continue;
+      const cleaned = await this.#workspace.cleanup(member.name, record);
+      if (cleaned.status !== "cleaned") continue;
+      await this.#roster.update(member.name, {
+        workspaceRecord: { ...record, cleanupPending: false },
+      });
+    }
   }
 
-  /**
-   * Switch one member's session to `ref`. A waiting member is woken with the notice, so it resumes
-   * its unfinished work with its history intact; a member in any other state, such as the worker
-   * calling this mid-turn, keeps its state and gets no prompt.
-   */
   async switchModel(
     caller: string,
     name: string,
     ref: string,
-  ): Promise<{ model: string; state: RosterState }> {
-    const { board, roster, state } = this.#core;
+  ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
     const model = this.#resolveModel(ref);
-    const live = state.live.get(name);
-    if (live === undefined || live.disposed) {
-      throw new SwarmError(`member "${name}" has no live session to switch`);
+    const member = this.#roster.get(name);
+    if (member === undefined) throw new Error(`unknown member "${name}"`);
+    if (member.status === "killed") throw new Error(`member "${name}" is killed`);
+
+    if (member.status === "stopped") {
+      await this.#roster.update(name, { model: ref });
+      return { model: ref, state: "stopped", switched: "stopped" };
     }
-    const member = roster.get(name);
-    if (member === undefined) throw new SwarmError(`unknown member "${name}"`);
-    // The session's own switch is the one that can refuse the model (missing credentials), so it
-    // runs before the roster records a model the member is not actually running.
+
+    const live = this.#liveSession(name);
+    if (live === undefined) throw new Error(`member "${name}" has no live session to switch`);
+
+    if (name !== caller && member.state !== "waiting") {
+      throw new Error(
+        `member "${name}" is ${member.state}; wait for it to finish or switch a waiting/stopped member`,
+      );
+    }
+
     await live.session.setModel(model);
-    // A resumed worker is no longer parked: the notice below is what it was waiting for. The board
-    // owns the park, so the drop is a board operation — dropping it keeps a status row from
-    // reporting a park the member no longer holds, and the post observer is what reaches a live
-    // member that holds none.
-    if (member.state === "waiting") board.unregisterWait(name);
-    const updated = await roster.update(name, { model: ref });
-    if (member.state !== "waiting") return { model: ref, state: updated.state };
+    if (name === caller) {
+      const updated = await this.#roster.update(name, { model: ref });
+      return { model: ref, state: updated.state, switched: "self" };
+    }
+
+    this.#board.unregisterWait(name);
+    await this.#roster.update(name, { model: ref, liveState: "working" });
     await this.#dispatch(
       name,
       `"${caller}" switched your model to "${ref}". Continue your unfinished work.`,
     );
-    return { model: ref, state: "working" };
+    return { model: ref, state: "working", switched: "waiting" };
   }
 
-  /** The `BoardStore` wake handler: hand a member's posts to `wake`. */
   async wake(member: string, posts: readonly BoardPost[]): Promise<void> {
-    return wakeMember(this.#core, member, posts);
+    if (this.#closed) return;
+    const live = this.#live.get(member);
+    const reviving = live === undefined || live.disposed;
+    const holdsPark = reviving && this.#roster.get(member)?.status === "stopped";
+    if (holdsPark) this.#armPark(member, posts);
+    if (reviving) await this.#revive(member, posts);
+
+    const target = this.#live.get(member);
+    if (target === undefined || target.disposed) {
+      if (this.#roster.get(member)?.status === "stopped") this.#armPark(member, posts);
+      return;
+    }
+    this.#board.unregisterWait(member);
+    target.pending.push(...posts);
+    this.#track(
+      this.#flushWakes(member).catch((error: unknown) =>
+        this.#failWorker(member, detail(error)).catch((err: unknown) =>
+          this.#reportHandlerFailure(member, err),
+        ),
+      ),
+    );
   }
 
   async dispose(): Promise<void> {
-    return disposeWorkers(this.#core);
+    for (const [name, live] of [...this.#live]) {
+      live.disposed = true;
+      live.unsubscribe();
+      this.#live.delete(name);
+      await live.session.abort().catch(() => undefined);
+      live.session.dispose();
+    }
+    await this.#settleHandlers();
+    this.#resources.clear();
   }
 
-  /** Tear the whole pool down for a Pi session that is ending; see `shutdownWorkers`. */
   async shutdown(timeoutMs: number): Promise<void> {
-    return shutdownWorkers(this.#core, timeoutMs);
+    if (this.#closed) return;
+    this.#closed = true;
+    const live = [...this.#live.values()];
+    this.#live.clear();
+    const aborts: Promise<void>[] = [];
+    for (const worker of live) {
+      worker.disposed = true;
+      worker.unsubscribe();
+      aborts.push(
+        worker.session.abort().then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await Promise.race([Promise.all(aborts), deadline]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    for (const worker of live) worker.session.dispose();
+    await this.#settleHandlers();
+
+    const updates: { name: string; parkedOn: number | null; parkedMode: ParkedMode | null }[] = [];
+    for (const member of this.#roster.members()) {
+      if (member.name === COORDINATOR || member.status === "killed") continue;
+      const park = this.#board.parkState(member.name);
+      updates.push({
+        name: member.name,
+        parkedOn: park?.since ?? null,
+        parkedMode: park === undefined ? null : park.mentionsOnly ? "mentions" : "anything",
+      });
+    }
+    await this.#roster.persistShutdown(updates).catch(() => undefined);
+    this.#resources.clear();
+  }
+
+  #liveSession(name: string): LiveWorker | undefined {
+    const live = this.#live.get(name);
+    return live === undefined || live.disposed ? undefined : live;
   }
 
   #resolveModel(ref: string): WorkerModel {
     const slash = ref.indexOf("/");
     if (slash <= 0 || slash === ref.length - 1) {
-      throw new SwarmError(`model "${ref}" must be "provider/id"`);
+      throw new Error(`model "${ref}" must be "provider/id"`);
     }
-    const model = this.#core.sessions.modelRuntime.getModel(
-      ref.slice(0, slash),
-      ref.slice(slash + 1),
-    );
-    if (model === undefined) throw new SwarmError(`unknown model "${ref}"`);
+    const model = this.#sessions.modelRuntime.getModel(ref.slice(0, slash), ref.slice(slash + 1));
+    if (model === undefined) throw new Error(`unknown model "${ref}"`);
     return model;
   }
 
-  #dispatch(name: string, text: string): Promise<void> {
-    return dispatchTurn(this.#core, name, text);
+  #track(promise: Promise<void>): void {
+    this.#handlers.add(promise);
+    void promise.finally(() => {
+      this.#handlers.delete(promise);
+    });
   }
 
-  #report(name: string, text: string): Promise<void> {
-    return reportToBoard(this.#core, name, text);
+  async #settleHandlers(): Promise<void> {
+    while (this.#handlers.size > 0) await Promise.allSettled([...this.#handlers]);
   }
 
   #observe(name: string, session: AgentSession): () => void {
-    return observeSession(this.#core, name, session);
+    return session.subscribe((event) => {
+      this.#track(
+        this.#onEvent(name, event).catch((error: unknown) =>
+          this.#reportHandlerFailure(name, error),
+        ),
+      );
+    });
+  }
+
+  async #onEvent(name: string, event: AgentSessionEvent): Promise<void> {
+    if (event.type === "agent_end") {
+      const last = [...event.messages].reverse().find((message) => message.role === "assistant");
+      if (last?.stopReason === "error" && !event.willRetry) {
+        const live = this.#live.get(name);
+        if (live !== undefined && !live.disposed) {
+          live.failure = last.errorMessage ?? "the turn failed";
+        }
+      }
+      return;
+    }
+    if (event.type !== "agent_settled") return;
+
+    const live = this.#live.get(name);
+    if (live === undefined || live.disposed) return;
+    if (live.failure !== null) {
+      const failure = live.failure;
+      live.failure = null;
+      await this.#failWorker(name, failure);
+      return;
+    }
+    if (live.pending.length > 0) {
+      // Let Pi's _emitAgentSettled finish setting _isEmittingAgentSettled = false before prompt().
+      await Promise.resolve();
+      await this.#flushWakes(name);
+      return;
+    }
+    if (live.dispatching || live.session.isStreaming) return;
+    this.#roster.setLiveState(name, "waiting");
+    this.#autoPark(name);
+  }
+
+  #autoPark(name: string): void {
+    if (this.#board.isParked(name)) return;
+    const since = Math.max(this.#board.counters(name).readSeq, this.#board.head());
+    this.#board.park(name, since, true);
+  }
+
+  async #dispatch(name: string, text: string): Promise<void> {
+    const live = this.#live.get(name);
+    if (live === undefined || live.disposed) return;
+    live.dispatching = true;
+    this.#roster.setLiveState(name, "working");
+    const signal = started();
+    try {
+      live.session
+        .prompt(text, {
+          expandPromptTemplates: false,
+          preflightResult: () => signal.resolve(),
+        })
+        .catch((error: unknown) => {
+          signal.resolve();
+          this.#track(
+            this.#failWorker(name, detail(error)).catch((err: unknown) =>
+              this.#reportHandlerFailure(name, err),
+            ),
+          );
+        });
+      await signal.promise;
+    } finally {
+      live.dispatching = false;
+    }
+  }
+
+  async #flushWakes(name: string): Promise<void> {
+    const live = this.#live.get(name);
+    if (live === undefined || live.disposed) return;
+    if (live.failing || live.dispatching || live.session.isStreaming) return;
+    if (live.pending.length === 0) return;
+    const posts = live.pending.splice(0, live.pending.length);
+    const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
+    if (highest > 0) this.#board.advanceReadSeq(name, highest);
+    await this.#dispatch(name, posts.map(formatWakePost).join("\n"));
+  }
+
+  async #failWorker(name: string, message: string): Promise<void> {
+    const live = this.#live.get(name);
+    if (live === undefined || live.disposed || live.failing) return;
+    live.failing = true;
+    try {
+      await live.session.abort().catch(() => undefined);
+      await live.session.waitForIdle().catch(() => undefined);
+      if (live.disposed) return;
+      this.#roster.setLiveState(name, "waiting");
+      await this.#report(name, `worker "${name}" failed and is waiting: ${message}`);
+    } finally {
+      live.failing = false;
+    }
+    await this.#flushWakes(name);
+    const after = this.#live.get(name);
+    if (
+      after !== undefined &&
+      !after.disposed &&
+      !after.dispatching &&
+      !after.session.isStreaming &&
+      after.pending.length === 0
+    ) {
+      this.#autoPark(name);
+    }
+  }
+
+  async #report(name: string, text: string): Promise<void> {
+    const member = this.#roster.get(name);
+    const spawner = member?.spawner ?? null;
+    const target =
+      spawner === null || this.#roster.get(spawner)?.status === "killed" ? COORDINATOR : spawner;
+    await this.#board.postMessage({ member: name, text: `@${target} ${text}` });
+  }
+
+  #reportHandlerFailure(name: string, error: unknown): Promise<void> {
+    return this.#report(
+      name,
+      `worker "${name}" left a session event's writes unwritten: ${detail(error)}`,
+    ).catch(() => undefined);
+  }
+
+  #armPark(member: string, posts: readonly BoardPost[]): void {
+    const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
+    const armed = this.#board.wait({ member, since, mentionsOnly: true });
+    if (armed.status === "unread") void this.wake(member, armed.posts);
+  }
+
+  async #revive(name: string, posts: readonly BoardPost[]): Promise<string | null> {
+    if (this.#closed) return null;
+    const handed = posts.map((post) => post.seq);
+    const last = this.#revivals.get(name);
+    if (last !== undefined && !last.done) {
+      for (const seq of handed) last.witnesses.add(seq);
+      await last.outcome;
+      return null;
+    }
+    const member = this.#roster.get(name);
+    if (member === undefined || member.status !== "stopped") return null;
+
+    const revival: Revival = {
+      trigger: posts.at(-1)?.seq ?? 0,
+      witnesses: new Set(handed),
+      outcome: this.#reopen(name, member),
+      done: false,
+    };
+    this.#revivals.set(name, revival);
+    try {
+      return await revival.outcome;
+    } finally {
+      revival.done = true;
+    }
+  }
+
+  async #revivalWarnings(seq: number): Promise<string[]> {
+    const triggered = [...this.#revivals.values()].filter(
+      (revival) => revival.trigger === seq || revival.witnesses.has(seq),
+    );
+    const warnings: string[] = [];
+    for (const revival of triggered) {
+      const warning = await revival.outcome;
+      if (warning !== null) warnings.push(warning);
+    }
+    return warnings;
+  }
+
+  async #reopen(name: string, member: RosterMember): Promise<string | null> {
+    try {
+      if (member.sessionFile === null) {
+        throw new Error(`member "${name}" has no session file to reopen`);
+      }
+      if (member.model === null) throw new Error(`member "${name}" has no model to reopen`);
+      const model = this.#resolveModel(member.model);
+      const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+      const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+      if (liveNow >= limit) {
+        const reason = `${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`;
+        return this.#announceFailedRevival(
+          name,
+          `worker "${name}" was not revived: ${reason}`,
+          `@${name} was not revived and is still stopped: ${reason}`,
+        );
+      }
+
+      const cwd = member.workspaceRecord?.path ?? this.#options.coordinatorCwd;
+      this.#reserved.add(name);
+      try {
+        const session = await reopenWorkerSession(this.#sessions, {
+          cwd,
+          model,
+          worker: { name },
+          sessionFile: member.sessionFile,
+        });
+
+        // Kill-safe check: if member was killed or runtime closed during reopen, dispose immediately.
+        if (this.#closed || this.#roster.get(name)?.status !== "stopped") {
+          await session.abort().catch(() => undefined);
+          session.dispose();
+          return null;
+        }
+
+        const live: LiveWorker = {
+          session,
+          unsubscribe: () => undefined,
+          pending: [],
+          failure: null,
+          dispatching: false,
+          failing: false,
+          disposed: false,
+        };
+        this.#live.set(name, live);
+        let killedDuringRevive = false;
+        try {
+          live.unsubscribe = this.#observe(name, session);
+          await this.#roster.update(name, {
+            status: "active",
+            liveState: "working",
+            sessionFile: session.sessionFile ?? member.sessionFile,
+            parkedOn: null,
+            parkedMode: null,
+          });
+          if (live.disposed || this.#roster.get(name)?.status === "killed") {
+            killedDuringRevive = true;
+            throw new Error(`member "${name}" was killed while reviving`);
+          }
+        } catch (error) {
+          live.disposed = true;
+          live.unsubscribe();
+          if (this.#live.get(name) === live) this.#live.delete(name);
+          await session.abort().catch(() => undefined);
+          session.dispose();
+          if (killedDuringRevive) return null;
+          throw error;
+        }
+      } finally {
+        this.#reserved.delete(name);
+      }
+      return null;
+    } catch (error) {
+      if (this.#roster.get(name)?.status === "killed") return null;
+      const reason = `could not be revived and is still stopped: ${detail(error)}`;
+      return this.#announceFailedRevival(name, `worker "${name}" ${reason}`, `@${name} ${reason}`);
+    }
+  }
+
+  async #announceFailedRevival(name: string, notice: string, warning: string): Promise<string> {
+    try {
+      await this.#report(name, notice);
+      return warning;
+    } catch (error) {
+      return `${warning}; the board notice could not be posted: ${detail(error)}`;
+    }
   }
 }

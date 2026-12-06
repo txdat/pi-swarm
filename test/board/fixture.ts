@@ -22,23 +22,16 @@ export interface BoardFixture {
   boardFile: string;
   members: BoardMember[];
   wakes: WakeCall[];
-  /**
-   * Roster lookups the store made since a test reset this to zero. A read consults the provider once
-   * per post it examines, so the count is how much of the board a query walked.
-   */
-  lookups: { members: number };
   open: (overrides?: Partial<BoardStoreOptions>) => Promise<BoardStore>;
-  /** Closes every store `open` returned and removes the fixture's directory. */
   cleanup: () => Promise<void>;
 }
 
 export function member(name: string, overrides: Partial<BoardMember> = {}): BoardMember {
   return {
     name,
-    role: "worker",
     state: "working",
     model: null,
-    channels: ["main"],
+    workspace: { mode: "inherit", path: "/tmp/pi-swarm-wt" },
     spawner: "coordinator",
     depth: 1,
     ...overrides,
@@ -46,7 +39,7 @@ export function member(name: string, overrides: Partial<BoardMember> = {}): Boar
 }
 
 export function coordinator(overrides: Partial<BoardMember> = {}): BoardMember {
-  return member("coordinator", { role: "coordinator", spawner: null, depth: 0, ...overrides });
+  return member("coordinator", { spawner: null, depth: 0, ...overrides });
 }
 
 export async function createBoardFixture(
@@ -56,25 +49,16 @@ export async function createBoardFixture(
   const boardFile = path.join(swarmDir, "board.jsonl");
   const members = options.members ?? [coordinator()];
   const wakes: WakeCall[] = [];
-  const lookups = { members: 0 };
-  // The append handle a store holds open outlives its test unless the store is closed, and a
-  // handle left to the collector is what raises "closing file descriptor on garbage collection".
-  // The fixture closes every store it opened, so a test that closes its own store early needs no
-  // extra hook and one that forgets cannot leak a descriptor past the cleanup.
   const stores: BoardStore[] = [];
   return {
     swarmDir,
     boardFile,
     members,
     wakes,
-    lookups,
     open: async (overrides: Partial<BoardStoreOptions> = {}) => {
       const store = await BoardStore.open({
         swarmDir,
-        members: () => {
-          lookups.members += 1;
-          return members;
-        },
+        members: () => members,
         onWake: (wakeMember, posts) =>
           wakes.push({ member: wakeMember, posts, at: performance.now() }),
         ...overrides,
@@ -113,15 +97,6 @@ export async function exists(file: string): Promise<boolean> {
   }
 }
 
-/**
- * How many of this process's open descriptors resolve to `file`: 1 after a store commits its first
- * post, 0 once it closed the handle, and undefined where `/proc/self/fd` cannot be read, so a case
- * skips the count rather than failing on a platform it does not exist on.
- *
- * A handle kept open across an `unlink` still resolves to the removed inode, which reads back as
- * `<path> (deleted)`, so it counts too: a store that forgot its handle instead of closing it cannot
- * hide behind the removal.
- */
 export async function countDescriptors(file: string): Promise<number | undefined> {
   let entries: string[];
   try {

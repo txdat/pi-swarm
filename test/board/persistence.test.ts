@@ -4,7 +4,7 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 import { test } from "node:test";
 import type { BoardPost } from "../../src/board/board-store.ts";
-import { BoardStore, BoardWriteError } from "../../src/board/board-store.ts";
+import { BoardStore } from "../../src/board/board-store.ts";
 import {
   coordinator,
   countDescriptors,
@@ -15,15 +15,14 @@ import {
   readLinesSync,
 } from "./fixture.ts";
 
-/** The open-failure cause a permission bit raises: `EACCES` on Linux, `EPERM` on other systems. */
 function isOpenFailure(error: unknown): boolean {
-  assert.ok(error instanceof BoardWriteError);
+  assert.ok(error instanceof Error);
+  assert.match(error.message, /^board write failed:/);
   const code = (error.cause as NodeJS.ErrnoException | undefined)?.code;
   assert.ok(code === "EACCES" || code === "EPERM", `unexpected cause code: ${code}`);
   return true;
 }
 
-/** The descriptor count where `/proc/self/fd` can be read, and a note where it cannot. */
 function assertDescriptors(t: TestContext, counted: number | undefined, expected: number): void {
   if (counted === undefined) {
     t.diagnostic("/proc/self/fd is unreadable here: the open-descriptor count is not asserted");
@@ -101,8 +100,6 @@ test("every post after the first reuses one handle that close closes, and a post
   const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
   t.after(fx.cleanup);
   const store = await fx.open();
-  // Opening a store reads only, so neither the directory nor the board file may exist before the
-  // first durable post: the handle belongs to that post, not to `open`.
   const absentDir = path.join(fx.swarmDir, "absent");
   const idle = await BoardStore.open({ swarmDir: absentDir, members: () => fx.members });
   assert.equal(await exists(fx.boardFile), false);
@@ -110,8 +107,6 @@ test("every post after the first reuses one handle that close closes, and a post
   assert.equal((await store.postMessage({ member: "coordinator", text: "one" })).seq, 1);
   assertDescriptors(t, await countDescriptors(fx.boardFile), 1);
 
-  // A reused handle keeps writing into the inode it opened, so the path staying absent is what
-  // tells this post's reuse from the fresh open it paid for before.
   await unlink(fx.boardFile);
   assert.equal((await store.postMessage({ member: "coordinator", text: "two" })).seq, 2);
   assert.equal(await exists(fx.boardFile), false);
@@ -124,9 +119,6 @@ test("every post after the first reuses one handle that close closes, and a post
     ],
   );
 
-  // The close is accepted first and the post second, so the close runs on the handle it closes and
-  // that post opens its own: a post writing through a handle being closed would reject with `EBADF`
-  // or land in the removed inode instead of creating the path again.
   const closing = store.close();
   const third = store.postMessage({ member: "coordinator", text: "three" });
   assert.equal((await third).seq, 3);
@@ -135,7 +127,6 @@ test("every post after the first reuses one handle that close closes, and a post
     (await readLines(fx.boardFile)).map((line) => [line.seq, line.text]),
     [[3, "three"]],
   );
-  // The post accepted after the close left its own handle open, and the second close takes it.
   assertDescriptors(t, await countDescriptors(fx.boardFile), 1);
   await store.close();
   assertDescriptors(t, await countDescriptors(fx.boardFile), 0);
@@ -149,7 +140,9 @@ test("an append that cannot open the board file changes nothing and leaves the s
     t.skip("root ignores the permission bits this case turns off");
     return;
   }
-  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
   t.after(async () => {
     await chmod(fx.boardFile, 0o644).catch(() => undefined);
     await chmod(fx.swarmDir, 0o700).catch(() => undefined);
@@ -159,8 +152,6 @@ test("an append that cannot open the board file changes nothing and leaves the s
   assert.equal((await appender.postMessage({ member: "coordinator", text: "one" })).seq, 1);
   await appender.close();
 
-  // A reopened store loaded the line into memory and holds no handle, so its first post is the one
-  // that has to open the file, and that open is the failure this store can be made to reach.
   const store = await fx.open();
   store.wait({ member: "bob", since: 0 });
 
@@ -179,8 +170,6 @@ test("an append that cannot open the board file changes nothing and leaves the s
   const history = store.readBoard({ member: "coordinator" });
   assert.deepEqual(history.kind === "posts" ? history.posts.map((post) => post.seq) : [], [1]);
 
-  // The failed append consumed no seq and left the store able to commit, and the handle the second
-  // post opens is the one the third reuses.
   assert.equal((await store.postMessage({ member: "coordinator", text: "@bob ok" })).seq, 2);
   assert.deepEqual(
     (await readLines(fx.boardFile)).map((line) => line.seq),
@@ -190,15 +179,14 @@ test("an append that cannot open the board file changes nothing and leaves the s
   assert.equal((await store.postMessage({ member: "coordinator", text: "later" })).seq, 3);
   assert.equal(await exists(fx.boardFile), false);
 
-  // The other way an append cannot open the file: no board file yet, and the directory it would be
-  // created in refuses the create.
-  const empty = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  const empty = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
   t.after(async () => {
     await chmod(empty.swarmDir, 0o700).catch(() => undefined);
     await empty.cleanup();
   });
   const fresh = await empty.open();
-  // Parked for anything, so a wake for any post at all shows in the list below.
   fresh.wait({ member: "bob", since: 0, mentionsOnly: false });
 
   await chmod(empty.swarmDir, 0o500);
@@ -243,20 +231,18 @@ test("a reopened store reports each member's newest post in the status table", a
   assert.equal(row("quiet").lastPostSeq, 0);
   assert.equal(row("quiet").lastPostTs, null);
 
-  // The reload continues the durable sequence, so restoring the counters costs no seq.
   assert.equal((await reopened.postMessage({ member: "bob", text: "four" })).seq, 4);
   assert.equal((await readLines(fx.boardFile)).length, 4);
 });
 
-/** A hand-written durable line, as a board this store did not write would carry it. */
-const durableLine = (seq: number, text: string): string =>
+const durableLine = (seq: number, text: string, extra: Record<string, unknown> = {}): string =>
   JSON.stringify({
     seq,
     ts: "2025-01-01T00:00:00.000Z",
     member: "coordinator",
-    channel: "main",
     text,
     mentions: [],
+    ...extra,
   });
 
 const isSeqOrderError = (error: unknown, line: number): boolean => {
@@ -289,12 +275,16 @@ test("a board with a duplicate seq rejects open, naming the file and the line", 
   await assert.rejects(fx.open(), (error: unknown) => isSeqOrderError(error, 3));
 });
 
-test("a board whose seqs ascend still opens and reads exactly as before", async (t) => {
+test("a board whose seqs ascend opens and ignores legacy channel fields", async (t) => {
   const fx = await createBoardFixture();
   t.after(fx.cleanup);
   await writeFile(
     fx.boardFile,
-    `${[durableLine(1, "a"), durableLine(2, "b"), durableLine(3, "c")].join("\n")}\n`,
+    `${[
+      durableLine(1, "a", { channel: "main" }),
+      durableLine(2, "b", { channel: "dev" }),
+      durableLine(3, "c"),
+    ].join("\n")}\n`,
   );
 
   const store = await fx.open();
@@ -305,6 +295,9 @@ test("a board whose seqs ascend still opens and reads exactly as before", async 
     [2, "b"],
     [3, "c"],
   ]);
+  if (read.kind === "posts") {
+    assert.equal("channel" in read.posts[0], false);
+  }
   const since = store.readBoard({ member: "coordinator", since: 1 });
   assert.deepEqual(since.kind === "posts" ? since.posts.map((post) => post.seq) : [], [2, 3]);
   const status = store.readBoard({ member: "coordinator", status: true });
@@ -315,7 +308,6 @@ test("a board whose seqs ascend still opens and reads exactly as before", async 
     3,
   );
 
-  // The reload continues the durable sequence, as it does for a board the store wrote itself.
   assert.equal((await store.postMessage({ member: "coordinator", text: "d" })).seq, 4);
 });
 
@@ -344,11 +336,9 @@ test("a reopened store keeps readSeq at 0 and still delivers the posts it restor
   assert.equal(status.kind, "roster");
   if (status.kind !== "roster") return;
   const bob = status.members.find((row) => row.name === "bob");
-  // A read is not recorded on the board, so a reload restores the posts but not the read position.
   assert.equal(bob?.readSeq, 0);
   assert.equal(bob?.lastPostSeq, 2);
 
-  // Nothing restored counts as handled: an old `since` still sees every post on the board.
   const wait = reopened.wait({ member: "bob", since: 0, mentionsOnly: false });
   assert.equal(wait.status, "unread");
   assert.deepEqual(wait.status === "unread" ? wait.posts.map((post) => post.seq) : [], [1, 2, 3]);

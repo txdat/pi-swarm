@@ -12,13 +12,12 @@ import {
   waitFor,
 } from "./spawn-fixture.ts";
 
-/** Dispose every live session and mark the workers stopped, as a reload does. */
 const reload = async (
   harness: Awaited<ReturnType<typeof createSpawnHarness>>,
   names: readonly string[],
 ): Promise<void> => {
   await harness.runtime.dispose();
-  for (const name of names) await harness.roster.update(name, { state: "stopped" });
+  for (const name of names) await harness.roster.update(name, { status: "stopped" });
 };
 
 test("a stopped worker revives from its session file with its history and the wake post", async (t) => {
@@ -43,7 +42,6 @@ test("a stopped worker revives from its session file with its history and the wa
 
   await reload(harness, ["w1"]);
   assert.equal((await row(harness, "w1")).state, "stopped");
-  // The park subscription a restored swarm re-registers before the mention arrives.
   const parkedSince = parked.parkedOn ?? 0;
   assert.equal(harness.board.wait({ member: "w1", since: parkedSince }).status, "parked");
 
@@ -61,10 +59,9 @@ test("a stopped worker revives from its session file with its history and the wa
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
 
   assert.equal(reopened.sessionFile, sessionFile);
-  // The conversation continues where the stopped session left it (SC-3).
   assert.deepEqual(transcriptText(reopened, "user"), [
-    "remember the plan",
-    "#2 coordinator in main: @w1 resume the plan",
+    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: remember the plan`,
+    "#2 coordinator: @w1 resume the plan",
   ]);
   assert.deepEqual(transcriptText(reopened, "assistant"), [
     "the first turn is done",
@@ -73,12 +70,12 @@ test("a stopped worker revives from its session file with its history and the wa
 
   const dispatched = harness.prompts.get("w1") ?? [];
   assert.equal(dispatched.length, 1);
-  assert.match(dispatched[0].text, /^#\d+ coordinator in main: @w1 resume the plan$/);
+  assert.match(dispatched[0].text, /^#\d+ coordinator: @w1 resume the plan$/);
   assert.equal(
     (dispatched[0].options as { expandPromptTemplates?: boolean }).expandPromptTemplates,
     false,
   );
-  assert.equal((await row(harness, "w1")).parkedOn, null);
+  assert.equal((await row(harness, "w1")).parkedOn, 2);
 });
 
 test("a mention of a stopped worker that cannot be revived notifies the swarm", async (t) => {
@@ -98,7 +95,6 @@ test("a mention of a stopped worker that cannot be revived notifies the swarm", 
   );
 
   await reload(harness, ["w1"]);
-  // The catalogue no longer offers the model this member runs on.
   await harness.roster.update("w1", { model: "gone/model" });
   assert.equal(harness.board.wait({ member: "w1", since: parked.parkedOn ?? 0 }).status, "parked");
 
@@ -116,7 +112,6 @@ test("a mention of a stopped worker that cannot be revived notifies the swarm", 
 });
 
 test("a revival past the live-worker cap is refused and retried once a slot is freed", async (t) => {
-  // One slot, so a single live worker fills it while the stopped member waits for its mention.
   const harness = await createSpawnHarness({ maxLiveWorkers: 1 });
   t.after(harness.cleanup);
 
@@ -138,7 +133,6 @@ test("a revival past the live-worker cap is refused and retried once a slot is f
 
   await reload(harness, ["w1"]);
   assert.equal(harness.board.wait({ member: "w1", since: parked.parkedOn ?? 0 }).status, "parked");
-  // The cap is full again, so the mention has no slot to revive into.
   await addWorker(harness, { name: "w2", brief: "hold the slot" });
   await idle(harness, "w2");
 
@@ -153,8 +147,7 @@ test("a revival past the live-worker cap is refused and retried once a slot is f
   assert.equal((await row(harness, "w1")).state, "stopped");
   assert.equal(harness.sessions.get("w1"), firstSession);
 
-  // Freeing the slot lets the next mention revive the member from its own session file.
-  await harness.orchestrator.kill("coordinator", "w2");
+  await harness.actions.kill("coordinator", "w2");
   await harness.runtime.post("coordinator", "@w1 the slot is free");
   const revived = await waitFor(
     () => harness.sessions.get("w1"),
@@ -167,7 +160,6 @@ test("a revival past the live-worker cap is refused and retried once a slot is f
 });
 
 test("two mentions sharing one free slot open one revival and refuse the other", async (t) => {
-  // One slot, so the two reopens a single post triggers cannot both take it.
   const harness = await createSpawnHarness({ maxLiveWorkers: 1 });
   t.after(harness.cleanup);
 
@@ -187,11 +179,9 @@ test("two mentions sharing one free slot open one revival and refuse the other",
   const second = await awaitRow(harness, "w2", (member) => member.state === "waiting");
   await reload(harness, ["w2"]);
 
-  // The restored subscriptions a reload leaves for both stopped members.
   assert.equal(harness.board.wait({ member: "w1", since: first.parkedOn ?? 0 }).status, "parked");
   assert.equal(harness.board.wait({ member: "w2", since: second.parkedOn ?? 0 }).status, "parked");
 
-  // One post mentions both, so both reopens pass the cap check before either writes its row.
   await harness.runtime.post("coordinator", "@w1 @w2 wake up");
   const notice = await waitFor(
     () => readBoardFile(harness.swarmDir).then((posts) => posts.at(-1)),
@@ -200,7 +190,6 @@ test("two mentions sharing one free slot open one revival and refuse the other",
   );
   assert.ok(notice !== undefined);
   assert.match(notice.text, /1 live \(maxLiveWorkers 1\)/);
-  // The two spawns plus exactly one revival: the second reopen took no session.
   assert.deepEqual(harness.sessionCreations, ["w1", "w2", "w1"]);
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
   assert.equal((await row(harness, "w2")).state, "stopped");

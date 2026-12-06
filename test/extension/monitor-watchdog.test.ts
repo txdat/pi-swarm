@@ -4,7 +4,7 @@ import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { WatchdogScheduler } from "../../src/extension/watchdog.ts";
 import { waitFor } from "../runtime/spawn-fixture.ts";
-import { createExtensionHarness, type ExtensionInstance, toolResult } from "./fixture.ts";
+import { createExtensionHarness, type ExtensionInstance, parseStatus } from "./fixture.ts";
 
 const fakeScheduler = (): {
   scheduler: WatchdogScheduler;
@@ -33,9 +33,9 @@ const rosterState = async (
   instance: ExtensionInstance,
   name: string,
 ): Promise<string | undefined> =>
-  toolResult<{ members: { name: string; state: string }[] }>(
-    await instance.call("swarm", { action: "status" }),
-  ).members.find((row) => row.name === name)?.state;
+  parseStatus(await instance.call("swarm", { action: "status" })).members.find(
+    (row) => row.name === name,
+  )?.state;
 
 const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => {
@@ -52,7 +52,6 @@ test("session shutdown clears the watchdog interval and no later tick prompts th
   await instance.call("swarm", {
     action: "add",
     name: "monitor",
-    role: "monitor",
     brief: "watch the swarm",
     model: harness.modelRef,
   });
@@ -67,7 +66,9 @@ test("session shutdown clears the watchdog interval and no later tick prompts th
   const prompts = harness.prompts.get("monitor") ?? [];
   assert.deepEqual(
     prompts.map((entry) => entry.text),
-    ["watch the swarm"],
+    [
+      `You are "monitor" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: watch the swarm`,
+    ],
   );
 
   await instance.emit("session_shutdown", { reason: "quit" });

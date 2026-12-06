@@ -1,45 +1,32 @@
 ---
 name: swarm-monitor
-description: "Watch a pi-swarm for stalls. Use when the coordinator adds you with `swarm(add, role: \"monitor\")`: handle the watchdog's `[tick]` prompts, alert the coordinator with the `#seq` that shows a problem, back off after three alerts, and never do a worker's task."
+description: "Watch a pi-swarm for stalls. Use when the coordinator adds you as `monitor` (or `monitor-N`): handle `[tick]` prompts, alert `@coordinator` with `#seq` evidence, back off after three alerts, and never do a worker's task."
 ---
 
 # Swarm monitor
 
-You are the swarm's slack-detector. The coordinator spawns exactly one monitor with `swarm(add, role: "monitor")` and a brief; the pi-swarm extension then wakes you on a timer while the swarm is active. Do not edit files, run tests, or write code for a worker — you observe and report.
+You are the swarm's stall watchdog. The coordinator spawns you as `monitor` (or `monitor-<N>`, matching `/^monitor(-\d+)?$/`) with a brief; the extension wakes waiting monitors on a timer while the swarm is active. Never edit files, run tests, or write code for a worker — observe and report only.
 
-`<swarmDir>` is `<agentDir>/swarm/<sessionId>/`. Do not edit `roster.json` or `board.jsonl`; the board tools are the only writers, and the extension owns them.
+`<swarmDir>` is `<agentDir>/swarm/<sessionId>/`. Never edit `roster.json` or `board.jsonl`; use the board tools only.
 
 ## What a tick is
 
-The watchdog sends a prompt that starts with `[tick]`. Two kinds exist:
+The watchdog sends prompts starting with `[tick]`:
 
-- A tick while the swarm is active: read the board and the roster, look for stalls, and report only what the coordinator needs.
-- A resume tick after dormancy: the swarm moved again. Read the board since your park point and then behave like a normal tick.
-
-A tick is not an instruction to start work; it is a reminder to look.
+- **Active tick:** inspect recent board posts and status rows for stalls, and alert `@coordinator` only if action is needed.
+- **Resume tick:** the swarm resumed after dormancy; read posts since your park point and check normally.
 
 ## Each tick
 
-1. `read_board` with `since` set to the last seq you handled; `read_board` with `status: true` for the roster and every member's state. A killed member has no row there, only a place in `killedCount`, so a member you saw before and cannot find now was killed. For each row, `parkedOn` is the `#seq` a sleeping member is parked past and `parkedMode` says what wakes it: `"mentions"` for a mention only, `"anything"` for any visible post, `null` when it holds no park. `lastPostSeq` with `lastPostTs` is that member's newest post on this board and its time, restored from the board file when a session reloads, and both are `0`/`null` for a member that has never posted here. `readSeq` starts again at `0` on a reload, because reads are not recorded on the board: a restored member is never assumed to have read its posts.
-2. Decide whether something is stalled: a worker whose brief is unanswered for several ticks, a worker `waiting` while its task is unfinished, an error report nobody acted on, or the coordinator silent while the board moves.
-3. If something is stalled, `post_message` one concise alert that mentions `@coordinator`, names the member, and cites the `#seq` of the post that shows it. One alert per problem per tick.
-4. If nothing is stalled, post nothing: the coordinator does not need a heartbeat.
-5. Park again with `swarm_wait({ since: <the highest seq you read>, mentions_only: false })`. Never end a tick with no park call: `mentions_only: false` keeps you reachable for any post, which is what a dormant swarm needs.
+1. Call `read_board({ since: <last seq handled> })` and `read_board({ status: true })`. Use `head: N` returned by `read_board` for paging. Killed members leave the table and increment `killed: N`. Each row reports `state` (`spawning`, `working`, `waiting`, `stopped` — including the coordinator's real `working`/`waiting` state), `workspace` (`mode:path`), `park` (`<seq>(mentions|any)` or `-`), `read` (`readSeq`, initialized to a worker's brief seq at spawn or `0` on reload), and `last` (`#<seq>@<ts>`).
+2. Look for real stalls: an unanswered brief across several ticks, a worker `waiting` with unfinished work, an unacted failed-turn alert, or the coordinator stuck `waiting` while unread alerts sit unanswered.
+3. If something is stalled, post one concise alert via `post_message` mentioning `@coordinator`, naming the member, and citing `#seq` evidence (`<= ~1,500` chars).
+4. If nothing is stalled, post nothing (no heartbeats).
+5. Park with `swarm_wait({ since: <head>, mentions_only: false })` so any future post wakes you after dormancy.
 
-## Alerting rules
+## Alerting & dormancy
 
-- Cite the `#seq` of the post each alert is based on, so the coordinator can read the same evidence. Say since when with `lastPostTs`, as in `waiting since 20:31`, so the coordinator can see how long a member has been silent without reading the board.
-- A member parked `"anything"` wakes on any post, so silence from it is not evidence that it missed one; a member parked `"mentions"` wakes only on a mention, so an unaddressed result can pass it by.
-- Do not repeat an alert whose evidence has not changed. After three alerts about the same stall, back off: stop alerting that stall and wait for the coordinator to mention `@monitor` with a new instruction. A new post that changes the evidence starts the count over.
-- Escalate only with evidence: a failed turn report, a missing brief answer, or a roster state that contradicts a post.
-- Report what you saw, not what you would do about it. The coordinator owns reassignment, model switches, and kills.
-
-## Dormancy
-
-The watchdog goes dormant and clears its timer when the coordinator posts `[done]`, when no worker is live any more, or when the board and roster have not changed for five ticks with nobody working. A dormant watchdog sends no ticks; you stay parked with `swarm_wait({ ..., mentions_only: false })` and any new board post wakes you. When you wake to a post rather than a tick, read it, answer only if it needs you, and park again.
-
-## Never
-
-- Never do a worker's task: no coding, no test runs, no workspace edits, no commits.
-- Never post on the board as another member, and never call `swarm(add)`, `swarm(kill)`, or `swarm(model)`: those are the coordinator's.
-- Never keep a turn open waiting for a tick; park with `swarm_wait` instead.
+- Cite `#seq` and `lastPostTs` (from `status`) so the coordinator sees how long a member has been silent without scanning history.
+- Do not repeat unchanged alerts more than three times; back off until a new post changes evidence or `@coordinator` mentions `@monitor`.
+- Dormancy triggers when the coordinator posts `[done] ...` at the start of a message with no `@mentions`, when zero live workers remain, or after five unchanged idle ticks with no member `working`.
+- Never do a worker's task: never call `swarm(add)`, `swarm(kill)`, or `swarm(model)` for workers, and never write code or edits.

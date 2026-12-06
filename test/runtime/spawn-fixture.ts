@@ -13,9 +13,9 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore, type PostInput } from "../../src/board/board-store.ts";
-import { SwarmOrchestrator } from "../../src/runtime/orchestrator.ts";
+import { createSwarmActions, type ModelRef } from "../../src/extension/session.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
-import { createWorkerTools } from "../../src/runtime/tools.ts";
+import { createWorkerTools, type SwarmActionHandler } from "../../src/runtime/tools.ts";
 import { WorkerRuntime } from "../../src/runtime/worker-runtime.ts";
 import { WorkspaceManager } from "../../src/workspace/workspace-manager.ts";
 
@@ -25,38 +25,20 @@ export interface SpawnSessionRequest {
 }
 
 export interface SpawnHarnessOptions {
-  /** Replaces the real `createAgentSession` call; the default records the session and calls it. */
   createSession?: (request: SpawnSessionRequest) => Promise<CreateAgentSessionResult>;
-  /**
-   * Awaited inside the recorded session creation, before the real session exists: the window a
-   * batch is mid-spawn in. A test holds it to observe a batch's concurrency, or throws from it to
-   * fail exactly one name's session the way the SDK would.
-   */
   beforeSession?: (name: string) => Promise<void> | void;
   workerExtensions?: "load" | "none";
-  /**
-   * The host session's own file, as the Pi extension reports it; `undefined` stands for
-   * `--no-session`. Absent stands in for a host that never attached its session to the orchestrator.
-   */
   coordinatorSessionFile?: () => string | undefined;
-  /** Answers a coordinator model switch the way `pi.setModel` does; `false` refuses it. */
   setCoordinatorModel?: (ref: string) => boolean | Promise<boolean>;
-  /** The live-worker cap the orchestrator gets; omitted keeps its default. */
   maxLiveWorkers?: number;
-  /**
-   * Record every durable roster commit, with the document it wrote and the board's lines as they
-   * stand at that moment, so a test can count and inspect the writes one action costs.
-   */
+  maxDepth?: number;
+  scopedModels?: () => readonly ModelRef[];
+  allModels?: () => readonly ModelRef[];
   recordCommits?: boolean;
-  /** How long a worker may stay `waiting` before it is suspended; omitted never suspends. */
-  idleTimeoutMs?: number;
 }
 
-/** One durable roster commit, as a test measures it. */
 export interface RosterCommit {
-  /** The parsed `roster.json` this commit wrote, unknown keys included. */
   roster: { title: string | null; members: Record<string, unknown>[] };
-  /** The board's durable lines at the moment of the commit. */
   board: BoardPost[];
 }
 
@@ -67,34 +49,22 @@ export interface SpawnHarness {
   agentDir: string;
   sessionDir: string;
   roster: RosterStore;
-  /** Every `roster.update` call the harness saw, by member name, so a test can count writes. */
   rosterUpdates: string[];
   board: BoardStore;
   workspace: WorkspaceManager;
   runtime: WorkerRuntime;
-  orchestrator: SwarmOrchestrator;
+  actions: SwarmActionHandler;
   faux: ReturnType<typeof fauxProvider>;
-  /** Every session the real SDK created, by worker name. */
   sessions: Map<string, AgentSession>;
-  /** Every session creation the harness saw, in order, so a test can count revivals per member. */
   sessionCreations: string[];
-  /** The session creations in flight right now: how far a batch has overlapped at this instant. */
   readonly sessionsInFlight: number;
-  /** The most session creations the harness ever saw in flight at once. */
   readonly peakSessionsInFlight: number;
-  /** The `customTools` each spawn passed to `createAgentSession`, by worker name. */
   tools: Map<string, ToolDefinition[]>;
-  /** The options each spawn passed to `createAgentSession`, by worker name. */
   options: Map<string, CreateAgentSessionOptions>;
-  /** The prompts the runtime dispatched, by worker name, with the options it passed. */
   prompts: Map<string, { text: string; options: unknown }[]>;
-  /** The roster commits recorded so far, oldest first; empty unless `recordCommits` is set. */
   commits: RosterCommit[];
-  /** Drop the commits recorded so far, so a later window is measured on its own. */
   clearCommits: () => void;
-  /** The model refs the orchestrator validates spawns and switches against. */
   models: string[];
-  /** Every ref the coordinator's own model was switched to, in order. */
   coordinatorSwitches: string[];
   respond: (steps: FauxResponseStep[]) => void;
   cleanup: () => Promise<void>;
@@ -108,11 +78,6 @@ const git = (cwd: string, args: readonly string[]): Promise<void> =>
     });
   });
 
-/**
- * One swarm on a real Git repository: the persisted roster, the board wired to the runtime's wake
- * handler, the workspace manager, a real `ModelRuntime` streaming the faux provider, and the real
- * `createAgentSession`, which the harness records so a test can await a worker's idle turn.
- */
 export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Promise<SpawnHarness> {
   const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-spawn-"));
   const repo = path.join(base, "repo");
@@ -128,7 +93,6 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   await git(repo, ["add", "README.md"]);
   await git(repo, ["commit", "-m", "fixture"]);
 
-  // Two models, so a switch has somewhere to go; the first stays the default every spawn uses.
   const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-2" }] });
   const model = faux.getModel();
   const models = faux.models.map((entry) => `${entry.provider}/${entry.id}`);
@@ -140,23 +104,27 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   await modelRuntime.setRuntimeApiKey(faux.provider.id, "test");
 
   const commits: RosterCommit[] = [];
-  // The recorder reads both files synchronously inside the roster's own commit: the document is
-  // durable when the observer runs, and a read that finished after a later commit would report that
-  // commit's document instead of this one's.
+  let recordEnabled = options.recordCommits === true;
+  let lastRosterRaw = "";
   const recordCommit = (): void => {
-    const document = JSON.parse(
-      readFileSync(path.join(swarmDir, "roster.json"), "utf8"),
-    ) as RosterCommit["roster"];
-    commits.push({ roster: document, board: readBoardFileSync(swarmDir) });
+    if (!recordEnabled) return;
+    try {
+      const rosterRaw = readFileSync(path.join(swarmDir, "roster.json"), "utf8");
+      if (rosterRaw === lastRosterRaw) return;
+      lastRosterRaw = rosterRaw;
+      const document = JSON.parse(rosterRaw) as RosterCommit["roster"];
+      commits.push({ roster: document, board: readBoardFileSync(swarmDir) });
+    } catch {
+      // Ignore live-state notifications before roster.json has been written.
+    }
   };
 
   const roster = await RosterStore.open({
     swarmDir,
     coordinatorModel: `${model.provider}/${model.id}`,
-    ...(options.recordCommits === true ? { onChange: recordCommit } : {}),
+    onChange: recordCommit,
   });
   const rosterUpdates: string[] = [];
-  // Wrap the store so a test can tell one roster write from two of the same row.
   const update = roster.update.bind(roster);
   roster.update = (name, patch) => {
     rosterUpdates.push(name);
@@ -172,20 +140,19 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   const prompts = new Map<string, { text: string; options: unknown }[]>();
   const coordinatorSwitches: string[] = [];
   let runtime: WorkerRuntime | undefined;
-  let orchestrator: SwarmOrchestrator | undefined;
+  let actions: SwarmActionHandler | undefined;
 
   const board = await BoardStore.open({
     swarmDir,
-    // The board reports the roster state as it is, `spawning` included, so its table and
-    // `swarm({ action: "status" })`'s cannot disagree about a member. The spawner and depth travel
-    // with it, since the one projection reports the spawn tree from either table.
     members: () =>
       roster.members().map((member) => ({
         name: member.name,
-        role: member.role,
         state: member.state,
         model: member.model,
-        channels: [...member.channels],
+        workspace: {
+          mode: member.workspaceRecord?.mode ?? ("inherit" as const),
+          path: member.workspaceRecord?.path ?? repo,
+        },
         spawner: member.spawner,
         depth: member.depth,
       })),
@@ -208,7 +175,6 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
       sessionCreations.push(request.name);
       const dispatched: { text: string; options: unknown }[] = [];
       prompts.set(request.name, dispatched);
-      // Wrap the real dispatch so a test can read exactly what the runtime asked the session to send.
       const original = session.prompt.bind(session);
       session.prompt = (text: string, promptOptions?: Parameters<AgentSession["prompt"]>[1]) => {
         dispatched.push({ text, options: promptOptions });
@@ -231,35 +197,34 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     sessionDir,
     workerExtensions: options.workerExtensions ?? "none",
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
-    ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
     customTools: (name) => {
-      if (orchestrator === undefined) throw new Error("the orchestrator is not ready");
-      return createWorkerTools({ caller: name, orchestrator, runtime: runtime as WorkerRuntime });
+      if (actions === undefined) throw new Error("actions not ready");
+      return createWorkerTools({ caller: name, actions });
     },
     createSession: options.createSession ?? recordSession,
   });
 
-  orchestrator = await SwarmOrchestrator.open({
-    swarmDir,
+  const available = () => faux.models.map((entry) => ({ provider: entry.provider, id: entry.id }));
+  actions = createSwarmActions({
     roster,
-    workerRuntime: runtime,
-    availableModels: () => faux.models.map((entry) => ({ provider: entry.provider, id: entry.id })),
-    coordinatorModel: `${model.provider}/${model.id}`,
+    board,
+    runtime,
+    availableModels: available,
+    allModels: options.allModels ?? available,
+    scopedModels: options.scopedModels ?? (() => []),
     ...(options.coordinatorSessionFile === undefined
       ? {}
       : { coordinatorSessionFile: options.coordinatorSessionFile }),
     setCoordinatorModel: async (ref) => {
       coordinatorSwitches.push(ref);
-      // The host's own switch is what decides credentials; here the fixture records the request.
       return options.setCoordinatorModel === undefined
         ? true
         : await options.setCoordinatorModel(ref);
     },
-    // The same wiring the extension passes: `status()` reports the board's own table, so a runtime
-    // case reads the row the two production tables report.
-    memberTable: () => board.memberTable(),
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
+    ...(options.maxDepth === undefined ? {} : { maxDepth: options.maxDepth }),
   });
+  tools.set("coordinator", createWorkerTools({ caller: "coordinator", actions }));
 
   return {
     base,
@@ -272,12 +237,13 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     board,
     workspace,
     runtime,
-    orchestrator,
+    actions,
     faux,
     sessions,
     sessionCreations,
     commits,
     clearCommits: () => {
+      recordEnabled = true;
       commits.length = 0;
     },
     get sessionsInFlight() {
@@ -300,11 +266,6 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   };
 }
 
-/**
- * Remove the harness's temp tree. A turn's settle writes its roster row after the session reports
- * itself idle, so a write can still land while the tree is removed and recreate a directory the
- * removal just emptied; the removal is retried until those writes stop instead of failing on one.
- */
 const removeTree = async (base: string): Promise<void> => {
   const deadline = performance.now() + 1000;
   for (;;) {
@@ -319,11 +280,6 @@ const removeTree = async (base: string): Promise<void> => {
   }
 };
 
-/**
- * Hold every recorded session creation at the fixture's `beforeSession` hook until `open()` runs, so
- * a test can observe a batch while it is still mid-spawn instead of racing it. `onHold` runs at each
- * hold, which is where a test samples the swarm as it stands at that moment.
- */
 export function holdSessions(onHold?: (name: string) => void): {
   beforeSession: (name: string) => Promise<void>;
   open: () => void;
@@ -341,7 +297,6 @@ export function holdSessions(onHold?: (name: string) => void): {
   };
 }
 
-/** A faux response that records when the provider was first called and returns a plain text turn. */
 export function firstRequest(text = "acknowledged"): {
   step: FauxResponseStep;
   requested: Promise<number>;
@@ -359,11 +314,6 @@ export function firstRequest(text = "acknowledged"): {
   };
 }
 
-/**
- * Wait for an asynchronous effect to become observable. `agent_settled` handlers finish their
- * roster and board writes after the session reports itself idle, so a test that asserts on those
- * effects polls for them with a bounded deadline instead of racing the handler.
- */
 export async function waitFor<T>(
   read: () => Promise<T> | T,
   done: (value: T) => boolean,
@@ -381,17 +331,12 @@ export async function waitFor<T>(
   }
 }
 
-/** The posts one `board.jsonl` text holds, in append order. */
 const parseBoardLines = (contents: string): BoardPost[] =>
   contents
     .split("\n")
     .filter((line) => line.trim() !== "")
     .map((line) => JSON.parse(line) as BoardPost);
 
-/**
- * The committed board posts, read from `board.jsonl` so a test sees what is durable, not cached.
- * The synchronous form exists for the roster commit recorder, which runs inside a roster commit.
- */
 export async function readBoardFile(swarmDir: string): Promise<BoardPost[]> {
   let contents: string;
   try {
@@ -414,11 +359,6 @@ const readBoardFileSync = (swarmDir: string): BoardPost[] => {
   return parseBoardLines(contents);
 };
 
-/**
- * Park the next board append, so a test can interleave another operation with a spawn's window: a
- * spawn awaits `postMessage` for its brief, so `reached` resolves once that brief is at the door and
- * `release` lets the append through. Only the first append parks; every later one passes straight on.
- */
 export function parkBriefPost(harness: SpawnHarness): {
   reached: Promise<void>;
   release: () => void;
@@ -444,7 +384,6 @@ export function parkBriefPost(harness: SpawnHarness): {
   return { reached, release };
 }
 
-/** The names `git worktree list` reports for the repository. */
 export const worktrees = (repo: string): Promise<string[]> =>
   new Promise((resolve, reject) => {
     execFile("git", ["worktree", "list", "--porcelain"], { cwd: repo }, (error, stdout) => {
@@ -464,7 +403,6 @@ export const worktrees = (repo: string): Promise<string[]> =>
 
 export type { FauxResponseStep };
 
-/** The visible text of a session's messages for one role, in transcript order. */
 export function transcriptText(session: AgentSession, role: string): string[] {
   const texts: string[] = [];
   for (const message of session.state.messages) {
@@ -482,7 +420,6 @@ export function transcriptText(session: AgentSession, role: string): string[] {
   return texts;
 }
 
-/** Every `toolResult` message of a session, as the id it answers and its text. */
 export function toolResults(session: AgentSession): { toolCallId: string; text: string }[] {
   const results: { toolCallId: string; text: string }[] = [];
   for (const message of session.state.messages) {
@@ -495,15 +432,13 @@ export function toolResults(session: AgentSession): { toolCallId: string; text: 
   return results;
 }
 
-/** The roster row of one member, from the coordinator's own view of the swarm. */
 export async function row(harness: SpawnHarness, name: string) {
-  const rows = await harness.orchestrator.status("coordinator");
+  const rows = await harness.actions.status("coordinator");
   const found = rows.members.find((member) => member.name === name);
   if (found === undefined) throw new Error(`no roster row for "${name}"`);
   return found;
 }
 
-/** Wait until one member's roster row satisfies `done`. */
 export function awaitRow(
   harness: SpawnHarness,
   name: string,
@@ -512,18 +447,16 @@ export function awaitRow(
   return waitFor(() => row(harness, name), done, `roster row "${name}"`);
 }
 
-/** Spawn one worker through the orchestrator with the fixture's default model and workspace. */
 export const addWorker = (
   harness: SpawnHarness,
-  input: { name: string } & Record<string, unknown>,
+  input: { name: string; brief: string } & Record<string, unknown>,
 ) =>
-  harness.orchestrator.add("coordinator", {
+  harness.actions.add("coordinator", {
     model: `${harness.models[0]}`,
     workspace: "inherit",
     ...input,
   });
 
-/** Wait for the fixture's recorded session of one worker to finish its turn. */
 export const idle = async (harness: SpawnHarness, name: string): Promise<void> => {
   const session = harness.sessions.get(name);
   if (session === undefined) throw new Error(`no session recorded for "${name}"`);

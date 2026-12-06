@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { stat } from "node:fs/promises";
 import { test } from "node:test";
-import { SwarmError } from "../../src/runtime/errors.ts";
-import { expandNames, taskNames, validateName } from "../../src/runtime/names.ts";
+import {
+  expandNames,
+  groupMembers,
+  isMonitorName,
+  taskNames,
+  validateName,
+} from "../../src/runtime/names.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
 import { createSwarmFixture } from "./fixture.ts";
 
-/** The error validateName threw for one name. */
-function nameError(name: string): SwarmError {
+function nameError(name: string): Error {
   try {
     validateName(name);
   } catch (error) {
-    assert.ok(error instanceof SwarmError, `validateName("${name}") threw ${String(error)}`);
+    assert.ok(error instanceof Error, `validateName("${name}") threw ${String(error)}`);
     return error;
   }
   assert.fail(`validateName("${name}") did not throw`);
@@ -37,6 +41,30 @@ test("reserved names are rejected whichever way they are written", () => {
   assert.doesNotThrow(() => validateName("coordinatorx"));
 });
 
+test("isMonitorName matches monitor and numbered monitors only", () => {
+  assert.equal(isMonitorName("monitor"), true);
+  assert.equal(isMonitorName("monitor-1"), true);
+  assert.equal(isMonitorName("monitor-42"), true);
+  assert.equal(isMonitorName("mon"), false);
+  assert.equal(isMonitorName("monitor-a"), false);
+  assert.equal(isMonitorName("monitor-1-helper"), false);
+});
+
+test("groupMembers matches <prefix>-<digits> only", () => {
+  const members = [
+    { name: "w" },
+    { name: "w-1" },
+    { name: "w-2" },
+    { name: "w-1-helper" },
+    { name: "w-abc" },
+    { name: "other-1" },
+  ];
+  assert.deepEqual(
+    groupMembers(members, "w").map((m) => m.name),
+    ["w-1", "w-2"],
+  );
+});
+
 test("expand names suffixes only a batch larger than one", () => {
   assert.deepEqual(expandNames("w", 1), ["w"]);
   assert.deepEqual(expandNames("w", 3), ["w-1", "w-2", "w-3"]);
@@ -57,7 +85,7 @@ test("an invalid batch rejects and leaves no roster behind", async () => {
     const nine = expandNames("abcdefghijklmnopqrstuv", 9);
     assert.equal(nine.length, 9);
     for (const name of nine) assert.doesNotThrow(() => validateName(name));
-    assert.throws(() => taskNames("w", []), SwarmError);
+    assert.throws(() => taskNames("w", []), Error);
 
     const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
     assert.equal(store.members().length, 1);

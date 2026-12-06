@@ -7,9 +7,8 @@ import { coordinator, member } from "./fixture.ts";
 
 const scope = {
   coordinator: coordinator({ model: "anthropic/claude-sonnet-4" }),
-  boss: member("boss", { role: "coordinator", spawner: null, depth: 0 }),
   w1: member("w1"),
-  m1: member("m1", { role: "monitor" }),
+  mon: member("monitor"),
   h1: member("h1", { spawner: "w1", depth: 2 }),
 };
 
@@ -32,55 +31,52 @@ function denied(request: AuthorizationRequest, ...fragments: string[]): void {
 test("the coordinator may do anything to anyone", () => {
   const caller: RosterMember = scope.coordinator;
   for (const action of ["status", "models", "title"] as const) allowed({ action, caller });
-  allowed({ action: "add", caller, spawnRole: "worker" });
-  allowed({ action: "add", caller, spawnRole: "monitor" });
+  allowed({ action: "add", caller, spawnName: "w1" });
+  allowed({ action: "add", caller, spawnName: "monitor" });
+  allowed({ action: "add", caller, spawnName: "monitor-1" });
   allowed({ action: "model", caller, target: scope.w1 });
-  allowed({ action: "model", caller, target: scope.m1 });
+  allowed({ action: "model", caller, target: scope.mon });
   allowed({ action: "model", caller });
   allowed({ action: "kill", caller, target: scope.w1 });
   allowed({ action: "kill", caller, target: scope.h1 });
-
-  const byRole: RosterMember = scope.boss;
-  allowed({ action: "title", caller: byRole });
-  allowed({ action: "kill", caller: byRole, target: scope.w1 });
-  allowed({ action: "add", caller: byRole, spawnRole: "monitor" });
 });
 
-test("a worker may act on itself and its helpers only", () => {
+test("a worker may act on itself and its helpers only, and cannot spawn monitors", () => {
   const caller: RosterMember = scope.w1;
   allowed({ action: "status", caller });
   allowed({ action: "models", caller });
-  allowed({ action: "add", caller, spawnRole: "worker" });
+  allowed({ action: "add", caller, spawnName: "h2" });
   allowed({ action: "model", caller });
   allowed({ action: "model", caller, target: scope.h1 });
   allowed({ action: "model", caller, target: scope.w1 });
   allowed({ action: "kill", caller, target: scope.h1 });
 
-  denied({ action: "add", caller, spawnRole: "monitor" }, "w1", "monitor");
+  denied({ action: "add", caller, spawnName: "monitor" }, "w1", "monitor");
+  denied({ action: "add", caller, spawnName: "monitor-2" }, "w1", "monitor-2");
   denied({ action: "title", caller }, "w1", "title");
-  denied({ action: "model", caller, target: scope.m1 }, "w1", "m1");
+  denied({ action: "model", caller, target: scope.mon }, "w1", "monitor");
   denied({ action: "model", caller, target: scope.coordinator }, "w1", "coordinator");
-  denied({ action: "kill", caller, target: scope.m1 }, "w1", "m1");
+  denied({ action: "kill", caller, target: scope.mon }, "w1", "monitor");
   denied({ action: "kill", caller, target: scope.coordinator }, "w1", "coordinator");
   denied({ action: "kill", caller, target: scope.w1 }, "w1");
   denied({ action: "kill", caller }, "w1");
 });
 
 test("a monitor gets the worker decisions", () => {
-  const caller: RosterMember = scope.m1;
+  const caller: RosterMember = scope.mon;
   allowed({ action: "status", caller });
-  denied({ action: "title", caller }, "m1", "title");
-  denied({ action: "add", caller, spawnRole: "monitor" }, "m1", "monitor");
-  denied({ action: "kill", caller, target: scope.h1 }, "m1", "h1");
-  denied({ action: "model", caller, target: scope.w1 }, "m1", "w1");
+  denied({ action: "title", caller }, "monitor", "title");
+  denied({ action: "add", caller, spawnName: "monitor-1" }, "monitor", "monitor-1");
+  denied({ action: "kill", caller, target: scope.h1 }, "monitor", "h1");
+  denied({ action: "model", caller, target: scope.w1 }, "monitor", "w1");
 });
 
 test("max depth gates helper depth with a default of two", () => {
   const w1: RosterMember = scope.w1;
   const h1: RosterMember = scope.h1;
 
-  allowed({ action: "add", caller: w1, spawnRole: "worker" });
-  denied({ action: "add", caller: h1, spawnRole: "worker" }, "h1", "3", "2");
-  allowed({ action: "add", caller: w1, spawnRole: "worker", maxDepth: 2 });
-  allowed({ action: "add", caller: h1, spawnRole: "worker", maxDepth: 3 });
+  allowed({ action: "add", caller: w1, spawnName: "h1" });
+  denied({ action: "add", caller: h1, spawnName: "h2" }, "h1", "3", "2");
+  allowed({ action: "add", caller: w1, spawnName: "h1", maxDepth: 2 });
+  allowed({ action: "add", caller: h1, spawnName: "h2", maxDepth: 3 });
 });

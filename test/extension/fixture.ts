@@ -65,6 +65,7 @@ export interface ExtensionInstance {
       | "session_before_switch"
       | "session_shutdown"
       | "before_agent_start"
+      | "agent_start"
       | "agent_settled"
       | "model_select",
     payload: Record<string, unknown>,
@@ -459,24 +460,27 @@ export async function createExtensionHarness(
 export const swarmDirFor = (agentDir: string, sessionId: string): string =>
   path.join(agentDir, "swarm", sessionId.replace(/[^A-Za-z0-9_-]/g, "_"));
 
-export const member = (name: string, overrides: Partial<RosterMember> = {}): RosterMember => ({
-  name,
-  role: "worker",
-  state: "working",
-  model: "faux/faux-1",
-  channels: ["main"],
-  spawner: "coordinator",
-  depth: 1,
-  sessionFile: null,
-  workspaceRecord: null,
-  parkedOn: null,
-  ...overrides,
-});
+export const member = (name: string, overrides: Partial<RosterMember> = {}): RosterMember => {
+  const state = overrides.state ?? "working";
+  const status = overrides.status ?? (state === "stopped" || state === "killed" ? state : "active");
+  return {
+    name,
+    status,
+    state,
+    model: "faux/faux-1",
+    spawner: "coordinator",
+    depth: 1,
+    sessionFile: null,
+    workspaceRecord: null,
+    parkedOn: null,
+    parkedMode: null,
+    ...overrides,
+  };
+};
 
 export const coordinator = (overrides: Partial<RosterMember> = {}): RosterMember =>
-  member("coordinator", { role: "coordinator", spawner: null, depth: 0, ...overrides });
+  member("coordinator", { spawner: null, depth: 0, state: "waiting", ...overrides });
 
-/** Write one roster document where the extension will look for it. */
 export const writeRoster = async (
   swarmDir: string,
   title: string | null,
@@ -484,15 +488,15 @@ export const writeRoster = async (
 ): Promise<string> => {
   await mkdir(swarmDir, { recursive: true });
   const file = path.join(swarmDir, "roster.json");
-  await writeFile(file, `${JSON.stringify({ title, members }, null, 2)}\n`);
+  const persisted = members.map(({ state: _state, ...row }) => row);
+  await writeFile(file, `${JSON.stringify({ title, members: persisted }, null, 2)}\n`);
   return file;
 };
 
-/** One complete board line, as `BoardStore` appends it. */
 export const boardLine = (post: {
   seq: number;
   member: string;
-  channel: string;
+  channel?: string;
   text: string;
   mentions?: string[];
 }): string =>
@@ -500,12 +504,141 @@ export const boardLine = (post: {
     seq: post.seq,
     ts: "2025-01-01T00:00:00.000Z",
     member: post.member,
-    channel: post.channel,
     text: post.text,
     mentions: post.mentions ?? [],
   });
 
-/** The parsed result of a tool call whose result is JSON text. */
+export const toolText = (result: { content: { type: string; text: string }[] }): string =>
+  result.content[0].text;
+
+export interface ParsedStatusRow {
+  name: string;
+  state: string;
+  model: string | null;
+  workspace: { mode: string; path: string };
+  parkedOn: number | null;
+  parkedMode: "mentions" | "anything" | null;
+  readSeq: number;
+  lastPostSeq: number;
+  lastPostTs: string | null;
+}
+
+export interface ParsedStatus {
+  kind: "roster";
+  title: string | null;
+  killedCount: number;
+  members: ParsedStatusRow[];
+}
+
+export const parseStatus = (result: {
+  content: { type: string; text: string }[];
+}): ParsedStatus => {
+  const lines = toolText(result).split("\n");
+  const header = /^title: (.+) \| killed: (\d+)$/.exec(lines[0] ?? "");
+  if (header === null) throw new Error(`unexpected status header: ${lines[0]}`);
+  const title = header[1] === "(none)" ? null : header[1];
+  const killedCount = Number(header[2]);
+  if (lines[1] === "(no members)") return { kind: "roster", title, killedCount, members: [] };
+  const members: ParsedStatusRow[] = [];
+  for (const line of lines.slice(2)) {
+    if (line.trim() === "") continue;
+    const [name, state, rawModel, rawWs, rawPark, rawRead, rawLast] = line.split("  ");
+    const colon = rawWs.indexOf(":");
+    const workspace = {
+      mode: colon >= 0 ? rawWs.slice(0, colon) : rawWs,
+      path: colon >= 0 ? rawWs.slice(colon + 1) : "",
+    };
+    let parkedOn: number | null = null;
+    let parkedMode: "mentions" | "anything" | null = null;
+    if (rawPark !== "-") {
+      const m = /^(\d+)\((mentions|any)\)$/.exec(rawPark);
+      if (m !== null) {
+        parkedOn = Number(m[1]);
+        parkedMode = m[2] === "any" ? "anything" : "mentions";
+      }
+    }
+    let lastPostSeq = 0;
+    let lastPostTs: string | null = null;
+    if (rawLast !== "-") {
+      const m = /^#(\d+)(?:@(.+))?$/.exec(rawLast);
+      if (m !== null) {
+        lastPostSeq = Number(m[1]);
+        lastPostTs = m[2] ?? null;
+      }
+    }
+    members.push({
+      name,
+      state,
+      model: rawModel === "-" ? null : rawModel,
+      workspace,
+      parkedOn,
+      parkedMode,
+      readSeq: Number(rawRead),
+      lastPostSeq,
+      lastPostTs,
+    });
+  }
+  return { kind: "roster", title, killedCount, members };
+};
+
+export const parsePosts = (result: {
+  content: { type: string; text: string }[];
+}): { kind: "posts"; head: number; posts: { seq: number; member: string; text: string }[] } => {
+  const text = toolText(result);
+  const firstNl = text.indexOf("\n");
+  const headLine = firstNl >= 0 ? text.slice(0, firstNl) : text;
+  const headMatch = /^head: (\d+)$/.exec(headLine);
+  if (headMatch === null) throw new Error(`unexpected read_board header: ${headLine}`);
+  const head = Number(headMatch[1]);
+  const body = firstNl >= 0 ? text.slice(firstNl + 1) : "";
+  if (body === "(no posts)" || body === "") return { kind: "posts", head, posts: [] };
+  const chunks = body.split(/\n(?=#\d+ [a-z0-9_-]+: )/);
+  const posts = chunks.map((chunk) => {
+    const m = /^#(\d+) ([a-z0-9_-]+): ([\s\S]*)$/.exec(chunk);
+    if (m === null) throw new Error(`unexpected post chunk: ${chunk}`);
+    return { seq: Number(m[1]), member: m[2], text: m[3] };
+  });
+  return { kind: "posts", head, posts };
+};
+
+export const parsePost = (result: {
+  content: { type: string; text: string }[];
+}): { seq: number; warnings: string[] } => {
+  const lines = toolText(result).split("\n");
+  const m = /^#(\d+)$/.exec(lines[0] ?? "");
+  if (m === null) throw new Error(`unexpected post_message output: ${toolText(result)}`);
+  const warnings = lines.slice(1).map((line) => line.replace(/^warn: /, ""));
+  return { seq: Number(m[1]), warnings };
+};
+
+export const parseAdded = (result: {
+  content: { type: string; text: string }[];
+}): { members: { name: string; briefSeq: number; briefWarnings: string[] }[] } => {
+  const members: { name: string; briefSeq: number; briefWarnings: string[] }[] = [];
+  for (const line of toolText(result).split("\n")) {
+    const added = /^added ([a-z0-9_-]+) \(#(\d+), /.exec(line);
+    if (added !== null) {
+      members.push({ name: added[1], briefSeq: Number(added[2]), briefWarnings: [] });
+      continue;
+    }
+    const warn = /^warn: ([a-z0-9_-]+): ([\s\S]+)$/.exec(line);
+    if (warn !== null) {
+      const target = members.find((m) => m.name === warn[1]);
+      if (target !== undefined) target.briefWarnings.push(warn[2]);
+    }
+  }
+  return { members };
+};
+
+export const parseModel = (result: {
+  content: { type: string; text: string }[];
+}): { name: string; model: string; state: string; switched: string } => {
+  const text = toolText(result);
+  const m = /^model ([a-z0-9_-]+): ([^ ]+) \(([^,]+), ([^)]+)\)$/.exec(text);
+  if (m === null) throw new Error(`unexpected model output: ${text}`);
+  return { name: m[1], model: m[2], state: m[3], switched: m[4] };
+};
+
 export const toolResult = <T>(result: { content: { type: string; text: string }[] }): T =>
   JSON.parse(result.content[0].text) as T;
 

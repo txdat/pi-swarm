@@ -11,31 +11,19 @@ import {
   DEFAULT_SHUTDOWN_TIMEOUT_MS,
   type ExtensionInstance,
   member,
+  type ParsedStatus,
+  type ParsedStatusRow,
+  parsePost,
+  parsePosts,
+  parseStatus,
   swarmDirFor,
-  toolResult,
   writeRoster,
 } from "./fixture.ts";
 
-interface StatusRow {
-  name: string;
-  state: string;
-  parkedOn: number | null;
-}
+const status = async (instance: ExtensionInstance): Promise<ParsedStatus> =>
+  parseStatus(await instance.call("swarm", { action: "status" }));
 
-interface StatusResult {
-  title: string | null;
-  members: StatusRow[];
-}
-
-interface RosterView {
-  kind: "roster";
-  members: (StatusRow & { role: string })[];
-}
-
-const status = async (instance: ExtensionInstance): Promise<StatusResult> =>
-  toolResult<StatusResult>(await instance.call("swarm", { action: "status" }));
-
-const rosterRow = async (instance: ExtensionInstance, name: string): Promise<StatusRow> => {
+const rosterRow = async (instance: ExtensionInstance, name: string): Promise<ParsedStatusRow> => {
   const row = (await status(instance)).members.find((entry) => entry.name === name);
   if (row === undefined) throw new Error(`no roster row for "${name}"`);
   return row;
@@ -94,7 +82,7 @@ test("a rejected add leaves the board tools inactive", async (t) => {
   const instance = await harness.start();
 
   await assert.rejects(
-    () => instance.call("swarm", { action: "add", name: "w1", model: "gone/model" }),
+    () => instance.call("swarm", { action: "add", name: "w1", brief: "work", model: "gone/model" }),
     /gone\/model/,
   );
   assert.deepEqual(sorted(instance.activeTools()), ["read", "swarm"]);
@@ -126,9 +114,7 @@ test("a restored swarm opens with the board tools active", async (t) => {
     "swarm",
     "swarm_wait",
   ]);
-  const posts = toolResult<{ kind: string; posts: { seq: number; text: string }[] }>(
-    await instance.call("read_board", {}),
-  );
+  const posts = parsePosts(await instance.call("read_board", {}));
   assert.deepEqual(
     posts.posts.map((post) => [post.seq, post.text]),
     [[1, "hello"]],
@@ -171,15 +157,13 @@ test("a reload restores the board, the roster, and the stopped transitions", asy
   const restored = await status(second);
   assert.equal(restored.title, "T");
   assert.equal(restored.members.find((entry) => entry.name === "w1")?.state, "stopped");
-  const posts = toolResult<{ posts: { seq: number; text: string }[] }>(
-    await second.call("read_board", {}),
-  );
+  const posts = parsePosts(await second.call("read_board", {}));
   assert.deepEqual(
     posts.posts.map((post) => [post.seq, post.text]),
     [[1, "@w1 work"]],
   );
   assert.equal(harness.sessionsFor("w1").length, 1);
-  const view = toolResult<RosterView>(await second.call("read_board", { status: true }));
+  const view = parseStatus(await second.call("read_board", { status: true }));
   assert.equal(view.members.find((entry) => entry.name === "coordinator")?.parkedOn, 1);
 });
 
@@ -211,13 +195,13 @@ test("a mention after a reload revives a stopped worker with its history", async
 
   assert.equal(revived.sessionFile, firstSession.sessionFile);
   assert.deepEqual(transcriptText(revived, "user"), [
-    "work",
-    "#2 coordinator in main: @w1 resume the plan",
+    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: work`,
+    "#2 coordinator: @w1 resume the plan",
   ]);
   assert.deepEqual(transcriptText(revived, "assistant"), ["acknowledged", "back on it"]);
   const dispatched = harness.prompts.get("w1") ?? [];
   assert.equal(dispatched.length, 2);
-  assert.deepEqual(dispatched[1].text, "#2 coordinator in main: @w1 resume the plan");
+  assert.deepEqual(dispatched[1].text, "#2 coordinator: @w1 resume the plan");
   assert.equal(
     (dispatched[1].options as { expandPromptTemplates?: boolean }).expandPromptTemplates,
     false,
@@ -258,7 +242,7 @@ test("a truncated board line is backed up, reported, and ignored", async (t) => 
   const instance = await harness.start({ mode: "tui" });
 
   assert.equal(await readFile(`${boardFile}.bak`, "utf8"), contents);
-  const posts = toolResult<{ posts: unknown[] }>(await instance.call("read_board", {}));
+  const posts = parsePosts(await instance.call("read_board", {}));
   assert.deepEqual(posts.posts, []);
   assert.equal(instance.uiCalls.notify.length, 1);
   assert.match(instance.uiCalls.notify[0][0], /board\.jsonl/);
@@ -282,7 +266,7 @@ test("an out-of-order board is backed up, reported, and replaced by an empty boa
 
   assert.equal(await readFile(`${boardFile}.bak`, "utf8"), contents);
   await assert.rejects(() => stat(boardFile));
-  const posts = toolResult<{ posts: unknown[] }>(await instance.call("read_board", {}));
+  const posts = parsePosts(await instance.call("read_board", {}));
   assert.deepEqual(posts.posts, []);
   assert.equal(instance.uiCalls.notify.length, 1);
   assert.match(instance.uiCalls.notify[0][0], /board\.jsonl/);
@@ -318,9 +302,9 @@ test("shutdown disposes workers, persists stopped, clears TUI state, and is idem
   assert.equal(aborts, 1);
   assert.equal(disposes, 1);
   const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
-    members: { name: string; state: string }[];
+    members: { name: string; status: string }[];
   };
-  assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
+  assert.equal(roster.members.find((entry) => entry.name === "w1")?.status, "stopped");
   assert.deepEqual(instance.uiCalls.setWidget.at(-1), ["swarm", undefined]);
   assert.equal(instance.uiCalls.setWidget.length, 2);
   assert.equal(instance.uiCalls.setWidget[0][0], "swarm");
@@ -353,9 +337,9 @@ test("a hung abort is force-disposed within the deadline", async (t) => {
   assert.equal(disposes, 1);
   assert.equal(DEFAULT_SHUTDOWN_TIMEOUT_MS, 5000);
   const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
-    members: { name: string; state: string }[];
+    members: { name: string; status: string }[];
   };
-  assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
+  assert.equal(roster.members.find((entry) => entry.name === "w1")?.status, "stopped");
 });
 
 test("headless mode makes no UI calls while tools stay operational", async (t) => {
@@ -368,10 +352,8 @@ test("headless mode makes no UI calls while tools stay operational", async (t) =
   const instance = await harness.start({ mode: "json" });
   await spawn(instance, harness.modelRef);
   await harness.sessionFor("w1").waitForIdle();
-  const receipt = toolResult<{ seq: number; warnings: string[] }>(
-    await instance.call("post_message", { text: "hello" }),
-  );
-  const posts = toolResult<{ posts: { seq: number }[] }>(await instance.call("read_board", {}));
+  const receipt = parsePost(await instance.call("post_message", { text: "hello" }));
+  const posts = parsePosts(await instance.call("read_board", {}));
   await instance.emit("session_shutdown", { reason: "reload" });
 
   assert.equal(receipt.seq, 2);
@@ -385,9 +367,9 @@ test("headless mode makes no UI calls while tools stay operational", async (t) =
   assert.deepEqual(instance.uiCalls.setStatus, []);
   assert.deepEqual(instance.uiCalls.custom, []);
   const roster = JSON.parse(await readFile(path.join(harness.swarmDir, "roster.json"), "utf8")) as {
-    members: { name: string; state: string }[];
+    members: { name: string; status: string }[];
   };
-  assert.equal(roster.members.find((entry) => entry.name === "w1")?.state, "stopped");
+  assert.equal(roster.members.find((entry) => entry.name === "w1")?.status, "stopped");
 });
 
 test("a mention of the parked coordinator sends one wake message", async (t) => {
@@ -411,23 +393,21 @@ test("a mention of the parked coordinator sends one wake message", async (t) => 
   const [wake] = instance.pi.sent;
   assert.equal(wake.message.customType, "swarm_wake");
   assert.equal(wake.message.display, true);
-  assert.match(String(wake.message.content), /#2 w1 in main: @coordinator please check/);
+  assert.match(String(wake.message.content), /#2 w1: @coordinator please check/);
   const posts = (wake.message.details as { posts: Record<string, unknown>[] }).posts;
   assert.equal(posts.length, 1);
   assert.equal(posts[0].seq, 2);
   assert.equal(posts[0].member, "w1");
-  assert.equal(posts[0].channel, "main");
   assert.equal(posts[0].text, "@coordinator please check");
   assert.deepEqual(posts[0].mentions, ["coordinator"]);
   assert.equal(typeof posts[0].ts, "string");
   assert.deepEqual(wake.options, { triggerTurn: true, deliverAs: "followUp" });
-  // The hand-over clears the park with a write its caller does not await, so the row reports it
-  // once that write lands rather than by the time the post returns.
-  const cleared = await waitFor(
-    () => rosterRow(instance, "coordinator"),
-    (row) => row.parkedOn === null,
-    "the park the hand-over cleared",
-  );
+  // The buffer park stays armed on `#2` until `agent_start` transitions the coordinator to
+  // `"working"`, preventing any gap between flush and turn start; `agent_start` clears it.
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
+  await instance.emit("agent_start", {});
+  const cleared = await rosterRow(instance, "coordinator");
+  assert.equal(cleared.state, "working");
   assert.equal(cleared.parkedOn, null);
 });
 
@@ -453,7 +433,7 @@ test("ending a coordinator turn parks it, so a later mention wakes it without sw
 
   // The turn ends without an explicit swarm_wait; the settle parks at the point the turn began,
   // so the mention already handed over is not delivered a second time.
-  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_start", {});
   await instance.emit("agent_settled", {});
   assert.equal(instance.pi.sent.length, 1);
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
@@ -470,12 +450,11 @@ test("ending a coordinator turn parks it, so a later mention wakes it without sw
   );
   const [, wake] = instance.pi.sent;
   assert.equal(wake.message.customType, "swarm_wake");
-  assert.match(String(wake.message.content), /#4 w2 in main: @coordinator \[done\]/);
-  const cleared = await waitFor(
-    () => rosterRow(instance, "coordinator"),
-    (row) => row.parkedOn === null,
-    "the park the hand-over cleared",
-  );
+  assert.match(String(wake.message.content), /#4 w2: @coordinator \[done\]/);
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
+  await instance.emit("agent_start", {});
+  const cleared = await rosterRow(instance, "coordinator");
+  assert.equal(cleared.state, "working");
   assert.equal(cleared.parkedOn, null);
 });
 
@@ -498,24 +477,24 @@ test("a mention that lands while the coordinator runs without a park is handed o
     (count) => count === 1,
     "the first wake",
   );
-  assert.match(String(instance.pi.sent[0].message.content), /#2 w1 in main: @coordinator first/);
-  await instance.emit("before_agent_start", {});
+  assert.match(String(instance.pi.sent[0].message.content), /#2 w1: @coordinator first/);
+  await instance.emit("agent_start", {});
 
-  // The post observer hands that second mention over as it lands, once.
+  // While coordinator works, wakes are held until `agent_settled` and only unread mentions
+  // flush once; `agent_settled` leaves the park armed so the next `agent_start` clears it.
   harness.respond(post("@coordinator [done]"));
   await spawn(instance, harness.modelRef, "w2");
   await harness.sessionFor("w2").waitForIdle();
-  await waitFor(
-    () => instance.pi.sent.length,
-    (count) => count === 2,
-    "the handover without a park",
-  );
-  assert.match(String(instance.pi.sent[1].message.content), /#4 w2 in main: @coordinator \[done\]/);
+  assert.equal(instance.pi.sent.length, 1);
 
-  // The settle parks behind a post already handed over, so it is never delivered a second time.
   await instance.emit("agent_settled", {});
   assert.equal(instance.pi.sent.length, 2);
+  assert.match(String(instance.pi.sent[1].message.content), /#4 w2: @coordinator \[done\]/);
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
+  await instance.emit("agent_start", {});
+  const cleared = await rosterRow(instance, "coordinator");
+  assert.equal(cleared.state, "working");
+  assert.equal(cleared.parkedOn, null);
 });
 
 test("a mention dispatched to the settle park is not handed over again at the next settle", async (t) => {
@@ -536,23 +515,23 @@ test("a mention dispatched to the settle park is not handed over again at the ne
     (count) => count === 1,
     "the first wake",
   );
-  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_start", {});
   await instance.emit("agent_settled", {});
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
 
-  // A mention that lands during the next turn is dispatched to that park, and because that
-  // consumes the subscription the settle that follows must park at the new head without handing
-  // the same post over again.
-  await instance.emit("before_agent_start", {});
+  // A mention that lands during the next turn is held while working and delivered once at settle;
+  // a second turn without new mentions does not deliver it again.
+  await instance.emit("agent_start", {});
   harness.respond(post("@coordinator [done]"));
   await spawn(instance, harness.modelRef, "w2");
   await harness.sessionFor("w2").waitForIdle();
-  await waitFor(
-    () => instance.pi.sent.length,
-    (count) => count === 2,
-    "the dispatched wake",
-  );
+  assert.equal(instance.pi.sent.length, 1);
 
+  await instance.emit("agent_settled", {});
+  assert.equal(instance.pi.sent.length, 2);
+  assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
+
+  await instance.emit("agent_start", {});
   await instance.emit("agent_settled", {});
   assert.equal(instance.pi.sent.length, 2);
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 4);
@@ -568,7 +547,7 @@ test("a settle never replaces an explicit swarm_wait with mentions_only false", 
 
   await instance.call("post_message", { text: "note" });
   await instance.call("swarm_wait", { since: 2, mentions_only: false });
-  await instance.emit("before_agent_start", {});
+  await instance.emit("agent_start", {});
   await instance.emit("agent_settled", {});
 
   // The explicit park keeps its point and its mentions_only, which the roster and the wake of a
@@ -585,13 +564,13 @@ test("a settle never replaces an explicit swarm_wait with mentions_only false", 
     (count) => count === 1,
     "the explicit park's wake",
   );
-  assert.match(String(instance.pi.sent[0].message.content), /#3 coordinator in main: @w2 work/);
+  assert.match(String(instance.pi.sent[0].message.content), /#3 coordinator: @w2 work/);
 });
 
 /** One member's durable `roster.json` row, as the file holds it now. */
 const rosterFileRow = async (swarmDir: string, name: string) => {
   const document = JSON.parse(await readFile(path.join(swarmDir, "roster.json"), "utf8")) as {
-    members: { name: string; state: string; parkedOn: number | null }[];
+    members: { name: string; status: string; parkedOn: number | null }[];
   };
   return document.members.find((row) => row.name === name);
 };
@@ -615,22 +594,23 @@ test("a coordinator settle parks in the board without writing the roster", async
   // `w1`'s own settle writes its last row after the session reports itself idle, so the document
   // the settle below is compared with is the one every write of that turn has already reached.
   await waitFor(
-    () => rosterFileRow(harness.swarmDir, "w1"),
-    (row) => row?.state === "waiting",
-    `"w1" settled in the roster`,
+    () => rosterRow(instance, "w1"),
+    (row) => row.state === "waiting",
+    `"w1" settled in memory`,
   );
 
   const rosterFile = path.join(harness.swarmDir, "roster.json");
   const before = await readFile(rosterFile, "utf8");
-  await instance.emit("before_agent_start", {});
+  assert.equal((await rosterRow(instance, "coordinator")).state, "waiting");
+  await instance.emit("agent_start", {});
+  assert.equal((await rosterRow(instance, "coordinator")).state, "working");
   await instance.emit("agent_settled", {});
+  assert.equal((await rosterRow(instance, "coordinator")).state, "waiting");
   const settled = await readFile(rosterFile, "utf8");
 
   // The board alone holds the park a settle arms: the roster document is untouched.
   assert.equal(settled, before);
-  const board = toolResult<{
-    members: { name: string; parkedOn: number | null; parkedMode: string | null }[];
-  }>(await instance.call("read_board", { status: true }));
+  const board = parseStatus(await instance.call("read_board", { status: true }));
   const coordinatorRow = board.members.find((row) => row.name === "coordinator");
   // The hand-over's post is `#2`, and the settle parks at the head it may see.
   assert.equal(coordinatorRow?.parkedOn, 2);
@@ -659,12 +639,10 @@ test("a crash-healed row restores at the visible head, not at its stale park poi
 
   const healed = await rosterFileRow(harness.swarmDir, "w1");
   // A crashed member holds no park in a board that was just opened, so the heal records none.
-  assert.equal(healed?.state, "stopped");
+  assert.equal(healed?.status, "stopped");
   assert.equal(healed?.parkedOn, null);
   // The restore therefore parks it at the head it may see: the mention it already took is behind it.
-  const board = toolResult<{
-    members: { name: string; state: string; parkedOn: number | null }[];
-  }>(await instance.call("read_board", { status: true }));
+  const board = parseStatus(await instance.call("read_board", { status: true }));
   const boardRow = board.members.find((row) => row.name === "w1");
   assert.equal(boardRow?.state, "stopped");
   assert.equal(boardRow?.parkedOn, 2);

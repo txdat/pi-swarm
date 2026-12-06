@@ -13,44 +13,25 @@ import {
   createExtensionHarness,
   type ExtensionInstance,
   member,
-  toolResult,
+  parseModel,
+  parsePosts,
+  parseStatus,
   writeRoster,
 } from "./fixture.ts";
 
-interface BoardRow {
-  name: string;
-  state: string;
-  model: string | null;
-  readSeq: number;
-  lastPostSeq: number;
-  parkedOn: number | null;
-}
-
-interface StatusResult {
-  title: string | null;
-  members: {
-    name: string;
-    model: string | null;
-    readSeq: number;
-    lastPostSeq: number;
-  }[];
-}
-
 const fakeTui = (): TUI => ({ requestRender: () => undefined }) as unknown as TUI;
 
-const boardRows = async (instance: ExtensionInstance): Promise<BoardRow[]> =>
-  toolResult<{ kind: "roster"; members: BoardRow[] }>(
-    await instance.call("read_board", { status: true }),
-  ).members;
+const boardRows = async (instance: ExtensionInstance) =>
+  parseStatus(await instance.call("read_board", { status: true })).members;
 
-const boardRow = async (instance: ExtensionInstance, name: string): Promise<BoardRow> => {
+const boardRow = async (instance: ExtensionInstance, name: string) => {
   const row = (await boardRows(instance)).find((entry) => entry.name === name);
   if (row === undefined) throw new Error(`no board status row for "${name}"`);
   return row;
 };
 
-const swarmStatus = async (instance: ExtensionInstance): Promise<StatusResult> =>
-  toolResult<StatusResult>(await instance.call("swarm", { action: "status" }));
+const swarmStatus = async (instance: ExtensionInstance) =>
+  parseStatus(await instance.call("swarm", { action: "status" }));
 
 const statusModel = async (instance: ExtensionInstance, name: string): Promise<string | null> => {
   const row = (await swarmStatus(instance)).members.find((entry) => entry.name === name);
@@ -73,8 +54,8 @@ test("drawing the widget leaves the coordinator's readSeq to its own reads", asy
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   await writeRoster(harness.swarmDir, null, [
-    coordinator({ model: harness.modelRef, channels: ["main"], parkedOn: 0 }),
-    member("w1", { state: "stopped", channels: ["main"] }),
+    coordinator({ model: harness.modelRef, parkedOn: 0 }),
+    member("w1", { state: "stopped", status: "stopped" }),
   ]);
   await writeFile(
     path.join(harness.swarmDir, "board.jsonl"),
@@ -103,7 +84,7 @@ test("drawing the widget leaves the coordinator's readSeq to its own reads", asy
   assert.ok(lines[0]?.endsWith("#4"), `summary line: ${lines[0]}`);
   assert.deepEqual(instance.uiCalls.setStatus.at(-1), ["swarm", "#4 w1: four"]);
 
-  const posts = toolResult<{ posts: { seq: number }[] }>(await instance.call("read_board", {}));
+  const posts = parsePosts(await instance.call("read_board", {}));
   assert.deepEqual(
     posts.posts.map((post) => post.seq),
     [1, 2, 3, 4],
@@ -116,8 +97,8 @@ test("restoring a swarm parks each member at its visible head without moving its
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   await writeRoster(harness.swarmDir, null, [
-    coordinator({ model: harness.modelRef, channels: ["main"], parkedOn: null }),
-    member("w1", { state: "stopped", channels: ["main"], parkedOn: null }),
+    coordinator({ model: harness.modelRef, parkedOn: null }),
+    member("w1", { state: "stopped", status: "stopped", parkedOn: null }),
   ]);
   await writeFile(
     path.join(harness.swarmDir, "board.jsonl"),
@@ -132,11 +113,8 @@ test("restoring a swarm parks each member at its visible head without moving its
   const coordinatorRow = await boardRow(instance, "coordinator");
   const workerRow = await boardRow(instance, "w1");
 
-  // The coordinator reads every channel, so seq 3 on "side" is the head it parks on; the worker was
-  // given "main" alone and parks at seq 2. The board's read position still stands at 0 for both: a
-  // restore that parked through a read would have moved it to the head instead.
   assert.equal(coordinatorRow.parkedOn, 3);
-  assert.equal(workerRow.parkedOn, 2);
+  assert.equal(workerRow.parkedOn, 3);
   assert.equal(coordinatorRow.readSeq, 0);
   assert.equal(workerRow.readSeq, 0);
 });
@@ -191,9 +169,7 @@ test("a coordinator swarm(model) switch moves the row through the host's model_s
   const instance = await harness.start();
   const selected = harness.modelRefFor("faux-2");
 
-  const switched = toolResult<{ model: string; switched: string }>(
-    await instance.call("swarm", { action: "model", model: selected }),
-  );
+  const switched = parseModel(await instance.call("swarm", { action: "model", model: selected }));
 
   assert.equal(switched.switched, "coordinator");
   assert.equal(switched.model, selected);
@@ -277,5 +253,11 @@ test("a coordinator fork reads the session file the host has when the fork is re
   const user = transcriptText(harness.sessionFor("w1"), "user");
   const inherited = user.indexOf("remember the plan");
   assert.ok(inherited >= 0, user.join("\n"));
-  assert.ok(inherited < user.indexOf("take it from here"), user.join("\n"));
+  assert.ok(
+    inherited <
+      user.indexOf(
+        `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: take it from here`,
+      ),
+    user.join("\n"),
+  );
 });

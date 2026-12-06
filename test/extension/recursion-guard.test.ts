@@ -83,7 +83,7 @@ test("a worker that loads its host's extensions never mounts pi-swarm", async (t
   log.length = 0;
 
   harness.respond([fauxAssistantMessage("acknowledged")]);
-  await harness.orchestrator.add("coordinator", {
+  await harness.actions.add("coordinator", {
     name: "w1",
     brief: "work",
     model: MODEL,

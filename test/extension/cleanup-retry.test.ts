@@ -10,7 +10,8 @@ import {
   createExtensionHarness,
   type ExtensionInstance,
   member,
-  toolResult,
+  type ParsedStatus,
+  parseStatus,
   writeRoster,
 } from "./fixture.ts";
 
@@ -24,7 +25,7 @@ interface WorkspaceRecordView {
 
 interface RosterRowView {
   name: string;
-  state: string;
+  status: string;
   sessionFile: string | null;
   workspaceRecord: WorkspaceRecordView | null;
 }
@@ -32,11 +33,6 @@ interface RosterRowView {
 interface RosterDocumentView {
   title: string | null;
   members: RosterRowView[];
-}
-
-interface StatusView {
-  killedCount: number;
-  members: { name: string; state: string }[];
 }
 
 /** Runs Git with an explicit working directory: never `process.cwd()`, and the stderr text on failure. */
@@ -78,8 +74,8 @@ const assertAbsent = async (target: string): Promise<void> => {
   await assert.rejects(stat(target), { code: "ENOENT" });
 };
 
-const status = async (instance: ExtensionInstance): Promise<StatusView> =>
-  toolResult<StatusView>(await instance.call("swarm", { action: "status" }));
+const status = async (instance: ExtensionInstance): Promise<ParsedStatus> =>
+  parseStatus(await instance.call("swarm", { action: "status" }));
 
 test("an open removes a killed member's pending managed workspace and clears only its flag", async (t) => {
   const harness = await createExtensionHarness();
@@ -118,7 +114,7 @@ test("an open removes a killed member's pending managed workspace and clears onl
 
   const after = await readRoster(harness.swarmDir);
   const w1 = row(after, "w1");
-  assert.equal(w1.state, "killed");
+  assert.equal(w1.status, "killed");
   assert.equal(w1.sessionFile, sessionFile);
   assert.deepEqual(w1, {
     ...row(before, "w1"),
@@ -178,7 +174,7 @@ test("a retry that cannot remove the workspace leaves it pending for the next op
   assert.ok((await stat(share.path)).isDirectory());
   assert.deepEqual(await worktrees(harness.repo), [share.path]);
   const pending = row(await readRoster(harness.swarmDir), "w1");
-  assert.equal(pending.state, "killed");
+  assert.equal(pending.status, "killed");
   assert.equal(pending.sessionFile, sessionFile);
   assert.deepEqual(pending, row(before, "w1"));
   // An open that threw would leave the swarm unbound, which an answering status and an active
@@ -198,7 +194,7 @@ test("a retry that cannot remove the workspace leaves it pending for the next op
   await assertAbsent(share.path);
   assert.deepEqual(await worktrees(harness.repo), []);
   const cleaned = row(await readRoster(harness.swarmDir), "w1");
-  assert.equal(cleaned.state, "killed");
+  assert.equal(cleaned.status, "killed");
   assert.equal(cleaned.sessionFile, sessionFile);
   assert.deepEqual(cleaned, {
     ...row(before, "w1"),
@@ -226,17 +222,15 @@ test("a retry never removes a workspace a member that is not killed still owns",
   assert.equal(await readFile(path.join(kept.path, "keep.txt"), "utf8"), "kept");
   assert.ok((await stat(kept.path)).isDirectory());
   const after = await readRoster(harness.swarmDir);
-  assert.equal(row(after, "w1").state, "stopped");
+  assert.equal(row(after, "w1").status, "stopped");
   assert.equal(row(after, "w1").workspaceRecord?.cleanupPending, true);
   assert.deepEqual(row(after, "w1"), row(before, "w1"));
   await assertAbsent(removed.path);
-  assert.equal(row(after, "w2").state, "killed");
+  assert.equal(row(after, "w2").status, "killed");
   assert.equal(row(after, "w2").workspaceRecord?.cleanupPending, false);
   assert.deepEqual(await worktrees(harness.repo), [kept.path]);
 
-  const view = toolResult<{ members: { name: string; state: string }[] }>(
-    await instance.call("read_board", { status: true }),
-  );
+  const view = parseStatus(await instance.call("read_board", { status: true }));
   assert.equal(view.members.find((entry) => entry.name === "w1")?.state, "stopped");
   assert.equal(
     view.members.some((entry) => entry.name === "w2"),

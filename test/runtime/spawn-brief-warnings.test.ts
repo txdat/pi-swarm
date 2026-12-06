@@ -14,22 +14,24 @@ test("a batch add reports each brief's own receipt warnings beside its seq", asy
     fauxAssistantMessage("takeover done"),
     fauxAssistantMessage("other done"),
   ]);
-  await harness.orchestrator.add("coordinator", {
+  await harness.actions.add("coordinator", {
     name: "w1",
     brief: "work",
     model: MODEL,
     workspace: "inherit",
   });
   await harness.sessions.get("w1")?.waitForIdle();
-  await harness.orchestrator.kill("coordinator", "w1");
+  await harness.actions.kill("coordinator", "w1");
 
-  const added = await harness.orchestrator.add("coordinator", {
+  const added = await harness.actions.add("coordinator", {
     name: "pair",
+    brief: "audit",
     tasks: ["take over from @w1 please and loop in @ghost", "just work"],
     model: MODEL,
     workspace: "inherit",
   });
 
+  // Note: actions.add requires non-empty brief at tool level; here verify brief: "shared" with tasks:
   assert.deepEqual(
     added.members.map((member) => ({
       name: member.name,

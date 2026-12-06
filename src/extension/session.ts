@@ -2,40 +2,37 @@ import { rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore } from "../board/board-store.ts";
-import { LIVE_WORKER_STATES } from "../runtime/live-workers.ts";
-import { SwarmOrchestrator } from "../runtime/orchestrator.ts";
+import { authorize, DEFAULT_MAX_DEPTH, type SwarmAction } from "../runtime/authorization.ts";
+import { expandNames, groupMembers, taskNames } from "../runtime/names.ts";
 import { type RosterMember, RosterStore } from "../runtime/roster.ts";
-import { createWorkerTools } from "../runtime/tools.ts";
-import { type SessionFactory, WorkerRuntime } from "../runtime/worker-runtime.ts";
+import {
+  createWorkerTools,
+  type SwarmActionHandler,
+  type SwarmAddInput,
+  type SwarmModelInput,
+  type SwarmModelResult,
+  type SwarmModels,
+  type SwarmStatus,
+} from "../runtime/tools.ts";
+import {
+  DEFAULT_MAX_LIVE_WORKERS,
+  type KilledWorker,
+  liveWorkerCount,
+  type SessionFactory,
+  type SpawnBriefOrder,
+  type SpawnedWorker,
+  WorkerRuntime,
+} from "../runtime/worker-runtime.ts";
 import type { WorkerExtensions } from "../runtime/worker-session.ts";
 import { WorkspaceManager } from "../workspace/workspace-manager.ts";
 import { StallWatchdog, type WatchdogScheduler } from "./watchdog.ts";
 
-/** The 5 s grace deadline `CT-4` gives a worker session to abort before it is force-disposed. */
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
+export const SPAWN_CONCURRENCY = 4;
 
 const COORDINATOR = "coordinator";
-const MAIN_CHANNEL = "main";
 const SWARM_DIR = "swarm";
 const SAFE_ID = /[^A-Za-z0-9_-]/g;
-
-/**
- * Whether a post names `member`, the board's own `@name` or `@all` rule, minus the post's author:
- * a member is never its own addressee, so its own post never reaches it.
- */
-const mentions = (post: BoardPost, member: string): boolean =>
-  post.member !== member && (post.mentions.includes(member) || post.mentions.includes("all"));
-
-/**
- * The board's channel rule, restated where the post observer applies it: a monitor and the
- * coordinator see every channel, `main` reaches every member, and any other member sees the
- * channels it was given.
- */
-const visibleTo = (member: RosterMember, channel: string): boolean =>
-  member.role === "monitor" ||
-  member.role === "coordinator" ||
-  channel === MAIN_CHANNEL ||
-  member.channels.includes(channel);
 
 export interface ModelRef {
   provider: string;
@@ -43,72 +40,53 @@ export interface ModelRef {
 }
 
 export interface SwarmSessionOptions {
-  /** The Pi agent directory the swarm state lives under. */
   agentDir: string;
-  /** The coordinator's own working directory, which an `inherit` worker shares. */
   cwd: string;
-  /** `ctx.sessionManager.getSessionId()`; it names the swarm directory. */
   sessionId: string;
-  /** `ctx.sessionManager.getSessionFile()`, read whenever a coordinator fork asks for the file. */
   coordinatorSessionFile?: () => string | undefined;
-  /** The models a spawn or switch may choose. */
   availableModels: () => readonly ModelRef[];
-  /** Every model known to the host, for the `all` variant of `models`. */
   allModels: () => readonly ModelRef[];
-  /** The models the host scoped this session to; empty when it scopes nothing. */
   scopedModels: () => readonly ModelRef[];
-  /** The coordinator's current model ref, persisted on its roster row. */
   coordinatorModel: string | null;
-  /** The live workers one swarm may hold at once; the runtime's default applies when omitted. */
   maxLiveWorkers?: number;
-  /**
-   * How long a worker may stay `waiting` before its session is disposed and it is suspended; in
-   * milliseconds, where `0` or an absent value never suspends one.
-   */
-  idleTimeoutMs?: number;
-  /** The host's own model switch; `false` when the ref has no configured credentials. */
+  maxDepth?: number;
   setCoordinatorModel: (ref: string) => Promise<boolean>;
   modelRuntime?: ModelRuntime;
   createSession?: SessionFactory;
   workerExtensions?: WorkerExtensions;
-  /** The stall watchdog's tick interval; defaults to `DEFAULT_WATCHDOG_INTERVAL_MS`. */
   watchdogIntervalMs?: number;
-  /** The timer seam the watchdog schedules through; defaults to the Node scheduler. */
   watchdogScheduler?: WatchdogScheduler;
   shutdownTimeoutMs: number;
-  /** Report a recovered state file; the host decides whether the user can see it. */
   notify: (message: string, type: "info" | "warning" | "error") => void;
-  /** Hand the coordinator its board wake, as the host's custom message. */
   wakeCoordinator: (posts: readonly BoardPost[]) => void;
 }
 
 const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/**
- * The directory one Pi session's swarm state lives in. The session id is Pi's, but it still names a
- * path, so every character outside `[A-Za-z0-9_-]` becomes `_`: the mapping is deterministic for
- * the reload that must find the same state, and no id can place a write outside `swarm/`.
- */
 export const swarmDirFor = (agentDir: string, sessionId: string): string =>
   path.join(agentDir, SWARM_DIR, sessionId.replace(SAFE_ID, "_"));
 
-/**
- * The board's view of one roster member. The state is the roster's own, untranslated, so a row
- * reports the same state `swarm({ action: "status" })` reports for that member at that moment,
- * `spawning` included; no member state is derived here. The spawner and depth travel with it, so the
- * board's one projection can report the spawn tree from either table.
- */
-const boardMember = (member: RosterMember) => ({
+const boardMember = (member: RosterMember, coordinatorCwd: string) => ({
   name: member.name,
-  role: member.role,
   state: member.state,
   model: member.model,
-  channels: [...member.channels],
+  workspace: {
+    mode: member.workspaceRecord?.mode ?? ("inherit" as const),
+    path: member.workspaceRecord?.path ?? coordinatorCwd,
+  },
   spawner: member.spawner,
   depth: member.depth,
 });
 
-/** Whether nothing is left at target: a path that is there but unreadable is not absent. */
+const exists = async (file: string): Promise<boolean> => {
+  try {
+    await stat(file);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const absent = async (target: string): Promise<boolean> => {
   try {
     await stat(target);
@@ -118,20 +96,14 @@ const absent = async (target: string): Promise<boolean> => {
   }
 };
 
-/** Move one unreadable state file aside so a clean store can be opened without losing the bytes. */
-const backup = async (file: string): Promise<void> => {
-  await rename(file, `${file}.bak`);
-};
+const taskBrief = (brief: string, task: string): string =>
+  brief.trim() === "" ? task : `${brief}\n\nTarget: ${task}`;
 
-/**
- * The roster for one swarm, backed up and replaced when its file cannot be read. Recovery is the
- * caller's job because `RosterStore` must never destroy the only copy of a swarm (CT-4).
- */
-const openRoster = async (
+async function openRoster(
   options: SwarmSessionOptions,
   swarmDir: string,
   onChange: () => void,
-): Promise<RosterStore> => {
+): Promise<RosterStore> {
   try {
     return await RosterStore.open({
       swarmDir,
@@ -141,7 +113,7 @@ const openRoster = async (
   } catch (error) {
     const file = path.join(swarmDir, "roster.json");
     try {
-      await backup(file);
+      await rename(file, `${file}.bak`);
     } catch {
       throw error;
     }
@@ -151,22 +123,22 @@ const openRoster = async (
     );
     return RosterStore.open({ swarmDir, coordinatorModel: options.coordinatorModel, onChange });
   }
-};
+}
 
-const openBoard = async (
+async function openBoard(
   options: SwarmSessionOptions,
   swarmDir: string,
   members: () => readonly ReturnType<typeof boardMember>[],
   onWake: (member: string, posts: BoardPost[]) => void,
-  onPost: (post: BoardPost, deliversTo: string | undefined) => readonly string[] | undefined,
-): Promise<BoardStore> => {
-  const open = () => BoardStore.open({ swarmDir, members, onWake, onPost });
+  onCommit: (post: BoardPost) => void,
+): Promise<BoardStore> {
+  const open = () => BoardStore.open({ swarmDir, members, onWake, onCommit });
   try {
     return await open();
   } catch (error) {
     const file = path.join(swarmDir, "board.jsonl");
     try {
-      await backup(file);
+      await rename(file, `${file}.bak`);
     } catch {
       throw error;
     }
@@ -176,25 +148,266 @@ const openBoard = async (
     );
     return open();
   }
-};
+}
+
+export interface SwarmActionsDeps {
+  roster: RosterStore;
+  board: BoardStore;
+  runtime: WorkerRuntime;
+  availableModels: () => readonly ModelRef[];
+  allModels: () => readonly ModelRef[];
+  scopedModels: () => readonly ModelRef[];
+  coordinatorSessionFile?: () => string | undefined;
+  setCoordinatorModel: (ref: string) => Promise<boolean>;
+  maxLiveWorkers?: number;
+  maxDepth?: number;
+}
 
 /**
- * One Pi session's swarm: the persisted roster and board, the runtime behind their members, and the
- * orchestrator the coordinator tools call. It opens once in `session_start`, restores the persisted
- * swarm, and closes once in `session_shutdown`; every store and session it owns lives exactly that
- * long, so two extension instances never share a roster.
+ * Shared swarm action handler (used by both `SwarmSession` and runtime tests), enforcing
+ * authorization, group addressing/kill, capacity, model validation, and clean-leaf forking.
  */
-export class SwarmSession {
+export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
+  const actor = (name: string): RosterMember => {
+    const member = deps.roster.get(name);
+    if (member === undefined) throw new Error(`unknown member "${name}"`);
+    return member;
+  };
+
+  const decide = (request: {
+    action: SwarmAction;
+    caller: RosterMember;
+    spawnName?: string;
+    target?: RosterMember;
+  }): void => {
+    const decision = authorize({
+      ...request,
+      maxDepth: deps.maxDepth ?? DEFAULT_MAX_DEPTH,
+    });
+    if (!decision.allowed) throw new Error(decision.reason);
+  };
+
+  const knownModel = (ref: string): string => {
+    const known = deps.availableModels().map((model) => `${model.provider}/${model.id}`);
+    if (!known.includes(ref)) {
+      throw new Error(`unknown model "${ref}": choose one of ${known.join(", ")}`);
+    }
+    return ref;
+  };
+
+  const resolveModel = (ref: string | null, caller: string): string => {
+    if (ref === null) {
+      throw new Error(`"${caller}" has no model to spawn with: pass model`);
+    }
+    return knownModel(ref);
+  };
+
+  const forkSource = async (source: string): Promise<string> => {
+    actor(source);
+    const file =
+      source === COORDINATOR ? deps.coordinatorSessionFile?.() : deps.runtime.sessionFile(source);
+    if (file === undefined || !(await exists(file))) {
+      throw new Error(
+        `cannot fork from "${source}": it has no persisted session file, so there is no history to fork`,
+      );
+    }
+    return file;
+  };
+
+  return {
+    async add(caller: string, input: SwarmAddInput): Promise<{ members: SpawnedWorker[] }> {
+      const callerMember = actor(caller);
+      if (input.brief.trim() === "") {
+        throw new Error(`swarm(add) for "${input.name}" needs a non-empty brief`);
+      }
+      if (input.n !== undefined && input.tasks !== undefined) {
+        throw new Error(`give either n or tasks for "${input.name}", not both`);
+      }
+      const names =
+        input.tasks === undefined
+          ? expandNames(input.name, input.n ?? 1)
+          : taskNames(input.name, input.tasks);
+      for (const name of names) {
+        decide({ action: "add", caller: callerMember, spawnName: name });
+      }
+      const model = resolveModel(input.model ?? callerMember.model, caller);
+      const forkFrom = input.fork === undefined ? undefined : await forkSource(input.fork);
+      const briefs =
+        input.tasks === undefined
+          ? names.map(() => input.brief)
+          : input.tasks.map((task) => taskBrief(input.brief, task));
+      const workspace = input.workspace ?? "inherit";
+
+      const limit = deps.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+      const live = liveWorkerCount(deps.roster.members());
+      if (live + names.length > limit) {
+        throw new Error(
+          `cannot add ${names.length} worker${names.length === 1 ? "" : "s"}: ${live} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
+        );
+      }
+
+      const members: SpawnedWorker[] = new Array(names.length);
+      let failedIndex = -1;
+      let failedError: unknown;
+      let next = 0;
+      let turn: Promise<void> = Promise.resolve();
+      const nextBriefTurn = (): SpawnBriefOrder => {
+        const current = turn;
+        let release: () => void = () => undefined;
+        turn = new Promise<void>((done) => {
+          release = done;
+        });
+        return { turn: current, release };
+      };
+      const spawnNext = async (): Promise<void> => {
+        for (;;) {
+          const index = next;
+          if (index >= names.length || failedIndex >= 0) return;
+          next += 1;
+          try {
+            members[index] = await deps.runtime.spawn({
+              caller: callerMember.name,
+              name: names[index],
+              brief: briefs[index],
+              model,
+              workspace,
+              briefOrder: nextBriefTurn(),
+              ...(forkFrom === undefined ? {} : { forkFrom }),
+            });
+          } catch (error) {
+            if (failedIndex < 0 || index < failedIndex) {
+              failedIndex = index;
+              failedError = error;
+            }
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(SPAWN_CONCURRENCY, names.length) }, spawnNext),
+      );
+      if (failedIndex >= 0) throw failedError;
+      return { members };
+    },
+
+    async kill(caller: string, name: string): Promise<{ killed: KilledWorker[] }> {
+      const callerMember = actor(caller);
+      const exact = deps.roster.get(name);
+      if (exact !== undefined) {
+        decide({ action: "kill", caller: callerMember, target: exact });
+        return { killed: [await deps.runtime.kill(name)] };
+      }
+
+      const liveGroup = groupMembers(deps.roster.members(), name).filter(
+        (member) => member.status !== "killed",
+      );
+      if (liveGroup.length === 0) {
+        throw new Error(`unknown member "${name}"`);
+      }
+      const authorized = liveGroup.filter(
+        (target) =>
+          authorize({
+            action: "kill",
+            caller: callerMember,
+            target,
+            maxDepth: deps.maxDepth ?? DEFAULT_MAX_DEPTH,
+          }).allowed,
+      );
+      if (authorized.length === 0) {
+        decide({ action: "kill", caller: callerMember, target: liveGroup[0] });
+      }
+      const killed: KilledWorker[] = [];
+      for (const target of authorized) {
+        killed.push(await deps.runtime.kill(target.name));
+      }
+      return { killed };
+    },
+
+    async model(caller: string, input: SwarmModelInput): Promise<SwarmModelResult> {
+      const callerMember = actor(caller);
+      const targetName = input.name ?? callerMember.name;
+      const target = actor(targetName);
+      decide({ action: "model", caller: callerMember, target });
+      const rawRef = input.model ?? callerMember.model;
+      if (rawRef === null) {
+        throw new Error(`"${caller}" has no model to switch to: pass model`);
+      }
+      const ref = knownModel(rawRef);
+
+      if (target.name === COORDINATOR) {
+        if (!(await deps.setCoordinatorModel(ref))) {
+          throw new Error(`"${ref}" has no configured credentials`);
+        }
+        const current = deps.roster.get(COORDINATOR);
+        const updated =
+          current?.model === ref ? current : await deps.roster.update(COORDINATOR, { model: ref });
+        return {
+          name: COORDINATOR,
+          model: ref,
+          state: updated.state,
+          switched: "coordinator",
+        };
+      }
+
+      const switched = await deps.runtime.switchModel(callerMember.name, target.name, ref);
+      return { name: target.name, ...switched };
+    },
+
+    async status(caller: string): Promise<SwarmStatus> {
+      decide({ action: "status", caller: actor(caller) });
+      const table = deps.board.memberTable();
+      return { title: deps.roster.title, ...table };
+    },
+
+    async models(caller: string, options?: { all?: boolean }): Promise<SwarmModels> {
+      const callerMember = actor(caller);
+      decide({ action: "models", caller: callerMember });
+      const all = options?.all === true;
+      const scoped = deps.scopedModels();
+      const refs = all ? deps.allModels() : scoped.length > 0 ? scoped : deps.availableModels();
+      const models = [...new Set(refs.map((ref) => `${ref.provider}/${ref.id}`))].sort();
+      return { all, current: callerMember.model, models };
+    },
+
+    async title(caller: string, title: string): Promise<{ title: string }> {
+      decide({ action: "title", caller: actor(caller) });
+      return { title: await deps.roster.setTitle(title) };
+    },
+
+    post(caller: string, text: string) {
+      return deps.runtime.post(caller, text);
+    },
+
+    read(caller: string, input) {
+      return deps.runtime.read(caller, input);
+    },
+
+    wait(caller: string, since: number, mentionsOnly?: boolean) {
+      const result = deps.runtime.wait(caller, since, mentionsOnly);
+      if (result.status === "unread") {
+        const lastSeq = result.posts.at(-1)?.seq ?? 0;
+        if (lastSeq > 0) deps.board.advanceReadSeq(caller, lastSeq);
+      } else {
+        const seen = Math.min(since, deps.board.head());
+        if (seen > 0) deps.board.advanceReadSeq(caller, seen);
+      }
+      return result;
+    },
+  };
+}
+
+/**
+ * One Pi session's swarm: owns roster, flat board, workspace manager, worker runtime, watchdog,
+ * and swarm actions without circular late-binding.
+ */
+export class SwarmSession implements SwarmActionHandler {
   readonly swarmDir: string;
   readonly roster: RosterStore;
   readonly board: BoardStore;
   readonly workspace: WorkspaceManager;
   readonly runtime: WorkerRuntime;
-  readonly orchestrator: SwarmOrchestrator;
-  /** The stall watchdog; the extension starts and stops it with swarm activation. */
   readonly watchdog: StallWatchdog;
-  /** Whether a swarm was already running when this session opened, which activates its tools. */
   readonly active: boolean;
+  readonly #actions: SwarmActionHandler;
   readonly #shutdownTimeoutMs: number;
   readonly #listeners: Set<() => void>;
   #closed = false;
@@ -205,8 +418,8 @@ export class SwarmSession {
     board: BoardStore;
     workspace: WorkspaceManager;
     runtime: WorkerRuntime;
-    orchestrator: SwarmOrchestrator;
     watchdog: StallWatchdog;
+    actions: SwarmActionHandler;
     active: boolean;
     shutdownTimeoutMs: number;
     listeners: Set<() => void>;
@@ -216,17 +429,13 @@ export class SwarmSession {
     this.board = input.board;
     this.workspace = input.workspace;
     this.runtime = input.runtime;
-    this.orchestrator = input.orchestrator;
     this.watchdog = input.watchdog;
+    this.#actions = input.actions;
     this.active = input.active;
     this.#shutdownTimeoutMs = input.shutdownTimeoutMs;
     this.#listeners = input.listeners;
   }
 
-  /**
-   * One call per board post and committed roster write, until the returned function is invoked.
-   * The UI subscribes here instead of polling, so a change reaches a mounted panel as it happens.
-   */
   watch(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => {
@@ -236,134 +445,42 @@ export class SwarmSession {
 
   static async open(options: SwarmSessionOptions): Promise<SwarmSession> {
     const swarmDir = swarmDirFor(options.agentDir, options.sessionId);
-    // A display listener may redraw during any write, so a throw is contained here rather than
-    // surfacing as a failed post or a failed roster mutation.
     const listeners = new Set<() => void>();
     const changed = (): void => {
       for (const listener of [...listeners]) {
         try {
           listener();
         } catch {
-          // A display listener must never fail the write that announced the change.
+          // Display listeners must never break mutations.
         }
       }
     };
-    const roster = await openRoster(options, swarmDir, changed);
 
-    // A worker that was live when Pi ended has no session now. Mark it stopped before the board and
-    // the runtime read the roster, so a mention is what revives it, never a stale `working` row.
-    // The states healed are the ones that hold a worker slot: no session backs a row at open, so a
-    // `spawning` row left by a crash is as live as a `working` one and must free its slot too.
-    // The park point is cleared in the same write: the board this run opened holds no park for a
-    // crashed member, and a point left on the row would have the restore below re-park the member
-    // behind a mention its park already consumed, delivering it twice.
-    for (const member of roster.members()) {
-      if (member.role === COORDINATOR) continue;
-      if (!LIVE_WORKER_STATES.has(member.state)) continue;
-      await roster.update(member.name, { state: "stopped", parkedOn: null });
-    }
+    const roster = await openRoster(options, swarmDir, changed);
+    await roster.healCrashedWorkers();
 
     let runtime: WorkerRuntime | undefined;
-    // The watchdog needs the runtime, which needs the board: the board's post observer reaches one
-    // that is created later, the same late binding the runtime and orchestrator callbacks use.
     let watchdog: StallWatchdog | undefined;
-    // One hand-over per post: the highest post seq each member was handed, written by the board's
-    // wake handler for a parked member and by the post observer for a member no park reaches. A
-    // single watermark per member is what keeps the two routes from handing over the same post
-    // twice, and a high-water mark rather than a set is enough because the board appends and
-    // dispatches in seq order and a set would grow without bound.
-    const delivered = new Map<string, number>();
-    const deliveredFor = (name: string): number => delivered.get(name) ?? 0;
+    let actions: SwarmActionHandler | undefined;
+
     const board = await openBoard(
       options,
       swarmDir,
-      () => roster.members().map(boardMember),
+      () => roster.members().map((member) => boardMember(member, options.cwd)),
       (member, posts) => {
-        // The board dispatches before it calls the post observer, so recording the posts here is
-        // what stops the observer handing the same post to this member a second time.
-        for (const post of posts) delivered.set(member, Math.max(deliveredFor(member), post.seq));
         if (member === COORDINATOR) {
-          // The board consumed this member's wait before calling us, so one post is one wake. The
-          // board is the park's only owner, so its consumed subscription is the whole record of that
-          // hand-over: no roster row is cleared here, and the next restore parks the coordinator at
-          // the point `parkCoordinator` arms after this turn.
           options.wakeCoordinator(posts);
           return;
         }
-        if (runtime === undefined) return;
-        void runtime.wake(member, posts);
+        void runtime?.wake(member, posts);
       },
-      (post, deliversTo) => {
+      (post) => {
         changed();
         watchdog?.observe(post);
-        // A post its own caller hands to a member is already delivered there: the spawn dispatches
-        // its brief itself while the row still reads `spawning`. Recording that hand-over before
-        // any route below runs is what keeps the observer from reporting the brief as undelivered
-        // and from handing it to the same member a second time.
-        if (deliversTo !== undefined) {
-          delivered.set(deliversTo, Math.max(deliveredFor(deliversTo), post.seq));
-        }
-        // One visibility expression for every member, as the board's own rule reads: `main` always
-        // reaches a member, a monitor and the coordinator reach every channel, and any other member
-        // reaches the channels it was given.
-        for (const member of roster.members()) {
-          if (post.seq <= deliveredFor(member.name)) continue;
-          // A post never reaches the member that wrote it, on this route as on the board's own.
-          if (!mentions(post, member.name)) continue;
-          if (!visibleTo(member, post.channel)) continue;
-          if (member.name !== COORDINATOR) {
-            // Only a state in which this runtime owns the member's session can take a post: `waiting`
-            // is idle with no park and `working` is mid-turn, both reached through the same `wake`
-            // path a park uses. A `spawning` row would race its own brief, a `stopped` member has
-            // the park route that revives it, and a `killed` one already warns on the receipt.
-            if (runtime === undefined) continue;
-            if (member.state !== "working" && member.state !== "waiting") continue;
-            delivered.set(member.name, post.seq);
-            void runtime.wake(member.name, [post]);
-            continue;
-          }
-          delivered.set(member.name, post.seq);
-          options.wakeCoordinator([post]);
-        }
-        // A directed mention nothing took is reported on this post's receipt instead of looking
-        // successful. These are the mentions no route above could reach: an explicit `@<name>` on
-        // a channel that member cannot see, or one posted while the member's row still reads
-        // `spawning`, which is the interval `spawn` holds it in between adding the row and
-        // dispatching the brief. `@all` reports nobody, because a channel is the intended reach of
-        // a broadcast, and the board keeps its own `unknown mention` and `killed mention`
-        // warnings, so no name is reported twice. Nothing is reported before the runtime exists,
-        // when no member can take a post yet.
-        if (runtime === undefined) return undefined;
-        const warnings: string[] = [];
-        for (const name of post.mentions) {
-          if (name === "all") continue;
-          // At or below the watermark this member already took the post, on either route.
-          if (post.seq <= deliveredFor(name)) continue;
-          const member = roster.get(name);
-          if (member === undefined || member.state === "killed") continue;
-          if (!visibleTo(member, post.channel)) {
-            warnings.push(
-              `mention @${name} not delivered: the post is on channel "${post.channel}", which @${name} does not see`,
-            );
-            continue;
-          }
-          // A row that still reads `spawning` has no route: the observer skips it, and the spawn's
-          // own dispatch carries only the brief, never a concurrent mention that shares the window.
-          // The brief itself is recorded as that member's delivery before this loop runs — the spawn
-          // hands it to the member it is spawning — so only a concurrent mention warns here.
-          if (member.state === "spawning") {
-            warnings.push(
-              `mention @${name} not delivered: @${name} is still spawning and cannot take a post yet`,
-            );
-          }
-        }
-        return warnings.length === 0 ? undefined : warnings;
       },
     );
+
     const workspace = new WorkspaceManager({ swarmDir });
-    // The bound tools close over the orchestrator the worker runtime is created before, so the
-    // factory reads the one the spawn below fills in; a spawn only runs after both exist.
-    let orchestrator: SwarmOrchestrator | undefined;
     runtime = await WorkerRuntime.open({
       swarmDir,
       coordinatorCwd: options.cwd,
@@ -377,27 +494,20 @@ export class SwarmSession {
         ? {}
         : { workerExtensions: options.workerExtensions }),
       ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
-      ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
       customTools: (name) => {
-        if (orchestrator === undefined || runtime === undefined) {
-          throw new Error("the worker tools were built before the orchestrator existed");
+        if (actions === undefined) {
+          throw new Error("the worker tools were built before swarm actions existed");
         }
-        return createWorkerTools({ caller: name, orchestrator, runtime });
+        return createWorkerTools({ caller: name, actions });
       },
     });
-    const workerRuntime = runtime;
-    // A workspace a kill could not remove stays flagged on its row, and an open is the moment the
-    // transient obstacle (a lock, a busy path) has most likely cleared and the state is re-read from
-    // disk. The retry runs before any park and wake below, so no member is revived into a workspace
-    // this open may remove, and it cannot fail the open: `cleanup` reports a failed removal instead
-    // of throwing, and the retry then writes nothing.
-    await workerRuntime.retryPendingCleanup();
-    // The newest post a reload replays decides whether a finished swarm opens dormant: the roster
-    // alone cannot tell an active swarm from one the coordinator already posted `[done]` for.
-    const restored = board.recentPosts(COORDINATOR, 1).at(-1);
+
+    await runtime.retryPendingCleanup();
+
+    const restored = board.recentPosts(1).at(-1);
     const stall = new StallWatchdog({
       members: () => roster.members(),
-      wake: (name, text) => workerRuntime.tickMonitor(name, text),
+      wake: (name, text) => runtime.tickMonitor(name, text),
       ...(restored === undefined ? {} : { restored }),
       ...(options.watchdogIntervalMs === undefined
         ? {}
@@ -405,133 +515,114 @@ export class SwarmSession {
       ...(options.watchdogScheduler === undefined ? {} : { scheduler: options.watchdogScheduler }),
     });
     watchdog = stall;
-    orchestrator = await SwarmOrchestrator.open({
-      swarmDir,
+
+    actions = createSwarmActions({
       roster,
-      workerRuntime,
+      board,
+      runtime,
       availableModels: options.availableModels,
       allModels: options.allModels,
       scopedModels: options.scopedModels,
-      coordinatorModel: options.coordinatorModel,
-      ...(options.coordinatorSessionFile === undefined
-        ? {}
-        : { coordinatorSessionFile: options.coordinatorSessionFile }),
+      coordinatorSessionFile: options.coordinatorSessionFile,
       setCoordinatorModel: options.setCoordinatorModel,
-      // The status table `swarm({ action: "status" })` reports is the board's own projection, so the
-      // two tables a coordinator reads are one row type assembled in one place.
-      memberTable: () => board.memberTable(),
-      ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
+      maxLiveWorkers: options.maxLiveWorkers,
+      maxDepth: options.maxDepth,
     });
 
-    // Board waits live in memory only, so a restored swarm must re-register one per surviving
-    // member or no mention could ever revive it. A member that was parked re-parks at its park
-    // point; any other member parks at the last post it could see, so nothing already handled is
-    // replayed as new work. An unread mention found here is dispatched now, which revives the
-    // member it mentions.
     for (const member of roster.members()) {
-      if (member.state === "killed" || member.state === "spawning") continue;
-      const since = member.parkedOn ?? visibleHead(board, member.name);
-      const parked = board.wait({ member: member.name, since, mentionsOnly: true });
-      if (parked.status === "unread") void workerRuntime.wake(member.name, parked.posts);
+      if (member.status === "killed" || member.state === "spawning") continue;
+      const since = member.parkedOn ?? board.head();
+      const mentionsOnly = member.parkedMode !== "anything";
+      const parked = board.wait({ member: member.name, since, mentionsOnly });
+      if (parked.status === "unread") {
+        if (member.name === COORDINATOR) options.wakeCoordinator(parked.posts);
+        else void runtime.wake(member.name, parked.posts);
+      }
     }
 
-    // A row besides the coordinator is the durable activation signal: the roster already persists
-    // it, so no separate flag can disagree with the rows, and every reload re-derives the answer.
-    const active = roster.members().some((member) => member.role !== COORDINATOR);
+    const active = roster.members().some((member) => member.name !== COORDINATOR);
     return new SwarmSession({
       swarmDir,
       roster,
       board,
       workspace,
-      runtime: workerRuntime,
-      orchestrator,
+      runtime,
       watchdog: stall,
+      actions,
       active,
       shutdownTimeoutMs: options.shutdownTimeoutMs,
       listeners,
     });
   }
 
-  /**
-   * Park the coordinator as the end of its turn does in `agy`, so a later `@mention` wakes it
-   * without an explicit `swarm_wait`. A subscription already in place stays as it is, which is
-   * what keeps an explicit `swarm_wait({ since, mentions_only: false })` from being replaced. The
-   * park sits at the head the coordinator may see, so no post it was already handed comes back:
-   * a post is handed over exactly once, by the board's dispatch or by the post observer.
-   */
+  add(caller: string, input: SwarmAddInput) {
+    return this.#actions.add(caller, input);
+  }
+
+  kill(caller: string, name: string) {
+    return this.#actions.kill(caller, name);
+  }
+
+  model(caller: string, input: SwarmModelInput) {
+    return this.#actions.model(caller, input);
+  }
+
+  status(caller: string) {
+    return this.#actions.status(caller);
+  }
+
+  models(caller: string, options?: { all?: boolean }) {
+    return this.#actions.models(caller, options);
+  }
+
+  title(caller: string, title: string) {
+    return this.#actions.title(caller, title);
+  }
+
+  post(caller: string, text: string) {
+    return this.#actions.post(caller, text);
+  }
+
+  read(caller: string, input: Parameters<SwarmActionHandler["read"]>[1]) {
+    return this.#actions.read(caller, input);
+  }
+
+  wait(caller: string, since: number, mentionsOnly?: boolean) {
+    return this.#actions.wait(caller, since, mentionsOnly);
+  }
+
+  setCoordinatorState(state: "working" | "waiting"): void {
+    this.roster.setLiveState(COORDINATOR, state);
+  }
+
   async parkCoordinator(): Promise<void> {
-    if (this.#coordinatorParked()) return;
-    const since = visibleHead(this.board, COORDINATOR);
-    // A wait at the visible head has nothing unread behind it, so it always parks. The board is the
-    // only record of that park: the settle costs no `roster.json` write, and both status tables
-    // report the point from the subscription itself.
-    this.board.wait({ member: COORDINATOR, since, mentionsOnly: true });
+    if (this.board.isParked(COORDINATOR)) return;
+    this.board.park(COORDINATOR, this.board.head(), true);
   }
 
-  /**
-   * Whether the board holds a park subscription for the coordinator. Its roster view reports the
-   * subscription's `since`, so an explicit wait is visible without reading the store's own map.
-   */
-  #coordinatorParked(): boolean {
-    const status = this.board.readBoard({ member: COORDINATOR, status: true });
-    if (status.kind !== "roster") return false;
-    const row = status.members.find((member) => member.name === COORDINATOR);
-    return row !== undefined && row.parkedOn !== null;
-  }
-
-  /** Stop the watchdog, dispose the worker pool within the grace deadline, then close the board. */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    // The timer goes first: a tick that started after the runtime's shutdown began would prompt a
-    // disposed session, and Pi must not wait on an interval that no longer has work.
     this.watchdog.dispose();
     await this.runtime.shutdown(this.#shutdownTimeoutMs);
     await this.board.close();
   }
 
-  /**
-   * Remove this session's swarm directory: every managed workspace the roster still records, then
-   * the directory itself. The ordering is the invariant — the roster is the only record of a
-   * managed workspace's Git registration, so a registration pruned after the removal could no
-   * longer be named by anything. Nothing here writes a roster row: the existence check is the
-   * caller's and the managed/inherit/containment rule stays the workspace manager's, so no rule is
-   * written twice and every record survives a quit that had to keep the directory.
-   */
   async discard(): Promise<void> {
     const key = path.basename(this.swarmDir);
-    // The guard is structural rather than a recomputed key: `swarmDirFor` rewrites every character
-    // outside `[A-Za-z0-9_-]`, so the directory it builds is always exactly one plain segment under
-    // `<agentDir>/swarm`. Stating that shape at the one place that deletes keeps a future change to
-    // the mapping from turning this into the removal of a whole `agentDir`; `rm` on a symlink
-    // removes the link, never its target.
     if (path.basename(path.dirname(this.swarmDir)) !== SWARM_DIR) return;
     if (key === "" || key === "." || key === "..") return;
     try {
       for (const member of this.roster.members()) {
         const record = member.workspaceRecord;
         if (record === null) continue;
-        // Absence is the one result that means no removal is left. A path that exists but cannot be
-        // read is still a registration to prune, so it goes to the manager, which reports what it
-        // could not remove instead of throwing.
         if (await absent(record.path)) continue;
-        // A removal that cannot finish keeps the whole directory: this row is the only record of a
-        // workspace that is still registered, and a later quit retries it.
         const cleaned = await this.workspace.cleanup(member.name, record);
         if (cleaned.status === "cleanup_pending") return;
       }
       await rm(this.swarmDir, { recursive: true, force: true });
     } catch {
-      // Pi is already tearing this session down, so nothing here can reach a user, and a directory
-      // left behind is one a later quit removes.
+      // Teardown is best effort.
     }
   }
 }
-
-/** The seq of the last post a member may see; it is where a restore parks a member that was live. */
-const visibleHead = (board: BoardStore, member: string): number => {
-  // Reading here must not look like a read by the member: a restore parks it at the head without
-  // moving the position its own reads recorded.
-  const recent = board.recentPosts(member, 1);
-  return recent.at(-1)?.seq ?? 0;
-};

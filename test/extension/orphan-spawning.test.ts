@@ -8,13 +8,13 @@ import {
   createExtensionHarness,
   type ExtensionInstance,
   member,
-  toolResult,
+  parseStatus,
   writeRoster,
 } from "./fixture.ts";
 
 interface RosterRow {
   name: string;
-  state: string;
+  status: string;
 }
 
 interface StatusRow {
@@ -30,14 +30,11 @@ const rosterRows = async (swarmDir: string): Promise<RosterRow[]> => {
   return document.members;
 };
 
-const rosterState = async (swarmDir: string, name: string): Promise<string | undefined> =>
-  (await rosterRows(swarmDir)).find((row) => row.name === name)?.state;
+const rosterStatus = async (swarmDir: string, name: string): Promise<string | undefined> =>
+  (await rosterRows(swarmDir)).find((row) => row.name === name)?.status;
 
-/** One member's row as `read_board({ status: true })` reports it, with its live board park. */
 const statusRow = async (instance: ExtensionInstance, name: string): Promise<StatusRow> => {
-  const view = toolResult<{ kind: "roster"; members: StatusRow[] }>(
-    await instance.call("read_board", { status: true }),
-  );
+  const view = parseStatus(await instance.call("read_board", { status: true }));
   const row = view.members.find((entry) => entry.name === name);
   if (row === undefined) throw new Error(`no board status row for "${name}"`);
   return row;
@@ -46,8 +43,6 @@ const statusRow = async (instance: ExtensionInstance, name: string): Promise<Sta
 test("a crash-orphaned spawning row is healed to stopped when the swarm opens", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
-  // The row a crash leaves behind: `RosterStore.add` writes `spawning` with no session file, and a
-  // spawn's single `working` update is exactly what a crash before it loses.
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
     member("w1", { state: "spawning", sessionFile: null }),
@@ -56,19 +51,12 @@ test("a crash-orphaned spawning row is healed to stopped when the swarm opens", 
 
   const instance = await harness.start();
 
-  assert.equal(await rosterState(harness.swarmDir, "w1"), "stopped");
-  // Every other row keeps the treatment it had: a killed row is neither healed nor re-parked.
-  assert.equal(await rosterState(harness.swarmDir, "w2"), "killed");
+  assert.equal(await rosterStatus(harness.swarmDir, "w1"), "stopped");
+  assert.equal(await rosterStatus(harness.swarmDir, "w2"), "killed");
   const healed = await statusRow(instance, "w1");
   assert.equal(healed.state, "stopped");
-  // A `stopped` row re-registers its board park at the head it may see, which is the route a
-  // mention revives it through; a row left `spawning` was skipped, so no mention could reach it.
   assert.equal(healed.parkedOn, 0);
-  // The killed row keeps its own treatment: it stays out of the board's live table, and no park is
-  // re-registered for it.
-  const view = toolResult<{ killedCount: number; members: { name: string }[] }>(
-    await instance.call("read_board", { status: true }),
-  );
+  const view = parseStatus(await instance.call("read_board", { status: true }));
   assert.equal(view.killedCount, 1);
   assert.deepEqual(
     view.members.map((row) => row.name),
@@ -85,8 +73,6 @@ test("a healed spawning row frees the worker slot it held before the crash", asy
     member("w1", { state: "spawning", sessionFile: null }),
   ]);
 
-  // One slot: the orphan row alone saturates it, so the spawn below only succeeds once the row no
-  // longer counts as live.
   const instance = await harness.start({ maxLiveWorkers: 1 });
   const added = await instance.call("swarm", {
     action: "add",
@@ -99,11 +85,11 @@ test("a healed spawning row frees the worker slot it held before the crash", asy
   assert.equal(harness.sessionsFor("w2").length, 1);
   assert.equal(harness.sessionsFor("w1").length, 0);
   assert.deepEqual(
-    (await rosterRows(harness.swarmDir)).map((row) => [row.name, row.state]),
+    (await rosterRows(harness.swarmDir)).map((row) => [row.name, row.status]),
     [
-      ["coordinator", "working"],
+      ["coordinator", "active"],
       ["w1", "stopped"],
-      ["w2", "working"],
+      ["w2", "active"],
     ],
   );
 });

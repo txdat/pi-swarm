@@ -1,13 +1,67 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
-import type { BoardPost, ReadBoardResult, WaitResult } from "../board/board-store.ts";
-import type { SwarmOrchestrator } from "./orchestrator.ts";
-import type { WorkerRuntime } from "./worker-runtime.ts";
+import type {
+  BoardPost,
+  MemberTable,
+  PostReceipt,
+  ReadBoardInput,
+  RosterRow,
+  WaitResult,
+} from "../board/board-store.ts";
+import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
+import type { RosterState } from "./roster.ts";
+import type { KilledWorker, SpawnedWorker } from "./worker-runtime.ts";
+
+export interface SwarmAddInput {
+  name: string;
+  brief: string;
+  model?: string;
+  workspace?: WorkspaceMode;
+  n?: number;
+  tasks?: readonly string[];
+  fork?: string;
+}
+
+export interface SwarmModelInput {
+  name?: string;
+  model?: string;
+}
+
+export interface SwarmModelResult {
+  name: string;
+  model: string;
+  state: RosterState;
+  switched: "coordinator" | "self" | "waiting" | "stopped";
+}
+
+export interface SwarmStatus extends MemberTable {
+  title: string | null;
+}
+
+export interface SwarmModels {
+  all: boolean;
+  current: string | null;
+  models: string[];
+}
+
+export interface SwarmActionHandler {
+  add(caller: string, input: SwarmAddInput): Promise<{ members: SpawnedWorker[] }>;
+  kill(caller: string, name: string): Promise<{ killed: KilledWorker[] }>;
+  model(caller: string, input: SwarmModelInput): Promise<SwarmModelResult>;
+  status(caller: string): Promise<SwarmStatus>;
+  models(caller: string, options?: { all?: boolean }): Promise<SwarmModels>;
+  title(caller: string, title: string): Promise<{ title: string }>;
+  post(caller: string, text: string): Promise<PostReceipt>;
+  read(
+    caller: string,
+    input: Omit<ReadBoardInput, "member" | "status">,
+  ): { kind: "posts"; head: number; posts: BoardPost[] };
+  wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult;
+}
 
 export interface WorkerToolBinding {
   caller: string;
-  orchestrator: SwarmOrchestrator;
-  runtime: WorkerRuntime;
+  actions: SwarmActionHandler;
 }
 
 const swarmParameters = Type.Object({
@@ -26,8 +80,6 @@ const swarmParameters = Type.Object({
     Type.Union([Type.Literal("inherit"), Type.Literal("share"), Type.Literal("branch")]),
   ),
   fork: Type.Optional(Type.String()),
-  channels: Type.Optional(Type.Array(Type.String())),
-  role: Type.Optional(Type.Union([Type.Literal("worker"), Type.Literal("monitor")])),
   n: Type.Optional(Type.Number()),
   tasks: Type.Optional(Type.Array(Type.String())),
   title: Type.Optional(Type.String()),
@@ -36,14 +88,12 @@ const swarmParameters = Type.Object({
 
 const postParameters = Type.Object({
   text: Type.String(),
-  channel: Type.Optional(Type.String()),
 });
 
 const readParameters = Type.Object({
   since: Type.Optional(Type.Number()),
   limit: Type.Optional(Type.Number()),
   seqs: Type.Optional(Type.Array(Type.Number())),
-  channel: Type.Optional(Type.String()),
   status: Type.Optional(Type.Boolean()),
 });
 
@@ -52,92 +102,120 @@ const waitParameters = Type.Object({
   mentions_only: Type.Optional(Type.Boolean()),
 });
 
-const result = (value: unknown) => ({
-  content: [
-    {
-      type: "text" as const,
-      text: typeof value === "string" ? value : JSON.stringify(value),
-    },
-  ],
+const textResult = (text: string) => ({
+  content: [{ type: "text" as const, text }],
   details: undefined,
 });
 
-/**
- * One post as a caller uses it: its place on the board, its author, its channel, and its text. The
- * stored `ts` and `mentions` are the board's own — it keeps them for its status table and its wake
- * routing — and a result lives in the caller's transcript, re-sent on every later turn, so both are
- * dropped rather than carried there.
- */
-const postView = (post: BoardPost) => ({
-  seq: post.seq,
-  member: post.member,
-  channel: post.channel,
-  text: post.text,
-});
+const formatPost = (receipt: PostReceipt): string =>
+  receipt.warnings.length === 0
+    ? `#${receipt.seq}`
+    : `#${receipt.seq}\n${receipt.warnings.map((w) => `warn: ${w}`).join("\n")}`;
 
-/**
- * One read's result: the posts branch hands each post's four used fields in the same `kind`/`posts`
- * envelope, and the roster table is reported exactly as the board built it.
- */
-const readView = (read: ReadBoardResult): unknown =>
-  read.kind === "posts" ? { kind: "posts", posts: read.posts.map(postView) } : read;
+const formatPosts = (head: number, posts: readonly BoardPost[]): string =>
+  posts.length === 0
+    ? `head: ${head}\n(no posts)`
+    : `head: ${head}\n${posts.map((p) => `#${p.seq} ${p.member}: ${p.text}`).join("\n")}`;
 
-/**
- * One wait's result: the unread posts are the same posts a read hands back and are narrowed the
- * same way, while the parked object carries no posts and stays the documented JSON.
- */
-const waitView = (wait: WaitResult): unknown =>
-  wait.status === "unread" ? { status: "unread", posts: wait.posts.map(postView) } : wait;
+const formatRow = (m: RosterRow): string => {
+  const model = m.model ?? "-";
+  const ws = `${m.workspace.mode}:${m.workspace.path}`;
+  const park =
+    m.parkedOn === null
+      ? "-"
+      : `${m.parkedOn}(${m.parkedMode === "anything" ? "any" : "mentions"})`;
+  const time = m.lastPostTs ? m.lastPostTs.slice(11, 16) : "";
+  const last = m.lastPostSeq === 0 ? "-" : `#${m.lastPostSeq}${time ? `@${time}` : ""}`;
+  return `${m.name}  ${m.state}  ${model}  ${ws}  ${park}  ${m.readSeq}  ${last}`;
+};
 
-/**
- * The four tools a worker session receives through `customTools`. Each closes over the member the
- * session was spawned for, so a model can neither read nor act as another member; the coordinator
- * registration passes `"coordinator"` to this same factory.
- */
+export const formatStatusTable = (table: SwarmStatus): string => {
+  const header = `title: ${table.title ?? "(none)"} | killed: ${table.killedCount}`;
+  if (table.members.length === 0) return `${header}\n(no members)`;
+  return `${header}\nname  state  model  workspace  park  read  lastPost\n${table.members.map(formatRow).join("\n")}`;
+};
+
+const formatWait = (wait: WaitResult): string =>
+  wait.status === "parked"
+    ? `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly})`
+    : formatPosts(wait.head, wait.posts);
+
+const formatAdded = (members: readonly SpawnedWorker[]): string =>
+  members
+    .flatMap((m) => [
+      `added ${m.name} (#${m.briefSeq}, ${m.workspaceRecord.mode}:${m.workspaceRecord.path})`,
+      ...m.briefWarnings.map((w) => `warn: ${m.name}: ${w}`),
+    ])
+    .join("\n");
+
+const formatKilled = (killed: readonly KilledWorker[]): string => {
+  const head = `killed ${killed.map((k) => k.name).join(", ")}`;
+  const pending = killed
+    .filter((k) => k.workspace.status === "cleanup_pending")
+    .map((k) => `warn: ${k.name}: workspace cleanup_pending`);
+  return pending.length === 0 ? head : `${head}\n${pending.join("\n")}`;
+};
+
 export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] => {
-  const { caller, orchestrator, runtime } = binding;
+  const { caller, actions } = binding;
 
   const swarm: ToolDefinition<typeof swarmParameters> = {
     name: "swarm",
     label: "Swarm",
-    description:
-      "Inspect or change the swarm: add workers or helpers, list members, list models, switch the model of yourself or a waiting member, kill a helper you added, or set the swarm title.",
+    description: [
+      "Manage the swarm (`add`, `status`, `models`, `model`, `kill`, `title`).",
+      "States: `spawning`, `working`, `waiting` (parked/idle), `stopped` (revived on @mention), `killed` (gone).",
+      "`add` requires non-empty `brief`; supports `n` copies (`<name>-1..n`), `tasks` slices, `workspace` (`inherit`|`share`|`branch`), and `fork`.",
+      "`kill` removes a worker (or numbered `<name>-1..k` group) permanently and deletes its `share`/`branch` workspace.",
+      "`model` switches `waiting`/`stopped` workers or self (omitted `name` = caller; omitted `model` = caller's model).",
+      "Workers may run `status`, `models`, `add` (helpers up to maxDepth), and `model`/`kill` on self or helpers they added.",
+    ].join(" "),
     parameters: swarmParameters,
     execute: async (_toolCallId, params: Static<typeof swarmParameters>) => {
       switch (params.action) {
         case "add": {
           if (params.name === undefined) throw new Error("swarm(add) needs a name");
-          return result(
-            await orchestrator.add(caller, {
-              name: params.name,
-              ...(params.brief === undefined ? {} : { brief: params.brief }),
-              ...(params.model === undefined ? {} : { model: params.model }),
-              ...(params.workspace === undefined ? {} : { workspace: params.workspace }),
-              ...(params.channels === undefined ? {} : { channels: params.channels }),
-              ...(params.role === undefined ? {} : { role: params.role }),
-              ...(params.n === undefined ? {} : { n: params.n }),
-              ...(params.tasks === undefined ? {} : { tasks: params.tasks }),
-              ...(params.fork === undefined ? {} : { fork: params.fork }),
-            }),
+          if (params.brief === undefined || params.brief.trim() === "") {
+            throw new Error("swarm(add) needs a non-empty brief");
+          }
+          const added = await actions.add(caller, {
+            name: params.name,
+            brief: params.brief,
+            ...(params.model === undefined ? {} : { model: params.model }),
+            ...(params.workspace === undefined ? {} : { workspace: params.workspace }),
+            ...(params.n === undefined ? {} : { n: params.n }),
+            ...(params.tasks === undefined ? {} : { tasks: params.tasks }),
+            ...(params.fork === undefined ? {} : { fork: params.fork }),
+          });
+          return textResult(formatAdded(added.members));
+        }
+        case "model": {
+          const switched = await actions.model(caller, {
+            ...(params.name === undefined ? {} : { name: params.name }),
+            ...(params.model === undefined ? {} : { model: params.model }),
+          });
+          return textResult(
+            `model ${switched.name}: ${switched.model} (${switched.state}, ${switched.switched})`,
           );
         }
-        case "model":
-          return result(
-            await orchestrator.model(caller, {
-              ...(params.name === undefined ? {} : { name: params.name }),
-              ...(params.model === undefined ? {} : { model: params.model }),
-            }),
-          );
-        case "kill":
+        case "kill": {
           if (params.name === undefined) throw new Error("swarm(kill) needs a name");
-          return result(await orchestrator.kill(caller, params.name));
+          const res = await actions.kill(caller, params.name);
+          return textResult(formatKilled(res.killed));
+        }
         case "status":
-          return result(await orchestrator.status(caller));
-        case "models":
-          return result(await orchestrator.models(caller, { all: params.all === true }));
-        case "title":
+          return textResult(formatStatusTable(await actions.status(caller)));
+        case "models": {
+          const res = await actions.models(caller, { all: params.all === true });
+          return textResult(
+            `current: ${res.current ?? "-"}${res.all ? " (all)" : ""}\n${res.models.join("\n") || "(no models)"}`,
+          );
+        }
+        case "title": {
           if (params.title === undefined) throw new Error("swarm(title) needs a title");
-          return result(await orchestrator.title(caller, params.title));
+          const res = await actions.title(caller, params.title);
+          return textResult(`title: ${res.title}`);
+        }
       }
     },
   };
@@ -146,40 +224,39 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "post_message",
     label: "Post Message",
     description:
-      "Append a message to the shared board as the calling member. Mention @name, @all, or @coordinator to wake a parked member.",
+      "Post a message to the shared board as the calling member. Mention @name, @<prefix>, or @all to wake matching members.",
     parameters: postParameters,
     execute: async (_toolCallId, params) =>
-      result(await runtime.post(caller, params.text, params.channel)),
+      textResult(formatPost(await actions.post(caller, params.text))),
   };
 
   const readBoard: ToolDefinition<typeof readParameters> = {
     name: "read_board",
     label: "Read Board",
     description:
-      "Read board posts visible to the calling member: the 10 newest visible posts when `since` is omitted, otherwise the oldest up to `limit` (default 10) visible posts after `since`, or exactly the posts `seqs` names; with status: true, the roster table instead. Pass `since` as the last `#seq` you saw, and do not read a post a wake already showed you: the wake line `#<seq> <member> in <channel>: <text>` already carries it.",
+      "Read board posts: the 20 newest posts when `since` is omitted, up to `limit` (default 50) posts after `since`, or exact `seqs`; with `status: true`, returns the status table. Pass `since` as the last `#seq` you saw, and do not re-read a post a wake `#<seq> <member>: <text>` already showed you.",
     parameters: readParameters,
-    execute: async (_toolCallId, params) =>
-      result(
-        readView(
-          runtime.read(caller, {
-            ...(params.since === undefined ? {} : { since: params.since }),
-            ...(params.limit === undefined ? {} : { limit: params.limit }),
-            ...(params.seqs === undefined ? {} : { seqs: params.seqs }),
-            ...(params.channel === undefined ? {} : { channel: params.channel }),
-            ...(params.status === undefined ? {} : { status: params.status }),
-          }),
-        ),
-      ),
+    execute: async (_toolCallId, params) => {
+      if (params.status === true) {
+        return textResult(formatStatusTable(await actions.status(caller)));
+      }
+      const res = actions.read(caller, {
+        ...(params.since === undefined ? {} : { since: params.since }),
+        ...(params.limit === undefined ? {} : { limit: params.limit }),
+        ...(params.seqs === undefined ? {} : { seqs: params.seqs }),
+      });
+      return textResult(formatPosts(res.head, res.posts));
+    },
   };
 
   const swarmWait: ToolDefinition<typeof waitParameters> = {
     name: "swarm_wait",
     label: "Swarm Wait",
     description:
-      "Park until a post after `since` mentions this member (mentions_only, default true). Returns immediately with the unread posts or a parked status; never holds the turn open.",
+      "Park until a post after `since` mentions this member (mentions_only, default true). Returns immediately with unread posts or parked status; auto-parks mentions-only at turn end if omitted.",
     parameters: waitParameters,
     execute: async (_toolCallId, params) =>
-      result(waitView(await runtime.wait(caller, params.since, params.mentions_only))),
+      textResult(formatWait(actions.wait(caller, params.since, params.mentions_only))),
   };
 
   return [swarm, postMessage, readBoard, swarmWait];

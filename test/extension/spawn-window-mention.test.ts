@@ -2,59 +2,35 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { waitFor } from "../runtime/spawn-fixture.ts";
-import { createExtensionHarness, type ExtensionInstance, toolResult } from "./fixture.ts";
+import {
+  createExtensionHarness,
+  type ExtensionInstance,
+  parsePost,
+  parseStatus,
+} from "./fixture.ts";
 
-interface Receipt {
-  seq: number;
-  mentions: string[];
-  warnings: string[];
-}
-
-interface RosterRow {
-  name: string;
-  state: string;
-  role: string;
-  parkedOn: number | null;
-  readSeq: number;
-  channels: string[];
-}
-
-/** The prompts one member's sessions were dispatched, in dispatch order. */
 const promptsFor = (
   harness: Awaited<ReturnType<typeof createExtensionHarness>>,
   name: string,
 ): string[] => (harness.prompts.get(name) ?? []).map((entry) => entry.text);
 
-const rows = async (instance: ExtensionInstance): Promise<RosterRow[]> => {
-  const view = toolResult<{ kind: "roster"; members: RosterRow[]; killedCount: number }>(
-    await instance.call("read_board", { status: true }),
-  );
-  return view.members;
-};
+const rows = async (instance: ExtensionInstance) =>
+  parseStatus(await instance.call("read_board", { status: true })).members;
 
-/** The roster's own state as `swarm({ action: "status" })` reports it. */
-const statusRow = async (
-  instance: ExtensionInstance,
-  name: string,
-): Promise<RosterRow | undefined> => {
-  const view = toolResult<{ members: RosterRow[] }>(
-    await instance.call("swarm", { action: "status" }),
+const statusRow = async (instance: ExtensionInstance, name: string) =>
+  parseStatus(await instance.call("swarm", { action: "status" })).members.find(
+    (row) => row.name === name,
   );
-  return view.members.find((row) => row.name === name);
-};
 
-test("a mention that lands inside a member's spawn window is reported, not silently accepted", async (t) => {
-  // The post lands while the new worker's session is being created, which is the interval in which
-  // `spawn` has added the roster row (`spawning`) but has not made it `working`: the brief is posted
-  // inside it, so a concurrent mention has no route and its receipt is the only place it can report.
-  let concurrent: Receipt | undefined;
+test("a mention that lands inside a member's spawn window is delivered after the brief", async (t) => {
+  let concurrent: { seq: number; warnings: string[] } | undefined;
   let stateInWindow: string | undefined;
   let instance: ExtensionInstance | undefined;
   const harness = await createExtensionHarness({
     beforeSession: async (request) => {
       if (concurrent !== undefined || request.name !== "w3" || instance === undefined) return;
       stateInWindow = (await statusRow(instance, "w3"))?.state;
-      concurrent = toolResult<Receipt>(
+      concurrent = parsePost(
         await instance.call("post_message", { text: "@w3 are you up? from the coordinator" }),
       );
     },
@@ -83,23 +59,17 @@ test("a mention that lands inside a member's spawn window is reported, not silen
     () => concurrent,
     (value) => value !== undefined,
     "the concurrent mention",
-  )) as Receipt;
+  )) as { seq: number; warnings: string[] };
   assert.equal(stateInWindow, "spawning");
 
-  // The issue's outcome: the post is delivered to the member it names, or its receipt says it was
-  // not, and exactly one of the two, since a delivered mention must not warn.
   await harness.sessionFor("w3").waitForIdle();
   const delivered = promptsFor(harness, "w3").some((text) => text.includes("are you up?"));
   const reported = receipt.warnings.some((warning) => warning.includes("@w3"));
+  assert.equal(delivered, !reported);
   assert.equal(
-    delivered,
-    !reported,
-    `a mention inside the spawn window must be delivered or reported, never neither or both: delivered ${JSON.stringify(promptsFor(harness, "w3"))}, warnings ${JSON.stringify(receipt.warnings)}`,
+    promptsFor(harness, "w3").filter((text) => text.endsWith("start the new job")).length,
+    1,
   );
-  // Either way the brief keeps its single delivery and is never queued behind the mention.
-  assert.equal(promptsFor(harness, "w3").filter((text) => text === "start the new job").length, 1);
-  // The settle that writes `waiting` is a fire-and-forget roster update, so it lands just after the
-  // SDK reports the session idle; the read polls the way the rest of the extension tests do.
   const w3 = await waitFor(
     async () => (await rows(instance)).find((row) => row.name === "w3"),
     (row) => row?.state === "waiting",

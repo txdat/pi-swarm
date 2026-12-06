@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { SwarmError } from "../../src/runtime/errors.ts";
-import { liveWorkerCount } from "../../src/runtime/live-workers.ts";
-import type { ModelRef } from "../../src/runtime/orchestrator.ts";
-import { SwarmOrchestrator } from "../../src/runtime/orchestrator.ts";
+import { BoardStore } from "../../src/board/board-store.ts";
+import { createSwarmActions, type ModelRef } from "../../src/extension/session.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
-import type {
-  SpawnedWorker,
-  SpawnWorkerInput,
-  WorkerRuntime,
+import type { SwarmActionHandler } from "../../src/runtime/tools.ts";
+import {
+  liveWorkerCount,
+  type SpawnedWorker,
+  type SpawnWorkerInput,
+  type WorkerRuntime,
 } from "../../src/runtime/worker-runtime.ts";
 import { createSwarmFixture } from "./fixture.ts";
 import { createSpawnHarness, holdSessions, waitFor } from "./spawn-fixture.ts";
@@ -18,40 +18,43 @@ const MODEL = "test/faux";
 const models = (): readonly ModelRef[] => [{ provider: "test", id: "faux" }];
 
 interface CapSwarm {
-  orchestrator: SwarmOrchestrator;
+  actions: SwarmActionHandler;
   roster: RosterStore;
-  /** Every spawn the orchestrator delegated, in order; the refusal must leave it untouched. */
   spawns: SpawnWorkerInput[];
   cleanup: () => Promise<void>;
 }
 
-/**
- * An orchestrator over one real roster and a recording runtime: the cap is decided from the roster
- * before any spawn, so the recorded call list shows exactly what the refusal prevented.
- */
 async function openCapSwarm(maxLiveWorkers?: number): Promise<CapSwarm> {
   const fixture = await createSwarmFixture();
   const roster = await RosterStore.open({
     swarmDir: fixture.swarmDir,
     coordinatorModel: MODEL,
   });
+  const board = await BoardStore.open({
+    swarmDir: fixture.swarmDir,
+    members: () =>
+      roster.members().map((member) => ({
+        name: member.name,
+        state: member.state,
+        model: member.model,
+        workspace: {
+          mode: member.workspaceRecord?.mode ?? ("inherit" as const),
+          path: member.workspaceRecord?.path ?? fixture.base,
+        },
+        spawner: member.spawner,
+        depth: member.depth,
+      })),
+  });
   const spawns: SpawnWorkerInput[] = [];
   const runtime = {
     async spawn(input: SpawnWorkerInput): Promise<SpawnedWorker> {
       spawns.push(input);
-      await roster.add({
-        name: input.name,
-        role: input.role,
-        spawner: input.caller,
-        model: input.model,
-        channels: input.channels,
-      });
-      await roster.update(input.name, { state: "working" });
+      await roster.add({ name: input.name, spawner: input.caller, model: input.model });
+      roster.setLiveState(input.name, "working");
       return {
         name: input.name,
         state: "working",
         model: input.model,
-        channels: [...input.channels],
         sessionFile: null,
         workspaceRecord: {
           mode: input.workspace,
@@ -65,29 +68,35 @@ async function openCapSwarm(maxLiveWorkers?: number): Promise<CapSwarm> {
       };
     },
   } as unknown as WorkerRuntime;
-  const orchestrator = await SwarmOrchestrator.open({
-    swarmDir: fixture.swarmDir,
+  const actions = createSwarmActions({
     roster,
-    workerRuntime: runtime,
+    board,
+    runtime,
     availableModels: models,
+    allModels: models,
+    scopedModels: () => [],
+    setCoordinatorModel: async () => true,
     ...(maxLiveWorkers === undefined ? {} : { maxLiveWorkers }),
   });
   return {
-    orchestrator,
+    actions,
     roster,
     spawns,
-    cleanup: fixture.cleanup,
+    cleanup: async () => {
+      await board.close();
+      await fixture.cleanup();
+    },
   };
 }
 
 const addWorker = async (swarm: CapSwarm, caller: string, name: string): Promise<void> => {
-  await swarm.orchestrator.add(caller, { name, brief: "b", model: MODEL });
+  await swarm.actions.add(caller, { name, brief: "b", model: MODEL });
 };
 
 const refusal =
   (pattern: RegExp) =>
   (error: unknown): boolean => {
-    assert.ok(error instanceof SwarmError, `expected a SwarmError, got ${String(error)}`);
+    assert.ok(error instanceof Error, `expected an Error, got ${String(error)}`);
     assert.match(error.message, pattern);
     return true;
   };
@@ -95,7 +104,7 @@ const refusal =
 const workerStates = (swarm: CapSwarm): string[] =>
   swarm.roster
     .members()
-    .filter((member) => member.role !== "coordinator")
+    .filter((member) => member.name !== "coordinator")
     .map((member) => member.state);
 
 test("the default cap spawns 8 live workers and refuses the 9th", async (t) => {
@@ -133,13 +142,7 @@ test("a batch over the cap is refused before its first spawn", async (t) => {
     await addWorker(swarm, "coordinator", `w${index}`);
   }
   await assert.rejects(
-    () =>
-      swarm.orchestrator.add("coordinator", {
-        name: "b",
-        n: 2,
-        brief: "b",
-        model: MODEL,
-      }),
+    () => swarm.actions.add("coordinator", { name: "b", n: 2, brief: "b", model: MODEL }),
     refusal(/cannot add 2 workers: 7 live \(maxLiveWorkers 8\)/),
   );
 
@@ -149,7 +152,7 @@ test("a batch over the cap is refused before its first spawn", async (t) => {
     Array.from({ length: 7 }, (_, index) => `w${index + 1}`),
   );
 
-  await swarm.orchestrator.add("coordinator", { name: "b", n: 1, brief: "b", model: MODEL });
+  await swarm.actions.add("coordinator", { name: "b", n: 1, brief: "b", model: MODEL });
   assert.equal(swarm.roster.members().length, 9);
   assert.equal(swarm.spawns.length, 8);
   assert.equal(swarm.spawns.at(-1)?.name, "b");
@@ -161,8 +164,9 @@ test("a tasks batch over the cap is refused whole and a fitting one is spawned w
 
   await assert.rejects(
     () =>
-      swarm.orchestrator.add("coordinator", {
+      swarm.actions.add("coordinator", {
         name: "t",
+        brief: "do",
         tasks: ["a", "b", "c"],
         model: MODEL,
       }),
@@ -174,8 +178,9 @@ test("a tasks batch over the cap is refused whole and a fitting one is spawned w
   );
   assert.equal(swarm.spawns.length, 0);
 
-  const added = await swarm.orchestrator.add("coordinator", {
+  const added = await swarm.actions.add("coordinator", {
     name: "t",
+    brief: "do",
     tasks: ["a", "b"],
     model: MODEL,
   });
@@ -185,12 +190,12 @@ test("a tasks batch over the cap is refused whole and a fitting one is spawned w
   );
   assert.deepEqual(
     swarm.spawns.map((spawn) => spawn.brief),
-    ["a", "b"],
+    ["do\n\nTarget: a", "do\n\nTarget: b"],
   );
   assert.deepEqual(workerStates(swarm), ["working", "working"]);
 });
 
-test("the orchestrator maxLiveWorkers option moves the refusal point", async (t) => {
+test("maxLiveWorkers moves the refusal point", async (t) => {
   const swarm = await openCapSwarm(2);
   t.after(swarm.cleanup);
 
@@ -217,15 +222,15 @@ test("killed and stopped members free their slots", async (t) => {
     () => addWorker(swarm, "coordinator", "w3"),
     refusal(/cannot add 1 worker: 2 live \(maxLiveWorkers 2\)/),
   );
-  await swarm.roster.update("w1", { state: "killed" });
+  await swarm.roster.update("w1", { status: "killed" });
   await addWorker(swarm, "coordinator", "w3");
-  await swarm.roster.update("w2", { state: "stopped" });
+  await swarm.roster.update("w2", { status: "stopped" });
   await addWorker(swarm, "coordinator", "w4");
 
   assert.deepEqual(
     swarm.roster.members().map((member) => [member.name, member.state]),
     [
-      ["coordinator", "working"],
+      ["coordinator", "waiting"],
       ["w1", "killed"],
       ["w2", "stopped"],
       ["w3", "working"],
@@ -242,7 +247,7 @@ test("the coordinator row does not occupy a slot", async (t) => {
   const swarm = await openCapSwarm(1);
   t.after(swarm.cleanup);
 
-  assert.equal(swarm.roster.get("coordinator")?.state, "working");
+  assert.equal(swarm.roster.get("coordinator")?.state, "waiting");
   await addWorker(swarm, "coordinator", "w1");
   await assert.rejects(
     () => addWorker(swarm, "coordinator", "w2"),
@@ -261,8 +266,8 @@ test("waiting and spawning members fill the cap for a worker caller too", async 
 
   await addWorker(swarm, "coordinator", "w1");
   await addWorker(swarm, "coordinator", "w2");
-  await swarm.roster.update("w1", { state: "waiting" });
-  await swarm.roster.update("w2", { state: "spawning" });
+  swarm.roster.setLiveState("w1", "waiting");
+  swarm.roster.setLiveState("w2", "spawning");
   await assert.rejects(
     () => addWorker(swarm, "w1", "h1"),
     refusal(/cannot add 1 worker: 2 live \(maxLiveWorkers 2\)/),
@@ -272,8 +277,8 @@ test("waiting and spawning members fill the cap for a worker caller too", async 
     ["w1", "w2"],
   );
 
-  await swarm.roster.update("w2", { state: "stopped" });
-  const added = await swarm.orchestrator.add("w1", { name: "h1", brief: "b", model: MODEL });
+  await swarm.roster.update("w2", { status: "stopped" });
+  const added = await swarm.actions.add("w1", { name: "h1", brief: "b", model: MODEL });
 
   assert.deepEqual(
     added.members.map((member) => member.name),
@@ -290,8 +295,6 @@ test("waiting and spawning members fill the cap for a worker caller too", async 
 
 test("a batch that fills the cap never exceeds it while its workers spawn", async (t) => {
   const hold = holdSessions();
-  // The live count at each hold: every one of these spawns is mid-spawn, so the roster is sampled
-  // with the batch's rows in it and none of them finished.
   const samples: number[] = [];
   const harness = await createSpawnHarness({
     maxLiveWorkers: 4,
@@ -304,7 +307,7 @@ test("a batch that fills the cap never exceeds it while its workers spawn", asyn
 
   const names = ["a-1", "a-2", "a-3", "a-4"];
   harness.respond(names.map(() => fauxAssistantMessage("ok")));
-  const adding = harness.orchestrator.add("coordinator", {
+  const adding = harness.actions.add("coordinator", {
     name: "a",
     n: names.length,
     brief: "work",
@@ -335,7 +338,7 @@ test("a batch that fills the cap never exceeds it while its workers spawn", asyn
 
   await assert.rejects(
     () =>
-      harness.orchestrator.add("coordinator", {
+      harness.actions.add("coordinator", {
         name: "a-5",
         brief: "work",
         model: "faux/faux-1",

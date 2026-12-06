@@ -4,125 +4,12 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createSpawnHarness, idle, readBoardFile, type SpawnHarness } from "./spawn-fixture.ts";
 
-test("a spawned session carries the bound swarm tools and its role prompt", async (t) => {
-  const harness = await createSpawnHarness();
-  t.after(harness.cleanup);
-
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "hello from w1" })]),
-    fauxAssistantMessage("posted"),
-  ]);
-  await harness.orchestrator.add("coordinator", {
-    name: "w1",
-    brief: "work",
-    model: "faux/faux-1",
-    workspace: "inherit",
-  });
-  const session = harness.sessions.get("w1");
-  assert.ok(session !== undefined);
-  await session.waitForIdle();
-
-  const tools = harness.tools.get("w1") ?? [];
-  assert.deepEqual(
-    tools.map((tool) => tool.name),
-    ["swarm", "post_message", "read_board", "swarm_wait"],
-  );
-
-  assert.match(session.systemPrompt, /<swarm_worker>/);
-  assert.match(session.systemPrompt, /"w1"/);
-  assert.match(session.systemPrompt, /<swarm_worker>[\s\S]*"w1"[\s\S]*<\/swarm_worker>/);
-
-  const posts = await readBoardFile(harness.swarmDir);
-  const fromWorker = posts.filter((post) => post.member === "w1");
-  assert.equal(fromWorker.length, 1);
-  assert.equal(fromWorker[0].text, "hello from w1");
-});
-
-test("a worker's prompt names its role, channels, spawner, and workspace", async (t) => {
-  const harness = await createSpawnHarness();
-  t.after(harness.cleanup);
-
-  harness.respond([fauxAssistantMessage("ready")]);
-  await harness.orchestrator.add("coordinator", {
-    name: "w1",
-    brief: "work",
-    model: "faux/faux-1",
-    workspace: "inherit",
-    channels: ["main", "ops"],
-  });
-  await idle(harness, "w1");
-
-  const session = harness.sessions.get("w1");
-  assert.ok(session !== undefined);
-  assert.match(session.systemPrompt, /You are "w1", a worker in a pi-swarm/);
-  assert.match(session.systemPrompt, /Your spawner is "coordinator"/);
-  assert.match(session.systemPrompt, /subscribed to channels: main, ops/);
-  assert.ok(
-    session.systemPrompt.includes(`Your workspace is "inherit" at ${harness.repo}.`),
-    session.systemPrompt,
-  );
-});
-
-test("a worker's static swarm rules precede its own identity in the prompt", async (t) => {
-  const harness = await createSpawnHarness();
-  t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("ready")]);
-  await harness.orchestrator.add("coordinator", {
-    name: "w1",
-    brief: "work",
-    model: "faux/faux-1",
-    workspace: "inherit",
-  });
-  await idle(harness, "w1");
-
-  const session = harness.sessions.get("w1");
-  assert.ok(session !== undefined);
-  // The static rules are the same text for every worker, so they stay in the shared prompt prefix.
-  const identity = session.systemPrompt.indexOf('You are "w1", a worker in a pi-swarm');
-  assert.ok(identity >= 0, session.systemPrompt);
-  assert.ok(
-    session.systemPrompt.indexOf("Call swarm_wait to park") < identity,
-    session.systemPrompt,
-  );
-  assert.ok(
-    session.systemPrompt.indexOf("Use post_message and read_board") < identity,
-    session.systemPrompt,
-  );
-});
-
-test("a helper's prompt names the member that spawned it", async (t) => {
-  const harness = await createSpawnHarness();
-  t.after(harness.cleanup);
-
-  harness.respond([fauxAssistantMessage("working"), fauxAssistantMessage("helper ready")]);
-  await harness.orchestrator.add("coordinator", {
-    name: "w1",
-    brief: "work",
-    model: "faux/faux-1",
-    workspace: "inherit",
-  });
-  await harness.orchestrator.add("w1", { name: "h1", brief: "help", model: "faux/faux-1" });
-  await idle(harness, "h1");
-
-  const helper = harness.sessions.get("h1");
-  assert.ok(helper !== undefined);
-  assert.match(helper.systemPrompt, /You are "h1", a worker in a pi-swarm/);
-  assert.match(helper.systemPrompt, /Your spawner is "w1"/);
-  assert.match(helper.systemPrompt, /subscribed to channels: main\./);
-});
-
-/** One bound tool of a spawned member, taken the way the member's session receives it. */
 const boundTool = (harness: SpawnHarness, member: string, name: string): ToolDefinition => {
   const tool = (harness.tools.get(member) ?? []).find((entry) => entry.name === name);
   if (tool === undefined) throw new Error(`no ${name} tool for "${member}"`);
   return tool;
 };
 
-/**
- * Run one bound tool the way a tool call does and return the text it hands the model. The board
- * tools read none of the call's context, so the call id, the signal, the update callback, and the
- * context are left undefined.
- */
 const callTool = async (
   harness: SpawnHarness,
   member: string,
@@ -139,100 +26,165 @@ const callTool = async (
   return output.content.map((block) => ("text" in block ? block.text : "")).join("");
 };
 
-test("read_board hands a post's four fields and no timestamp or mentions", async (t) => {
+test("a spawned session carries the bound swarm tools without role/channel parameters", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("ready")]);
-  await harness.orchestrator.add("coordinator", {
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "hello from w1" })]),
+    fauxAssistantMessage("posted"),
+  ]);
+  await harness.actions.add("coordinator", {
     name: "w1",
     brief: "work",
     model: "faux/faux-1",
     workspace: "inherit",
   });
-  await idle(harness, "w1");
-  await harness.board.postMessage({ member: "coordinator", text: "two\nlines" });
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  await session.waitForIdle();
 
-  const text = await callTool(harness, "w1", "read_board", {});
-  assert.deepEqual(JSON.parse(text), {
-    kind: "posts",
-    posts: [
-      { seq: 1, member: "coordinator", channel: "main", text: "@w1 work" },
-      { seq: 2, member: "coordinator", channel: "main", text: "two\nlines" },
-    ],
-  });
-  for (const post of JSON.parse(text).posts as Record<string, unknown>[]) {
-    assert.deepEqual(Object.keys(post), ["seq", "member", "channel", "text"]);
-  }
-  assert.ok(!text.includes('"ts"'), text);
-  assert.ok(!text.includes('"mentions"'), text);
+  const tools = harness.tools.get("w1") ?? [];
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    ["swarm", "post_message", "read_board", "swarm_wait"],
+  );
 
-  assert.deepEqual(JSON.parse(await callTool(harness, "w1", "read_board", { since: 1 })), {
-    kind: "posts",
-    posts: [{ seq: 2, member: "coordinator", channel: "main", text: "two\nlines" }],
-  });
+  const swarmProps = Object.keys(
+    (boundTool(harness, "w1", "swarm").parameters as { properties: Record<string, unknown> })
+      .properties,
+  );
+  assert.equal(swarmProps.includes("role"), false);
+  assert.equal(swarmProps.includes("channels"), false);
+  const postProps = Object.keys(
+    (boundTool(harness, "w1", "post_message").parameters as { properties: Record<string, unknown> })
+      .properties,
+  );
+  assert.deepEqual(postProps, ["text"]);
+  const readProps = Object.keys(
+    (boundTool(harness, "w1", "read_board").parameters as { properties: Record<string, unknown> })
+      .properties,
+  );
+  assert.equal(readProps.includes("channel"), false);
+
+  assert.match(session.systemPrompt, /<swarm_worker>/);
+  assert.equal(session.systemPrompt.includes('"w1"'), false);
+
+  const posts = await readBoardFile(harness.swarmDir);
+  const fromWorker = posts.filter((post) => post.member === "w1");
+  assert.equal(fromWorker.length, 1);
+  assert.equal(fromWorker[0].text, "hello from w1");
 });
 
-test("swarm_wait hands an unread post's four fields and a park as JSON", async (t) => {
+test("two workers share a byte-identical system prompt while identity sits in each initial brief", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("ready")]);
-  await harness.orchestrator.add("coordinator", {
+  harness.respond([fauxAssistantMessage("ready"), fauxAssistantMessage("ready too")]);
+  await harness.actions.add("coordinator", {
     name: "w1",
     brief: "work",
     model: "faux/faux-1",
     workspace: "inherit",
   });
   await idle(harness, "w1");
-  await harness.board.postMessage({ member: "coordinator", text: "@w1 ping" });
-
-  const unread = await callTool(harness, "w1", "swarm_wait", { since: 1 });
-  assert.deepEqual(JSON.parse(unread), {
-    status: "unread",
-    posts: [{ seq: 2, member: "coordinator", channel: "main", text: "@w1 ping" }],
+  await harness.actions.add("coordinator", {
+    name: "w2",
+    brief: "other work",
+    model: "faux/faux-1",
+    workspace: "inherit",
   });
-  for (const post of JSON.parse(unread).posts as Record<string, unknown>[]) {
-    assert.deepEqual(Object.keys(post), ["seq", "member", "channel", "text"]);
-  }
-  assert.ok(!unread.includes('"ts"'), unread);
-  assert.ok(!unread.includes('"mentions"'), unread);
+  await idle(harness, "w2");
 
+  const s1 = harness.sessions.get("w1");
+  const s2 = harness.sessions.get("w2");
+  assert.ok(s1 !== undefined && s2 !== undefined);
+  assert.ok(
+    s1.systemPrompt.includes("automatically parked (mentions_only: true)"),
+    s1.systemPrompt,
+  );
+  assert.ok(s1.systemPrompt.includes('"[done]"'), s1.systemPrompt);
+  assert.equal(s1.systemPrompt.includes('"w1"'), false);
+  assert.equal(s1.systemPrompt.includes(`inherit ${harness.repo}`), false);
+  assert.equal(s1.systemPrompt, s2.systemPrompt);
+  assert.deepEqual(
+    s1.resourceLoader.getAppendSystemPrompt(),
+    s2.resourceLoader.getAppendSystemPrompt(),
+  );
   assert.equal(
-    await callTool(harness, "w1", "swarm_wait", { since: 2 }),
-    '{"status":"parked","since":2,"mentionsOnly":true}',
+    harness.prompts.get("w1")?.[0]?.text,
+    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: work`,
+  );
+  assert.equal(
+    harness.prompts.get("w2")?.[0]?.text,
+    `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#2 coordinator: other work`,
   );
 });
 
-test("a worker is told to pass since and not re-read what a wake showed it", async (t) => {
+test("tools return compact text outputs for post_message, read_board, swarm_wait, and swarm", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
   harness.respond([fauxAssistantMessage("ready")]);
-  await harness.orchestrator.add("coordinator", {
+
+  const addText = await callTool(harness, "coordinator", "swarm", {
+    action: "add",
     name: "w1",
     brief: "work",
     model: "faux/faux-1",
-    workspace: "inherit",
   });
+  assert.equal(addText, `added w1 (#1, inherit:${harness.repo})`);
   await idle(harness, "w1");
 
-  const description = boundTool(harness, "w1", "read_board").description;
-  assert.ok(description.includes("10 newest visible posts"), description);
-  assert.ok(description.includes("since"), description);
-  assert.ok(description.includes("#seq"), description);
-  assert.ok(description.includes("do not read a post a wake already showed you"), description);
-  // The guidance says a wake-delivered post is already read, so no phrasing may send the caller
-  // back for the same one.
-  const again =
-    /read (it|that|this|the post|that post|the message|that message|the same post|the same message)[^.]*again/i;
-  assert.ok(!again.test(description), description);
+  const postText = await callTool(harness, "coordinator", "post_message", {
+    text: "two\nlines @ghost",
+  });
+  assert.equal(postText, "#2\nwarn: unknown mention @ghost");
 
-  const session = harness.sessions.get("w1");
-  assert.ok(session !== undefined);
-  const start = session.systemPrompt.indexOf("<swarm_worker>");
-  const end = session.systemPrompt.indexOf("</swarm_worker>", start);
-  assert.ok(start >= 0 && end > start, session.systemPrompt);
-  const block = session.systemPrompt.slice(start, end);
-  assert.ok(block.includes("#<seq> <member> in <channel>: <text>"), block);
-  assert.ok(block.includes("since"), block);
-  assert.ok(block.includes("do not read a post a wake already showed you"), block);
-  assert.ok(!again.test(block), block);
+  const readText = await callTool(harness, "w1", "read_board", {});
+  assert.equal(readText, "head: 2\n#1 coordinator: @w1 work\n#2 coordinator: two\nlines @ghost");
+
+  const sinceText = await callTool(harness, "w1", "read_board", { since: 1 });
+  assert.equal(sinceText, "head: 2\n#2 coordinator: two\nlines @ghost");
+
+  const statusText = await callTool(harness, "coordinator", "swarm", { action: "status" });
+  const readStatusText = await callTool(harness, "coordinator", "read_board", { status: true });
+  assert.equal(statusText, readStatusText);
+  assert.match(statusText, /^title: \(none\) \| killed: 0\nname {2}state/);
+  assert.match(statusText, /coordinator {2}waiting {2}faux\/faux-1 {2}inherit:/);
+  assert.match(statusText, /#2@\d{2}:\d{2}(?:\n|$)/);
+
+  await harness.board.postMessage({ member: "coordinator", text: "@w1 ping" });
+  const unread = await callTool(harness, "w1", "swarm_wait", { since: 2 });
+  assert.equal(unread, "head: 3\n#3 coordinator: @w1 ping");
+
+  const parked = await callTool(harness, "w1", "swarm_wait", { since: 3 });
+  assert.equal(parked, "parked (since=3, mentions_only=true)");
+
+  const modelsText = await callTool(harness, "coordinator", "swarm", { action: "models" });
+  assert.match(modelsText, /^current: faux\/faux-1\nfaux\/faux-1\nfaux\/faux-2$/);
+
+  const titleText = await callTool(harness, "coordinator", "swarm", {
+    action: "title",
+    title: "Demo",
+  });
+  assert.equal(titleText, "title: Demo");
+
+  const killText = await callTool(harness, "coordinator", "swarm", {
+    action: "kill",
+    name: "w1",
+  });
+  assert.equal(killText, "killed w1");
+});
+
+test("swarm(add) rejects missing or whitespace-only brief", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  await assert.rejects(
+    callTool(harness, "coordinator", "swarm", { action: "add", name: "w1" }),
+    /needs a non-empty brief/,
+  );
+  await assert.rejects(
+    callTool(harness, "coordinator", "swarm", { action: "add", name: "w1", brief: "   " }),
+    /needs a non-empty brief/,
+  );
 });
