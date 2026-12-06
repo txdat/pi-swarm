@@ -10,6 +10,25 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-06
+
+### Added
+
+- **Worker token/cost reporting via `pi.appendUsage`:** records `subagent` usage for every assistant step in worker `agent_end` events when running on Pi 1.8.0+ (guarded when absent).
+- **Tool `promptGuidelines` for coordinator `swarm`:** moved coordinator guidance onto the tool definition so restored swarms retain guidance without an extra `before_agent_start` message.
+
+### Changed
+
+- **Minimum Pi version updated to 1.8.0+:** refreshed `package-lock.json` and docs to Pi 1.8.0 (keeping `peerDependencies` as `"*"`).
+- **Consolidated `DefaultResourceLoader` overrides:** replaced custom `StaticResourceLoader`/`WorkerResourceLoader` wrappers with `DefaultResourceLoader` `*Override` options backed by `ResourceLoaderCache`; unified `#<seq> <member>: <text>` formatting (`formatPostLine`), removed unused `BoardStore.readBoard()`, and deduplicated `detail()`/`exists()`.
+
+### Fixed
+
+- **Partial batch `swarm(add)` reporting:** returns surviving `members`, `failed` entries, and unattempted `skipped` names instead of throwing and hiding live workers when a batch fails mid-way (still throws when all attempted workers fail).
+- **Clamped `swarm_wait(since)`:** clamps `since` to `board.head()` with a note so a future `since` never silences an `anything`-park or monitor.
+- **Overlay `r` keybind on Kitty/`modifyOtherKeys` terminals:** switched `SwarmPanel.handleInput` from `data === "r"` to `matchesKey(data, "r")`.
+- **Bounded `#revivals` cleanup:** prunes settled revivals once all trigger/witness warnings are collected.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
