@@ -273,3 +273,55 @@ test("a worker whose brief was rejected revives with a fresh session and gets th
   );
   assert.match(prompts[1] ?? "", /@w1 try again/);
 });
+
+test("a revival handing over the brief counts once against the worker cap", async (t) => {
+  let opened = 0;
+  let sending = false;
+  let release = (): void => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const harness = await createSpawnHarness({
+    maxLiveWorkers: 2,
+    createSession: async ({ options }) => {
+      const result = await createAgentSession(options);
+      opened += 1;
+      const original = result.session.prompt.bind(result.session);
+      if (opened === 1) {
+        result.session.prompt = async () => {
+          throw new Error("rejected");
+        };
+      } else if (opened === 2) {
+        result.session.prompt = async (text, promptOptions) => {
+          sending = true;
+          await held;
+          return original(text, promptOptions);
+        };
+      }
+      return result;
+    },
+  });
+  t.after(harness.cleanup);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.text.includes("undelivered: #1")),
+    "the failure notice",
+  );
+  await reload(harness, ["w1"]);
+  harness.respond(Array.from({ length: 3 }, () => fauxAssistantMessage("ok")));
+  const posted = harness.runtime.post("coordinator", "@w1 try again");
+
+  try {
+    await waitFor(
+      () => sending,
+      (reached) => reached,
+      "the brief on its way",
+    );
+    await addWorker(harness, { name: "w2", brief: "second" });
+    assert.equal(harness.roster.get("w2")?.status, "active");
+  } finally {
+    release();
+    await posted;
+  }
+});
