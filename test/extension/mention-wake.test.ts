@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { readBoardFile, toolResults, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
@@ -888,4 +890,42 @@ test("posts made during an anything-park wake turn reach the coordinator when it
   await relay("gamma");
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(instance.pi.sent.length, 2);
+});
+
+test("after a crash, a worker with a lost session file is not briefed again", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("migrated")]);
+  const first = await harness.start();
+  await first.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "run the migration",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await idleRow(first, "w1");
+
+  // A crash persists no `readSeq`: put back the roster as it stood before the shutdown.
+  const rosterFile = path.join(harness.swarmDir, "roster.json");
+  const crashed = await readFile(rosterFile, "utf8");
+  await first.emit("session_shutdown", { reason: "reload" });
+  await writeFile(rosterFile, crashed);
+  const sessionFile = (JSON.parse(crashed) as { members: Record<string, string>[] }).members.find(
+    (member) => member.name === "w1",
+  )?.sessionFile;
+  assert.ok(sessionFile !== undefined);
+  await rm(sessionFile);
+
+  harness.respond([fauxAssistantMessage("unwanted"), fauxAssistantMessage("unwanted")]);
+  const next = await harness.start({ sessionId: harness.sessionId });
+  await post(next, "@w1 status?");
+
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((entry) => entry.text.includes("could not be revived")),
+    "the failed-revival notice",
+  );
+  assert.equal(promptsFor(harness, "w1").length, 1);
+  assert.equal((await boardRow(next, "w1")).state, "stopped");
 });
