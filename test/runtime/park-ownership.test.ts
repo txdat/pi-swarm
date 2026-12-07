@@ -82,3 +82,19 @@ test("only the stopped transition writes a park point and mode", async (t) => {
   assert.equal(stoppedWithoutPark?.parkedOn, null);
   assert.equal(stoppedWithoutPark?.parkedMode, null);
 });
+
+test("a parked worker's wake carries every mention of one committed batch", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  await settledWorker(harness);
+  harness.respond([fauxAssistantMessage("both read")]);
+
+  await Promise.all(
+    ["@w1 first", "@w1 second"].map((text) => harness.runtime.post("coordinator", text)),
+  );
+  await idle(harness, "w1");
+
+  const prompts = harness.prompts.get("w1") ?? [];
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1]?.text ?? "", /@w1 first\n.*@w1 second/);
+});

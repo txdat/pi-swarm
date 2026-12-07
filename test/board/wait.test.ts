@@ -232,3 +232,27 @@ test("wait caps unread burst to the latest MAX_WAIT_POSTS and reports omitted co
     assert.equal(res.posts.at(-1)?.seq, MAX_WAIT_POSTS + 7);
   }
 });
+
+test("one wake carries every matching post since the park point and counts the omitted ones", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "stopped" })],
+  });
+  t.after(fx.cleanup);
+  const wakes: { seqs: number[]; omitted: number | undefined }[] = [];
+  const store = await fx.open({
+    onWake: (_name, posts, _mentionsOnly, omitted) =>
+      wakes.push({ seqs: posts.map((post) => post.seq), omitted }),
+  });
+  const burst = (texts: string[]) =>
+    Promise.all(texts.map((text) => store.postMessage({ member: "coordinator", text })));
+
+  store.wait({ member: "bob", since: 0 });
+  await burst(["@bob one", "unaddressed", "@bob two"]);
+  assert.deepEqual(wakes.splice(0), [{ seqs: [1, 3], omitted: 0 }]);
+
+  store.wait({ member: "bob", since: 3 });
+  await burst(Array.from({ length: 30 }, (_, index) => `@bob m${index}`));
+  assert.deepEqual(wakes, [
+    { seqs: Array.from({ length: 25 }, (_, index) => index + 9), omitted: 5 },
+  ]);
+});

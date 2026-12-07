@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import {
@@ -194,3 +195,36 @@ test("two mentions sharing one free slot open one revival and refuse the other",
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
   assert.equal((await row(harness, "w2")).state, "stopped");
 });
+
+for (const [label, damage] of [
+  ["a deleted session file", "session"],
+  ["a deleted workspace", "workspace"],
+  ["no workspace record", "record"],
+] as const) {
+  test(`revival with ${label} leaves the member stopped with a notice`, async (t) => {
+    const harness = await createSpawnHarness();
+    t.after(harness.cleanup);
+    harness.respond([fauxAssistantMessage("done")]);
+    await addWorker(harness, { name: "w1", brief: "work", workspace: "share" });
+    await idle(harness, "w1");
+    await reload(harness, ["w1"]);
+    const saved = harness.roster.get("w1");
+    assert.ok(saved?.sessionFile && saved.workspaceRecord);
+    if (damage === "session") await rm(saved.sessionFile);
+    if (damage === "workspace") {
+      await rm(saved.workspaceRecord.path, { recursive: true, force: true });
+    }
+    if (damage === "record") await harness.roster.update("w1", { workspaceRecord: null });
+    const first = harness.sessions.get("w1");
+
+    await harness.runtime.post("coordinator", "@w1 resume");
+
+    await waitFor(
+      () => readBoardFile(harness.swarmDir),
+      (posts) => posts.some((post) => post.text.includes("could not be revived")),
+      "the failed-revival notice",
+    );
+    assert.equal(harness.roster.get("w1")?.status, "stopped");
+    assert.equal(harness.sessions.get("w1"), first);
+  });
+}

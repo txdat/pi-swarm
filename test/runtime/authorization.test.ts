@@ -80,3 +80,13 @@ test("max depth gates helper depth with a default of two", () => {
   allowed({ action: "add", caller: w1, spawnName: "h1", maxDepth: 2 });
   allowed({ action: "add", caller: h1, spawnName: "h2", maxDepth: 3 });
 });
+
+test("a caller that is no longer active may not add, kill, or switch", () => {
+  for (const status of ["killed", "stopped"] as const) {
+    const caller = member("w1", { status, state: status });
+    denied({ action: "add", caller, spawnName: "h2" }, "w1");
+    denied({ action: "kill", caller, target: scope.h1 }, "w1");
+    denied({ action: "model", caller, target: scope.h1 }, "w1");
+    allowed({ action: "status", caller });
+  }
+});

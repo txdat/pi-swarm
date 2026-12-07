@@ -76,7 +76,9 @@ const assertGone = async (target: string): Promise<void> => {
   await assert.rejects(stat(target), { code: "ENOENT" });
 };
 
-const listing = async (directory: string): Promise<string[]> => (await readdir(directory)).sort();
+/** A directory's entries, without the owner claim that exists only while a session holds it. */
+const listing = async (directory: string): Promise<string[]> =>
+  (await readdir(directory)).filter((name) => name !== "owner.json").sort();
 
 const status = async (instance: ExtensionInstance): Promise<ParsedStatus> =>
   parseStatus(await instance.call("swarm", { action: "status" }));
@@ -170,7 +172,7 @@ test("a quit prunes a managed share worktree and removes the directory", async (
   const share = await manager.prepare("w1", "share", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
-    member("w1", { state: "stopped", workspaceRecord: share }),
+    member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: share }),
   ]);
   const instance = await harness.start();
 
@@ -195,7 +197,7 @@ test("a locked workspace keeps the directory and a later quit removes it", async
   await git(harness.repo, ["worktree", "lock", share.path]);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
-    member("w1", { state: "stopped", workspaceRecord: share }),
+    member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: share }),
   ]);
   const first = await harness.start();
   const before = await listing(harness.swarmDir);
@@ -205,8 +207,8 @@ test("a locked workspace keeps the directory and a later quit removes it", async
 
   assert.deepEqual(await listing(harness.swarmDir), before);
   const kept = row(await readRoster(harness.swarmDir), "w1");
-  assert.equal(kept.status, "stopped");
-  assert.deepEqual(kept.workspaceRecord, pending.workspaceRecord);
+  assert.equal(kept.status, "killed");
+  assert.deepEqual(kept.workspaceRecord, { ...pending.workspaceRecord, cleanupPending: true });
   assert.ok((await stat(share.path)).isDirectory());
   assert.deepEqual(await worktrees(harness.repo), [share.path]);
 
@@ -255,46 +257,47 @@ test("a failing workspace removal keeps the directory without failing the quit, 
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   const orphan = path.join(harness.swarmDir, "worktrees", "w1");
-  const notARepo = path.join(harness.base, "not-a-repo");
+  const otherRepo = path.join(harness.base, "other-repo");
   await mkdir(orphan, { recursive: true });
-  await mkdir(notARepo, { recursive: true });
+  await mkdir(otherRepo, { recursive: true });
+  await initRepo(otherRepo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
     member("w1", {
       state: "stopped",
+      sessionFile: "w1.jsonl",
       workspaceRecord: {
         mode: "share",
         path: orphan,
         managed: true,
         cleanupPending: false,
-        repoRoot: notARepo,
+        repoRoot: otherRepo,
       },
     }),
   ]);
   const instance = await harness.start({ mode: "tui" });
   const before = await listing(harness.swarmDir);
 
-  // The row's repoRoot is not a Git repository, so the removal fails there without throwing.
+  // The row's repoRoot never registered the directory, so the removal fails without throwing.
   await instance.emit("session_shutdown", { reason: "quit" });
 
   assert.deepEqual(await listing(harness.swarmDir), before);
   const kept = row(await readRoster(harness.swarmDir), "w1");
-  assert.equal(kept.status, "stopped");
+  assert.equal(kept.status, "killed");
   assert.deepEqual(kept.workspaceRecord, {
     mode: "share",
     path: orphan,
     managed: true,
-    cleanupPending: false,
-    repoRoot: notARepo,
+    cleanupPending: true,
+    repoRoot: otherRepo,
   });
   assert.ok((await stat(orphan)).isDirectory());
   assert.deepEqual(instance.uiCalls.notify, []);
   assert.deepEqual(instance.uiCalls.setWidget.at(-1), ["swarm", undefined]);
 
-  // The obstacle is gone and the repo is now valid: the next quit prunes it instead of
-  // reporting it pending, and a swallowed failure is never permanent.
+  // The obstacle is gone: the next quit prunes it instead of reporting it pending, and a
+  // swallowed failure is never permanent.
   await rm(orphan, { recursive: true, force: true });
-  await initRepo(notARepo);
   const second = await harness.start({ sessionId: harness.sessionId });
   await second.emit("session_shutdown", { reason: "quit" });
 
@@ -370,8 +373,8 @@ test("a pending workspace behind an already-removed one still lets the later qui
   await git(harness.repo, ["worktree", "lock", w2.path]);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
-    member("w1", { state: "stopped", workspaceRecord: w1 }),
-    member("w2", { state: "stopped", workspaceRecord: w2 }),
+    member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: w1 }),
+    member("w2", { state: "stopped", sessionFile: "w2.jsonl", workspaceRecord: w2 }),
   ]);
   const first = await harness.start();
   const before = await readRoster(harness.swarmDir);
@@ -383,10 +386,10 @@ test("a pending workspace behind an already-removed one still lets the later qui
   assert.ok((await stat(w2.path)).isDirectory());
   assert.deepEqual(await worktrees(harness.repo), [w2.path]);
   const kept = await readRoster(harness.swarmDir);
-  for (const name of ["w1", "w2"]) {
-    assert.equal(row(kept, name).status, row(before, name).status);
-    assert.deepEqual(row(kept, name).workspaceRecord, row(before, name).workspaceRecord);
-  }
+  assert.equal(row(kept, "w1").status, row(before, "w1").status);
+  assert.deepEqual(row(kept, "w1").workspaceRecord, row(before, "w1").workspaceRecord);
+  assert.equal(row(kept, "w2").status, "killed");
+  assert.equal(row(kept, "w2").workspaceRecord?.cleanupPending, true);
 
   await git(harness.repo, ["worktree", "unlock", w2.path]);
   const second = await harness.start({ sessionId: harness.sessionId });
@@ -407,7 +410,7 @@ test("a reload leaves a stopped member's managed workspace in place until the ne
   const share = await manager.prepare("w1", "share", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
-    member("w1", { state: "stopped", workspaceRecord: share }),
+    member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: share }),
   ]);
   const instance = await harness.start();
   const before = await listing(harness.swarmDir);
@@ -438,7 +441,7 @@ test("a quit removes a branch clone with the directory", async (t) => {
   const clone = await manager.prepare("w1", "branch", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
-    member("w1", { state: "stopped", workspaceRecord: clone }),
+    member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: clone }),
   ]);
   const instance = await harness.start();
 
@@ -459,7 +462,7 @@ test("a quit still prunes a share worktree registration when the worktree folder
   const share = await manager.prepare("w1", "share", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
-    member("w1", { state: "stopped", workspaceRecord: share }),
+    member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: share }),
   ]);
 
   // Simulate external deletion of the worktree directory before quit.

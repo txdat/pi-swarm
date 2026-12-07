@@ -335,12 +335,12 @@ test("a shared static base sorts resources deterministically and filters coordin
   assert.deepEqual(skillNames(second), ["alpha", "mike", "zeta"]);
   // Monitor excludes swarm and swarm-pane, but keeps swarm-monitor.
   assert.deepEqual(skillNames(mon), ["alpha", "mike", "swarm-monitor", "zeta"]);
-  assert.deepEqual(promptNames(first), ["alpha", "mike", "zeta"]);
-  assert.deepEqual(promptNames(second), ["alpha", "mike", "zeta"]);
+  // Headless workers never expand a prompt template or render a theme, so neither is loaded.
+  assert.deepEqual(promptNames(first), []);
+  assert.deepEqual(first.getThemes().themes, []);
   assert.deepEqual(contextPaths(first), expectedContextPaths);
   assert.deepEqual(contextPaths(second), expectedContextPaths);
   assert.deepEqual(first.getSkills().skills, second.getSkills().skills);
-  assert.deepEqual(first.getPrompts().prompts, second.getPrompts().prompts);
   assert.equal(first.getAgentsFiles().agentsFiles, second.getAgentsFiles().agentsFiles);
 });
 

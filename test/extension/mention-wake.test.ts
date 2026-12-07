@@ -712,3 +712,68 @@ test("mid-turn read_board or swarm_wait suppresses redundant swarm_wake follow-u
   assert.equal(instance.pi.sent.length, 1);
   assert.match(String(instance.pi.sent[0].message.content), /#8 w1: @coordinator unread-ping/);
 });
+
+test("a parked monitor's own alert posts no prompt and the next plain post wakes it once", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "alert" })]),
+    fauxAssistantMessage("standing by"),
+  ]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "monitor",
+    brief: "watch",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("monitor").waitForIdle();
+  await idleRow(instance, "monitor");
+  assert.equal(promptsFor(harness, "monitor").length, 1);
+  assert.equal((await boardRow(instance, "monitor")).parkedMode, "anything");
+
+  harness.respond([fauxAssistantMessage("seen")]);
+  await post(instance, "plain");
+  await waitFor(
+    () => promptsFor(harness, "monitor").length,
+    (count) => count === 2,
+    "the plain post's wake",
+  );
+  await harness.sessionFor("monitor").waitForIdle();
+  assert.equal(promptsFor(harness, "monitor").length, 2);
+});
+
+test("a 60-post blast reaches the coordinator as at most 25 posts plus an omission hint", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start();
+  await instance.call("swarm", { action: "title", title: "Demo" });
+  await instance.call("swarm_wait", { since: 0 });
+  harness.respond([
+    fauxAssistantMessage(
+      Array.from({ length: 60 }, (_, index) =>
+        fauxToolCall("post_message", { text: `@coordinator n${index}` }, { id: `p${index}` }),
+      ),
+    ),
+    fauxAssistantMessage("sent"),
+  ]);
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "report",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count >= 1,
+    "the coordinator wake",
+  );
+
+  for (const sent of instance.pi.sent) {
+    const lines = String(sent.message.content).split("\n");
+    assert.ok(lines.filter((line) => line.startsWith("#")).length <= 25);
+  }
+  assert.match(String(instance.pi.sent[0]?.message.content), /older matching posts omitted/);
+});

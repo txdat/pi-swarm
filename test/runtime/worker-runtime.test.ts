@@ -7,6 +7,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { type AgentSession, createAgentSession } from "@earendil-works/pi-coding-agent";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import { WorkerRuntime } from "../../src/runtime/worker-runtime.ts";
+import type { WorkspaceRecord } from "../../src/workspace/workspace-manager.ts";
 import {
   createSpawnHarness,
   firstRequest,
@@ -401,10 +402,11 @@ test("a kill during spawn that leaves cleanup_pending persists the flag for retr
   t.after(harness.cleanup);
 
   const originalCleanup = harness.workspace.cleanup.bind(harness.workspace);
-  let failOnce = true;
+  // Both removals fail: the kill's own, and the abandoned spawn's.
+  let failures = 2;
   harness.workspace.cleanup = async (name, record) => {
-    if (failOnce && name === "w1") {
-      failOnce = false;
+    if (failures > 0 && name === "w1") {
+      failures -= 1;
       return { status: "cleanup_pending", warning: "simulated lock" };
     }
     return originalCleanup(name, record);
@@ -1187,9 +1189,12 @@ test("WorkerRuntime.open reuses cached default ModelRuntime per agentDir", async
     workspace: harness.workspace,
     agentDir: harness.agentDir,
   });
-  const cache = (
-    globalThis as unknown as Record<symbol, Map<string, Promise<unknown>> | undefined>
-  )[Symbol.for("pi-swarm.modelRuntimeCache")];
+  const scope = globalThis as unknown as Record<symbol, Map<string, Promise<unknown>> | undefined>;
+  const symbol = Symbol.for("pi-swarm.modelRuntimeCache");
+  assert.equal(scope[symbol]?.has(harness.agentDir) ?? false, false, "open created a runtime");
+  await assert.rejects(rt1.switchModel("coordinator", "coordinator", "nope/none"), /unknown model/);
+  await assert.rejects(rt2.switchModel("coordinator", "coordinator", "nope/none"), /unknown model/);
+  const cache = scope[symbol];
   assert.ok(cache !== undefined);
   assert.equal(cache.has(harness.agentDir), true);
   await rt1.dispose();
@@ -1337,4 +1342,174 @@ test("swarm(add) surfaces dirty parent warning in briefWarnings without mutating
     "path",
     "repoRoot",
   ]);
+});
+
+test("a 60-post blast reaches a worker as at most 25 posts plus an omission hint", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ready"), fauxAssistantMessage("read")]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+
+  await Promise.all(
+    Array.from({ length: 60 }, (_, index) => harness.runtime.post("coordinator", `@w1 n${index}`)),
+  );
+  await idle(harness, "w1");
+
+  const prompt = harness.prompts.get("w1")?.at(-1)?.text ?? "";
+  assert.equal(prompt.split("\n").filter((line) => line.startsWith("#")).length, 25);
+  assert.match(prompt, /35 older matching posts omitted/);
+});
+
+test("a killed spawner stops its batch before the next helper", async (t) => {
+  const hold = holdSessions();
+  const harness = await createSpawnHarness({
+    maxLiveWorkers: 10,
+    beforeSession: (name) => (name === "w1" ? undefined : hold.beforeSession(name)),
+  });
+  t.after(harness.cleanup);
+  harness.respond(Array.from({ length: 8 }, () => fauxAssistantMessage("ok")));
+  await add(harness, { name: "w1", brief: "lead" });
+  await idle(harness, "w1");
+
+  const adding = harness.actions.add("w1", { name: "h", n: 6, brief: "help" });
+  await waitFor(
+    () => harness.sessionsInFlight,
+    (open) => open === SPAWN_BOUND,
+    "a full batch window",
+  );
+  await harness.actions.kill("coordinator", "w1");
+  hold.open();
+  const added = await adding;
+
+  assert.deepEqual(added.skipped, ["h-5", "h-6"]);
+  assert.equal(harness.roster.get("h-5"), undefined);
+  assert.equal(harness.roster.get("h-6"), undefined);
+});
+
+test("a killed name is not reused while its helpers live", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond(Array.from({ length: 3 }, () => fauxAssistantMessage("ok")));
+  await add(harness, { name: "w1", brief: "lead" });
+  await idle(harness, "w1");
+  await harness.actions.add("w1", { name: "h1", brief: "help" });
+  await idle(harness, "h1");
+  await harness.actions.kill("coordinator", "w1");
+
+  await assert.rejects(add(harness, { name: "w1", brief: "again" }), /kill its helpers first/);
+
+  await harness.actions.kill("coordinator", "h1");
+  await add(harness, { name: "w1", brief: "again" });
+});
+
+test("a killed solo member does not shadow the group kill of the same base", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond(Array.from({ length: 3 }, () => fauxAssistantMessage("ok")));
+  await add(harness, { name: "g", brief: "solo" });
+  await idle(harness, "g");
+  await harness.actions.kill("coordinator", "g");
+  await add(harness, { name: "g", n: 2, brief: "group" });
+  await idle(harness, "g-1");
+  await idle(harness, "g-2");
+
+  await harness.actions.kill("coordinator", "g");
+
+  assert.equal(harness.roster.get("g-1")?.status, "killed");
+  assert.equal(harness.roster.get("g-2")?.status, "killed");
+  await assert.rejects(harness.actions.kill("coordinator", "g"), /already killed/);
+});
+
+test("a rejected spawn brief stays unread and the notice names it", async (t) => {
+  const harness = await createSpawnHarness({
+    createSession: async ({ options }) => {
+      const result = await createAgentSession(options);
+      result.session.prompt = async () => {
+        throw new Error("rejected");
+      };
+      return result;
+    },
+  });
+  t.after(harness.cleanup);
+
+  const added = await add(harness, { name: "w1", brief: "work" });
+  const briefSeq = added.members[0]?.briefSeq ?? 0;
+  const posts = await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (all) => all.some((post) => post.text.includes(`undelivered: #${briefSeq}`)),
+    "the failure notice",
+  );
+
+  assert.ok(posts.length >= 2);
+  const status = harness.board.memberTable().members.find((entry) => entry.name === "w1");
+  assert.ok((status?.readSeq ?? 0) < briefSeq);
+});
+
+test("a spawn records its managed workspace before the session starts", async (t) => {
+  const hold = holdSessions();
+  const harness = await createSpawnHarness({ beforeSession: hold.beforeSession });
+  t.after(harness.cleanup);
+
+  const outcome = add(harness, { name: "w1", brief: "work", workspace: "share" }).catch(
+    (error: unknown) => error,
+  );
+  await waitFor(
+    () => harness.sessionsInFlight,
+    (open) => open === 1,
+    "a held session",
+  );
+  assert.equal(harness.roster.get("w1")?.workspaceRecord?.managed, true);
+
+  // F14: shutdown fences the spawn, so nothing goes live or takes a turn behind it.
+  const closing = harness.runtime.shutdown(2000);
+  hold.open();
+  await Promise.all([closing, outcome]);
+
+  assert.equal(harness.runtime.isLive("w1"), false);
+  assert.deepEqual(harness.prompts.get("w1") ?? [], []);
+  assert.deepEqual(await worktrees(harness.repo), []);
+});
+
+test("a kill records its removal intent before removing the workspace", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ok")]);
+  await add(harness, { name: "w1", brief: "work", workspace: "share" });
+  await idle(harness, "w1");
+  const cleanup = harness.workspace.cleanup.bind(harness.workspace);
+  const seen: unknown[] = [];
+  harness.workspace.cleanup = async (name, record) => {
+    const document = JSON.parse(
+      await readFile(path.join(harness.swarmDir, "roster.json"), "utf8"),
+    ) as { members: { name: string; status: string; workspaceRecord: WorkspaceRecord }[] };
+    const saved = document.members.find((entry) => entry.name === name);
+    seen.push([saved?.status, saved?.workspaceRecord.cleanupPending]);
+    return cleanup(name, record);
+  };
+
+  await harness.actions.kill("coordinator", "w1");
+
+  assert.deepEqual(seen, [["killed", true]]);
+  assert.equal(harness.roster.get("w1")?.workspaceRecord?.cleanupPending, false);
+});
+
+test("shutdown fences an in-flight spawn, so it never goes live or takes a turn", async (t) => {
+  const hold = holdSessions();
+  const harness = await createSpawnHarness({ beforeSession: hold.beforeSession });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("must not run")]);
+
+  const outcome = add(harness, { name: "w1", brief: "work" }).catch((error: unknown) => error);
+  await waitFor(
+    () => harness.sessionsInFlight,
+    (open) => open === 1,
+    "a held session",
+  );
+  const closing = harness.runtime.shutdown(2000);
+  hold.open();
+  await Promise.all([closing, outcome]);
+
+  assert.equal(harness.runtime.isLive("w1"), false);
+  assert.deepEqual(harness.prompts.get("w1") ?? [], []);
 });

@@ -133,8 +133,6 @@ export interface ExtensionHarness {
     watchdog?: { scheduler?: WatchdogScheduler };
     /** The live-worker cap the host configures; omitted keeps the extension's default. */
     maxLiveWorkers?: number;
-    /** How long a worker may stay `waiting` before it is suspended; omitted never suspends. */
-    idleTimeoutMs?: number;
     /** Omit `pi.appendUsage` to simulate a minimal host mock. */
     omitAppendUsage?: boolean;
   }) => Promise<ExtensionInstance>;
@@ -264,7 +262,6 @@ export async function createExtensionHarness(
       scopedModels?: readonly Model<string>[];
       watchdog?: { scheduler?: WatchdogScheduler };
       maxLiveWorkers?: number;
-      idleTimeoutMs?: number;
       omitAppendUsage?: boolean;
     } = {},
   ): Promise<ExtensionInstance> => {
@@ -350,9 +347,6 @@ export async function createExtensionHarness(
       ...(startOptions.maxLiveWorkers === undefined
         ? {}
         : { maxLiveWorkers: startOptions.maxLiveWorkers }),
-      ...(startOptions.idleTimeoutMs === undefined
-        ? {}
-        : { idleTimeoutMs: startOptions.idleTimeoutMs }),
     });
 
     const emit = async (

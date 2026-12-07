@@ -148,7 +148,8 @@ test("an open removes a killed member's pending managed workspace and clears onl
     reported.members.map((entry) => entry.name),
     ["coordinator"],
   );
-  assert.ok(instance.activeTools().includes("read_board"));
+  // Only killed members are left, so the board tools stay inactive.
+  assert.equal(instance.activeTools().includes("read_board"), false);
 });
 
 test("a retry that cannot remove the workspace leaves it pending for the next open", async (t) => {
@@ -177,15 +178,14 @@ test("a retry that cannot remove the workspace leaves it pending for the next op
   assert.equal(pending.status, "killed");
   assert.equal(pending.sessionFile, sessionFile);
   assert.deepEqual(pending, row(before, "w1"));
-  // An open that threw would leave the swarm unbound, which an answering status and an active
-  // board tool rule out.
+  // An open that threw would leave the swarm unbound, which an answering status rules out.
   const reported = await status(first);
   assert.equal(reported.killedCount, 1);
   assert.deepEqual(
     reported.members.map((entry) => entry.name),
     ["coordinator"],
   );
-  assert.ok(first.activeTools().includes("read_board"));
+  assert.equal(first.activeTools().includes("read_board"), false);
 
   await first.emit("session_shutdown", { reason: "reload" });
   await git(harness.repo, ["worktree", "unlock", share.path]);
@@ -212,7 +212,11 @@ test("a retry never removes a workspace a member that is not killed still owns",
   await writeFile(path.join(kept.path, "keep.txt"), "kept");
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
-    member("w1", { state: "stopped", workspaceRecord: { ...kept, cleanupPending: true } }),
+    member("w1", {
+      state: "stopped",
+      sessionFile: "w1.jsonl",
+      workspaceRecord: { ...kept, cleanupPending: true },
+    }),
     member("w2", { state: "killed", workspaceRecord: { ...removed, cleanupPending: true } }),
   ]);
   const before = await readRoster(harness.swarmDir);
@@ -235,5 +239,26 @@ test("a retry never removes a workspace a member that is not killed still owns",
   assert.equal(
     view.members.some((entry) => entry.name === "w2"),
     false,
+  );
+});
+
+test("an open reclaims the workspace and row of a spawn that never dispatched", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await initRepo(harness.repo);
+  const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
+  const share = await manager.prepare("w1", "share", harness.repo);
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    member("w1", { state: "stopped", workspaceRecord: share }),
+  ]);
+
+  await harness.start();
+
+  await assertAbsent(share.path);
+  assert.deepEqual(await worktrees(harness.repo), []);
+  assert.deepEqual(
+    (await readRoster(harness.swarmDir)).members.map((entry) => entry.name),
+    ["coordinator"],
   );
 });
