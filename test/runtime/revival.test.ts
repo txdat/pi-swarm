@@ -193,9 +193,12 @@ test("two mentions sharing one free slot open one revival and refuse the other",
   );
   assert.ok(notice !== undefined);
   assert.match(notice.text, /1 live \(maxLiveWorkers 1\)/);
-  assert.deepEqual(harness.sessionCreations, ["w1", "w2", "w1"]);
-  await awaitRow(harness, "w1", (member) => member.state === "waiting");
-  assert.equal((await row(harness, "w2")).state, "stopped");
+  // Each revival checks its files before it takes the slot, so either mention may get there first.
+  assert.equal(harness.sessionCreations.length, 3);
+  const revived = harness.sessionCreations[2] ?? "";
+  assert.match(revived, /^w[12]$/);
+  await awaitRow(harness, revived, (member) => member.state === "waiting");
+  assert.equal((await row(harness, revived === "w1" ? "w2" : "w1")).state, "stopped");
 });
 
 for (const [label, damage] of [
