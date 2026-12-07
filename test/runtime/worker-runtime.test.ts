@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -1587,3 +1587,23 @@ test("a re-added name never loses its workspace to the spawn it replaced", async
   assert.equal(await exists(workspace), true, "the live g-2 lost its worktree");
   assert.ok((await worktrees(harness.repo)).some((entry) => entry.endsWith("g-2")));
 });
+
+for (const [mode, container] of [
+  ["share", "worktrees"],
+  ["branch", "clones"],
+] as const) {
+  test(`a ${mode} spawn into a leftover empty directory still records its workspace`, async (t) => {
+    const harness = await createSpawnHarness();
+    t.after(harness.cleanup);
+    const leftover = path.join(harness.swarmDir, container, "w1");
+    await mkdir(leftover, { recursive: true });
+    harness.respond([fauxAssistantMessage("ok")]);
+
+    await add(harness, { name: "w1", brief: "work", workspace: mode });
+
+    assert.equal(harness.roster.get("w1")?.workspaceRecord?.managed, true);
+    await harness.actions.kill("coordinator", "w1");
+    assert.equal(await exists(leftover), false);
+    assert.deepEqual(await worktrees(harness.repo), []);
+  });
+}
