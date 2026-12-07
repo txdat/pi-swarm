@@ -59,3 +59,21 @@ test("onCommit runs after durable commit and a throwing onCommit does not fail t
   assert.equal(committed.length, 1);
   assert.equal(committed[0]?.seq, 1);
 });
+
+test("postMessage truncates oversized posts to MAX_POST_CHARS and emits a warning", async (t) => {
+  const { MAX_POST_CHARS } = await import("../../src/board/board-store.ts");
+  const fx = await createBoardFixture({ members: [coordinator(), member("w1")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  const longText = `${"a".repeat(MAX_POST_CHARS + 500)} @w1`;
+  const receipt = await store.postMessage({ member: "coordinator", text: longText });
+  assert.equal(receipt.seq, 1);
+  assert.deepEqual(receipt.mentions, []);
+  assert.equal(receipt.warnings.length, 1);
+  assert.match(receipt.warnings[0], /truncated/);
+
+  const saved = (await readLines(fx.boardFile))[0];
+  assert.equal(saved.text.length, MAX_POST_CHARS);
+  assert.ok(saved.text.endsWith("...[truncated]"));
+});

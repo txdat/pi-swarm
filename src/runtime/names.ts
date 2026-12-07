@@ -47,15 +47,16 @@ export const taskNames = (base: string, tasks: readonly string[]): string[] => {
   return batch(base, tasks.length);
 };
 
+/** Whether `memberName` belongs to numbered group `<prefix>-<digits>`. */
+export const matchesNumberedGroup = (prefix: string, memberName: string): boolean => {
+  const leader = `${prefix}-`;
+  if (!memberName.startsWith(leader)) return false;
+  const suffix = memberName.slice(leader.length);
+  return suffix.length > 0 && /^\d+$/.test(suffix);
+};
+
 /** Live or persisted members belonging to numbered group `<prefix>-<digits>`. */
 export const groupMembers = <T extends { name: string }>(
   members: readonly T[],
   prefix: string,
-): T[] => {
-  const leader = `${prefix}-`;
-  return members.filter((member) => {
-    if (!member.name.startsWith(leader)) return false;
-    const suffix = member.name.slice(leader.length);
-    return suffix.length > 0 && /^\d+$/.test(suffix);
-  });
-};
+): T[] => members.filter((member) => matchesNumberedGroup(prefix, member.name));

@@ -164,7 +164,8 @@ test("a reload restores the board, the roster, and the stopped transitions", asy
   );
   assert.equal(harness.sessionsFor("w1").length, 1);
   const view = parseStatus(await second.call("read_board", { status: true }));
-  assert.equal(view.members.find((entry) => entry.name === "coordinator")?.parkedOn, 1);
+  assert.equal(view.members.find((entry) => entry.name === "coordinator")?.parkedOn, 0);
+  assert.equal(view.members.find((entry) => entry.name === "w1")?.parkedOn, 1);
 });
 
 test("a mention after a reload revives a stopped worker with its history", async (t) => {
@@ -233,7 +234,7 @@ test("a corrupt roster is backed up, reported, and replaced by clean state", asy
   );
 });
 
-test("a truncated board line is backed up, reported, and ignored", async (t) => {
+test("a torn final board line is truncated in place, keeping valid posts and reporting a warning", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   await writeRoster(harness.swarmDir, null, [
@@ -241,17 +242,25 @@ test("a truncated board line is backed up, reported, and ignored", async (t) => 
     member("w1"),
   ]);
   const boardFile = path.join(harness.swarmDir, "board.jsonl");
-  const contents = `${boardLine({ seq: 1, member: "coordinator", channel: "main", text: "hello" })}\n{"seq":2,`;
+  const validLine = boardLine({ seq: 1, member: "coordinator", channel: "main", text: "hello" });
+  const contents = `${validLine}\n{"seq":2,`;
   await writeFile(boardFile, contents);
 
   const instance = await harness.start({ mode: "tui" });
 
-  assert.equal(await readFile(`${boardFile}.bak`, "utf8"), contents);
+  await assert.rejects(() => stat(`${boardFile}.bak`));
+  assert.equal(await readFile(boardFile, "utf8"), `${validLine}\n`);
   const posts = parsePosts(await instance.call("read_board", {}));
-  assert.deepEqual(posts.posts, []);
+  assert.deepEqual(
+    posts.posts.map((post) => [post.seq, post.text]),
+    [[1, "hello"]],
+  );
   assert.equal(instance.uiCalls.notify.length, 1);
   assert.match(instance.uiCalls.notify[0][0], /board\.jsonl/);
   assert.ok(instance.activeTools().includes("read_board"));
+
+  const next = parsePost(await instance.call("post_message", { text: "after recovery" }));
+  assert.equal(next.seq, 2);
 });
 
 test("an out-of-order board is backed up, reported, and replaced by an empty board", async (t) => {
@@ -300,7 +309,7 @@ test("shutdown disposes workers, persists stopped, clears TUI state, and is idem
     originalDispose();
   };
 
-  await instance.emit("session_before_switch", { reason: "new" });
+  await instance.emit("session_shutdown", { reason: "reload" });
   await instance.emit("session_shutdown", { reason: "quit" });
   await instance.emit("session_shutdown", { reason: "quit" });
 
@@ -316,6 +325,27 @@ test("shutdown disposes workers, persists stopped, clears TUI state, and is idem
   assert.equal(typeof instance.uiCalls.setWidget[0][1], "function");
   assert.deepEqual(instance.uiCalls.setStatus.at(-1), ["swarm", undefined]);
   assert.ok(instance.uiCalls.setStatus.length >= 2);
+});
+
+test("cancelled session_before_switch leaves the active swarm open and responsive", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged"), fauxAssistantMessage("still alive")]);
+  const instance = await harness.start({ mode: "tui" });
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+
+  await instance.emit("session_before_switch", { reason: "new" });
+
+  assert.ok(instance.activeTools().includes("read_board"));
+  await instance.call("post_message", { text: "@w1 still here?" });
+  await waitFor(
+    () => (harness.prompts.get("w1") ?? []).length,
+    (count) => count === 2,
+    "worker w1 responds after cancelled switch",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+  assert.equal((await rosterRow(instance, "w1")).state, "waiting");
 });
 
 test("a hung abort is force-disposed within the deadline", async (t) => {
@@ -622,16 +652,17 @@ test("a coordinator settle parks in the board without writing the roster", async
   assert.equal(coordinatorRow?.parkedMode, "mentions");
 });
 
-test("a crash-healed row restores at the visible head, not at its stale park point", async (t) => {
+test("a crash-healed row restores from readSeq, not at its stale park point", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   // A member a mention revived after a suspension, then a crash: its row still reads live and
-  // carries the point of that earlier park, which is also the point of the mention it already took.
+  // carries the point of that earlier park, while readSeq records it already took #2.
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
     member("w1", {
       state: "working",
       parkedOn: 1,
+      readSeq: 2,
       sessionFile: path.join(harness.swarmDir, "crashed.jsonl"),
     }),
   ]);

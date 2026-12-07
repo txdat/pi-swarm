@@ -140,21 +140,24 @@ test("tools return compact text outputs for post_message, read_board, swarm_wait
   assert.equal(postText, "#2\nwarn: unknown mention @ghost");
 
   const readText = await callTool(harness, "w1", "read_board", {});
-  assert.equal(readText, "head: 2\n#1 coordinator: @w1 work\n#2 coordinator: two\nlines @ghost");
+  assert.equal(
+    readText,
+    "head: 2 | cursor: 2\n#1 coordinator: @w1 work\n#2 coordinator: two\nlines @ghost",
+  );
 
   const sinceText = await callTool(harness, "w1", "read_board", { since: 1 });
-  assert.equal(sinceText, "head: 2\n#2 coordinator: two\nlines @ghost");
+  assert.equal(sinceText, "head: 2 | cursor: 2\n#2 coordinator: two\nlines @ghost");
 
   const statusText = await callTool(harness, "coordinator", "swarm", { action: "status" });
   const readStatusText = await callTool(harness, "coordinator", "read_board", { status: true });
   assert.equal(statusText, readStatusText);
-  assert.match(statusText, /^title: \(none\) \| killed: 0\nname {2}state/);
-  assert.match(statusText, /coordinator {2}waiting {2}faux\/faux-1 {2}inherit:/);
+  assert.match(statusText, /^title: \(none\) \| killed: 0\nname +state +from +model +workspace/);
+  assert.match(statusText, /coordinator +waiting +- +faux\/faux-1 +inherit:/);
   assert.match(statusText, /#2@\d{2}:\d{2}(?:\n|$)/);
 
   await harness.board.postMessage({ member: "coordinator", text: "@w1 ping" });
   const unread = await callTool(harness, "w1", "swarm_wait", { since: 2 });
-  assert.equal(unread, "head: 3\n#3 coordinator: @w1 ping");
+  assert.equal(unread, "head: 3 | cursor: 3\n#3 coordinator: @w1 ping");
 
   const parked = await callTool(harness, "w1", "swarm_wait", { since: 3 });
   assert.equal(parked, "parked (since=3, mentions_only=true)");
@@ -270,10 +273,134 @@ test("swarm(add) batch formats surviving members and failed entries without thro
   for (const name of ["pool-1", "pool-3", "pool-4"]) {
     if (partialSkipped.runtime.isLive(name)) await idle(partialSkipped, name);
   }
-  assert.match(skippedText, /added pool-1/);
-  assert.match(skippedText, /added pool-3/);
-  assert.match(skippedText, /added pool-4/);
+  assert.match(skippedText, /added pool-1 \(#1, inherit:/);
+  assert.match(skippedText, /added pool-3 \(#\d+, inherit\)/);
+  assert.match(skippedText, /added pool-4 \(#\d+, inherit\)/);
   assert.doesNotMatch(skippedText, /added pool-[256]/);
   assert.match(skippedText, /failed pool-2: worker "pool-2" could not start a session: boom/);
   assert.match(skippedText, /skipped pool-5, pool-6 \(batch stopped after failure\)/);
+});
+
+test("read_board paginates across 3 pages using returned cursor without skipping", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  for (let seq = 1; seq <= 7; seq += 1) {
+    await harness.board.postMessage({ member: "coordinator", text: `post-${seq}` });
+  }
+
+  const p1 = await callTool(harness, "coordinator", "read_board", { since: 0, limit: 3 });
+  assert.equal(
+    p1,
+    "head: 7 | cursor: 3\n#1 coordinator: post-1\n#2 coordinator: post-2\n#3 coordinator: post-3",
+  );
+
+  const p2 = await callTool(harness, "coordinator", "read_board", { since: 3, limit: 3 });
+  assert.equal(
+    p2,
+    "head: 7 | cursor: 6\n#4 coordinator: post-4\n#5 coordinator: post-5\n#6 coordinator: post-6",
+  );
+
+  const p3 = await callTool(harness, "coordinator", "read_board", { since: 6, limit: 3 });
+  assert.equal(p3, "head: 7 | cursor: 7\n#7 coordinator: post-7");
+
+  const p4 = await callTool(harness, "coordinator", "read_board", { since: 7, limit: 3 });
+  assert.equal(p4, "head: 7\n(no posts)");
+});
+
+test("status table keeps compact 2-space format and includes spawner/depth lineage", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ok1"), fauxAssistantMessage("ok2")]);
+
+  await harness.actions.add("coordinator", {
+    name: "worker-alpha",
+    brief: "top",
+    model: "faux/faux-1",
+  });
+  await idle(harness, "worker-alpha");
+  await harness.actions.add("worker-alpha", {
+    name: "h1",
+    brief: "sub",
+    model: "faux/faux-1",
+  });
+  await idle(harness, "h1");
+
+  const table = await callTool(harness, "coordinator", "swarm", { action: "status" });
+  const lines = table.split("\n");
+  assert.equal(lines.length, 5);
+  assert.equal(lines[1], "name  state  from  model  workspace  park  read  lastPost");
+  assert.match(lines[2], /^coordinator {2}waiting {2}- {2}faux\/faux-1 {2}inherit:/);
+  assert.match(
+    lines[3],
+    /^worker-alpha {2}waiting {2}coordinator\(d1\) {2}faux\/faux-1 {2}inherit:/,
+  );
+  assert.match(lines[4], /^h1 {2}waiting {2}worker-alpha\(d2\) {2}faux\/faux-1 {2}inherit:/);
+});
+
+test("swarm_wait formats omission notice and post_message enforces length cap", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  for (let seq = 1; seq <= 30; seq += 1) {
+    await harness.board.postMessage({ member: "coordinator", text: `m${seq}` });
+  }
+
+  const waited = await callTool(harness, "coordinator", "swarm_wait", {
+    since: 0,
+    mentions_only: false,
+  });
+  assert.match(waited, /^head: 30 \| cursor: 30\n#6 coordinator: m6/);
+  assert.match(
+    waited,
+    /\(5 older matching posts omitted; use read_board with since < 6 for earlier posts or swarm_wait since=30 to continue\)$/,
+  );
+
+  const longOut = await callTool(harness, "coordinator", "post_message", {
+    text: "x".repeat(2500),
+  });
+  assert.match(longOut, /^#31\nwarn: post truncated from 2500 to 2000 chars$/);
+});
+
+test("worker session options pin tools when workerExtensions is none and pass thinkingLevel", async (t) => {
+  const { DEFAULT_WORKER_TOOLS, resolveWorkerTools } = await import(
+    "../../src/runtime/worker-session.ts"
+  );
+  const { createSpawnHarness: makeHarness } = await import("./spawn-fixture.ts");
+
+  assert.deepEqual(
+    resolveWorkerTools({ getDefaultTools: () => ["read", "powershell", "edit", "write"] }, "win32"),
+    ["read", "powershell", "edit", "write", "post_message", "read_board", "swarm_wait", "swarm"],
+  );
+  assert.deepEqual(resolveWorkerTools({ getDefaultTools: () => undefined }, "win32"), [
+    "read",
+    "bash",
+    "powershell",
+    "edit",
+    "write",
+    "post_message",
+    "read_board",
+    "swarm_wait",
+    "swarm",
+  ]);
+
+  const noneHarness = await makeHarness({ workerExtensions: "none" });
+  t.after(noneHarness.cleanup);
+  noneHarness.respond([fauxAssistantMessage("ok")]);
+  await noneHarness.actions.add("coordinator", {
+    name: "w1",
+    brief: "work",
+    model: "faux/faux-1",
+  });
+  await idle(noneHarness, "w1");
+  assert.deepEqual(noneHarness.options.get("w1")?.tools, [...DEFAULT_WORKER_TOOLS]);
+
+  const loadHarness = await makeHarness({ workerExtensions: "load" });
+  t.after(loadHarness.cleanup);
+  loadHarness.respond([fauxAssistantMessage("ok")]);
+  await loadHarness.actions.add("coordinator", {
+    name: "w1",
+    brief: "work",
+    model: "faux/faux-1",
+  });
+  await idle(loadHarness, "w1");
+  assert.equal(loadHarness.options.get("w1")?.tools, undefined);
 });

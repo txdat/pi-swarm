@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, unlink, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import { test } from "node:test";
@@ -333,4 +333,148 @@ test("a reopened store keeps readSeq at 0 and still delivers the posts it restor
   const wait = reopened.wait({ member: "bob", since: 0, mentionsOnly: false });
   assert.equal(wait.status, "unread");
   assert.deepEqual(wait.status === "unread" ? wait.posts.map((post) => post.seq) : [], [1, 2, 3]);
+});
+
+test("torn-tail recovery truncates only a corrupt final line, warns, and keeps #nextSeq", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const line1 = durableLine(1, "first");
+  const line2 = durableLine(2, "second");
+  await writeFile(fx.boardFile, `${line1}\n${line2}\n{"seq":3,"text":"torn`);
+
+  const warnings: string[] = [];
+  const store = await fx.open({ onWarn: (w) => warnings.push(w) });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /torn tail/);
+  assert.deepEqual(
+    store.readPosts({ member: "coordinator" }).posts.map((p) => [p.seq, p.text]),
+    [
+      [1, "first"],
+      [2, "second"],
+    ],
+  );
+  const receipt = await store.postMessage({ member: "coordinator", text: "third" });
+  assert.equal(receipt.seq, 3);
+  assert.deepEqual(
+    (await readLines(fx.boardFile)).map((p) => [p.seq, p.text]),
+    [
+      [1, "first"],
+      [2, "second"],
+      [3, "third"],
+    ],
+  );
+
+  // Mid-file corruption still rejects open.
+  await store.close();
+  await writeFile(fx.boardFile, `${line1}\n{corrupt\n${line2}\n`);
+  await assert.rejects(fx.open(), /malformed board line 2/);
+
+  // Final line valid JSON without numeric seq (e.g. `{}` or `123` or `null`) also truncates as torn tail.
+  for (const tail of ["{}", "123", "null"]) {
+    await writeFile(fx.boardFile, `${line1}\n${line2}\n${tail}`);
+    const tailWarnings: string[] = [];
+    const recovered = await fx.open({ onWarn: (w) => tailWarnings.push(w) });
+    assert.equal(tailWarnings.length, 1);
+    assert.deepEqual(
+      recovered.readPosts({ member: "coordinator" }).posts.map((p) => p.seq),
+      [1, 2],
+    );
+    assert.equal(await readFile(fx.boardFile, "utf8"), `${line1}\n${line2}\n`);
+    await recovered.close();
+  }
+
+  // Mid-file line without numeric seq still rejects open.
+  await writeFile(fx.boardFile, `${line1}\n{}\n${line2}\n`);
+  await assert.rejects(fx.open(), /no numeric seq/);
+});
+
+test("board without trailing newline normalizes newline before next append and salvages leading JSON prefix", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const line1 = durableLine(1, "first");
+  const line2 = durableLine(2, "second");
+  await writeFile(fx.boardFile, `${line1}\n${line2}`);
+
+  const store = await fx.open();
+  assert.deepEqual(
+    store.readPosts({ member: "coordinator" }).posts.map((p) => p.seq),
+    [1, 2],
+  );
+  assert.equal((await store.postMessage({ member: "coordinator", text: "third" })).seq, 3);
+  await store.close();
+
+  const reopened = await fx.open();
+  assert.deepEqual(
+    reopened.readPosts({ member: "coordinator" }).posts.map((p) => [p.seq, p.text]),
+    [
+      [1, "first"],
+      [2, "second"],
+      [3, "third"],
+    ],
+  );
+  await reopened.close();
+
+  // Leading valid JSON object prefix concatenated with a torn second object salvages the first.
+  await writeFile(fx.boardFile, `${line1}\n${line2}{"seq":3,"text":"torn`);
+  const warnings: string[] = [];
+  const salvaged = await fx.open({ onWarn: (w) => warnings.push(w) });
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(
+    salvaged.readPosts({ member: "coordinator" }).posts.map((p) => [p.seq, p.text]),
+    [
+      [1, "first"],
+      [2, "second"],
+    ],
+  );
+  assert.equal(
+    (await salvaged.postMessage({ member: "coordinator", text: "after salvage" })).seq,
+    3,
+  );
+  await salvaged.close();
+});
+
+test("first post_message on a fresh non-existent swarmDir creates the directory without ENOENT", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const nested = path.join(fx.swarmDir, "fresh-nested");
+  const store = await BoardStore.open({ swarmDir: nested, members: () => fx.members });
+  t.after(() => store.close());
+
+  const receipt = await store.postMessage({ member: "coordinator", text: "first" });
+  assert.equal(receipt.seq, 1);
+  assert.deepEqual(
+    (await readLines(path.join(nested, "board.jsonl"))).map((p) => p.text),
+    ["first"],
+  );
+  await rm(nested, { recursive: true, force: true });
+});
+
+test("group-commit coalesces concurrent posts into one durable write before dispatching wakes", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  let linesAtFirstWake = 0;
+  const store = await fx.open({
+    onWake: () => {
+      if (linesAtFirstWake === 0) linesAtFirstWake = readLinesSync(fx.boardFile).length;
+    },
+  });
+  store.wait({ member: "bob", since: 0 });
+
+  const receipts = await Promise.all([
+    store.postMessage({ member: "coordinator", text: "@bob one" }),
+    store.postMessage({ member: "coordinator", text: "two" }),
+    store.postMessage({ member: "coordinator", text: "three" }),
+  ]);
+
+  assert.deepEqual(
+    receipts.map((r) => r.seq),
+    [1, 2, 3],
+  );
+  assert.equal(linesAtFirstWake, 3);
+  assert.deepEqual(
+    (await readLines(fx.boardFile)).map((p) => p.seq),
+    [1, 2, 3],
+  );
 });

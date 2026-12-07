@@ -40,6 +40,7 @@ test("a prompt that never starts still prompts the post its recovery was handed"
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
   const session = await idleWorker(harness);
+  const initialReadSeq = harness.board.counters("w1").readSeq;
 
   const attempted: string[] = [];
   const dispatch = session.prompt.bind(session);
@@ -47,6 +48,7 @@ test("a prompt that never starts still prompts the post its recovery was handed"
   const neverStarted = new Promise<void>((_resolve, reject) => {
     failPrompt = () => reject(new Error("the prompt never started"));
   });
+  t.after(failPrompt);
   session.prompt = (text, options) => {
     attempted.push(text);
     return attempted.length === 1 ? neverStarted : dispatch(text, options);
@@ -60,13 +62,14 @@ test("a prompt that never starts still prompts the post its recovery was handed"
     "the first hand-over's prompt",
   );
 
-  // readSeq advanced for `first` on dispatch, and does NOT advance for `second` before dispatch.
+  // readSeq has NOT advanced for `first` because prompt() has not started (`preflightResult` not called).
   const second = await harness.runtime.post("coordinator", "@w1 second");
-  assert.equal(harness.board.counters("w1").readSeq, first.seq);
+  assert.equal(harness.board.counters("w1").readSeq, initialReadSeq);
 
   harness.respond([fauxAssistantMessage("woken")]);
   failPrompt();
-  await notice(harness, "the prompt never started");
+  const errPost = await notice(harness, "the prompt never started");
+  assert.match(errPost?.text ?? "", new RegExp(`undelivered: #${first.seq}\\b`));
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
   assert.equal(harness.board.counters("w1").readSeq, second.seq);
 
@@ -85,6 +88,7 @@ test("a post handed over during a recovery waits for it instead of entering the 
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
   const session = await idleWorker(harness);
+  const initialReadSeq = harness.board.counters("w1").readSeq;
 
   const attempted: string[] = [];
   const dispatch = session.prompt.bind(session);
@@ -128,8 +132,8 @@ test("a post handed over during a recovery waits for it instead of entering the 
     1,
     "a post handed over during the recovery dispatched a turn into the session being failed",
   );
-  // readSeq has not moved for second until it is actually dispatched.
-  assert.equal(harness.board.counters("w1").readSeq, first.seq);
+  // readSeq did not move for `first` (rejected before preflightResult) or `second` yet.
+  assert.equal(harness.board.counters("w1").readSeq, initialReadSeq);
 
   releaseAbort();
   await waitFor(

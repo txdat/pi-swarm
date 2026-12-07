@@ -1,3 +1,5 @@
+import path from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
@@ -5,6 +7,7 @@ import {
   type CreateAgentSessionResult,
   createAgentSession,
   DefaultResourceLoader,
+  loadSkillsFromDir,
   type ModelRuntime,
   type ResourceLoader,
   SessionManager,
@@ -28,14 +31,14 @@ export interface WorkerPromptContext {
 }
 
 const WORKER_SYSTEM_PROMPT = `<swarm_worker>
-Coordinate through the shared board with post_message, read_board, and swarm_wait.
-When a turn settles without an explicit swarm_wait call, you are automatically parked (mentions_only: true) until an @mention wakes you; no trailing swarm_wait is needed unless you want mentions_only: false.
-A wake arrives as "#<seq> <member>: <text>"; pass since=<seq> to read_board if needed, and do not re-read posts a wake already showed you.
-Post a concise summary starting with "[done]" and mentioning your spawner when you finish (keep posts <= ~1,500 chars; cite #seq and file paths instead of pasting logs or diffs).
-Use @name only as a wakeup doorbell for members who must act now, never as a CC.
-In a "share" or "branch" workspace, commit your changes before reporting done.
-You may delegate subtasks with swarm(add) for helpers, and check status/models or switch your own model with swarm.
-Your worker name, spawner, and workspace appear at the top of your initial brief message.
+Coordinate via post_message, read_board, swarm_wait, and swarm.
+When a turn settles without swarm_wait, you are automatically parked (mentions_only: true) until an @mention wakes you; omit trailing swarm_wait unless you want mentions_only: false.
+Wakes arrive as "#<seq> <member>: <text>"; pass since=<seq> to read_board if needed, and skip posts a wake already showed you.
+When finished, post a concise summary starting with "[done]" mentioning your spawner (<= ~1,500 chars; cite #seq and file paths instead of logs/diffs).
+Use @name only to wake members who must act now, never as a CC.
+In "share" or "branch" workspaces, commit changes before reporting done.
+You may spawn helpers with swarm(add) and check status/models or switch your model with swarm.
+Your name, spawner, and workspace appear at the top of your initial brief message.
 </swarm_worker>`;
 
 /**
@@ -77,6 +80,33 @@ export const settleForkedLeaf = (manager: SessionManager): string[] => {
 };
 
 export type WorkerExtensions = "load" | "none";
+export type WorkerSkills = "none" | "inherit";
+export type WorkerContextFiles = "none" | "inherit";
+export type WorkerThinkingLevel = Extract<
+  ThinkingLevel,
+  "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
+>;
+
+export const SWARM_TOOL_NAMES = ["post_message", "read_board", "swarm_wait", "swarm"] as const;
+
+export const resolveWorkerTools = (
+  settingsManager?: Pick<SettingsManager, "getDefaultTools">,
+  platform: NodeJS.Platform = process.platform,
+): string[] => {
+  const defaults = settingsManager?.getDefaultTools();
+  const hasPowershell = defaults?.includes("powershell") === true;
+  const hasBash = defaults?.includes("bash") === true;
+  const shellTools = hasPowershell
+    ? hasBash
+      ? ["bash", "powershell"]
+      : ["powershell"]
+    : platform === "win32" && defaults === undefined
+      ? ["bash", "powershell"]
+      : ["bash"];
+  return ["read", ...shellTools, "edit", "write", ...SWARM_TOOL_NAMES];
+};
+
+export const DEFAULT_WORKER_TOOLS: readonly string[] = resolveWorkerTools(undefined, "linux");
 
 export interface WorkerExtensionLoaderOptions {
   noExtensions: boolean;
@@ -125,6 +155,15 @@ export const defaultBaseResourceLoader: BaseResourceLoaderFactory = (input) =>
 
 const COORDINATOR_ONLY_SKILLS = new Set(["swarm", "swarm-pane"]);
 const MONITOR_SKILL = "swarm-monitor";
+const BUNDLED_MONITOR_SKILL_DIR = path.resolve(import.meta.dirname, "../../skills/swarm-monitor");
+
+let cachedMonitorSkill: ReturnType<typeof loadSkillsFromDir> | undefined;
+
+const bundledMonitorSkill = (): ReturnType<typeof loadSkillsFromDir> =>
+  (cachedMonitorSkill ??= loadSkillsFromDir({
+    dir: BUNDLED_MONITOR_SKILL_DIR,
+    source: "pi-swarm",
+  }));
 
 const allowSkillFor = (name: string, monitor: boolean): boolean =>
   !COORDINATOR_ONLY_SKILLS.has(name) && (monitor || name !== MONITOR_SKILL);
@@ -157,19 +196,34 @@ interface StaticResources {
   appendSystemPrompt: string[];
 }
 
-const snapshotStatic = (base: ResourceLoader): StaticResources => {
-  const rawSkills = base.getSkills();
-  const sortedSkills = [...rawSkills.skills].sort(byNameAndPath);
-  const prompts = base.getPrompts();
-  return {
-    regularSkills: {
+const snapshotStatic = (base: ResourceLoader, workerSkills: WorkerSkills): StaticResources => {
+  let regularSkills: ReturnType<ResourceLoader["getSkills"]>;
+  let monitorSkills: ReturnType<ResourceLoader["getSkills"]>;
+  if (workerSkills === "none") {
+    regularSkills = { skills: [], diagnostics: [] };
+    monitorSkills = bundledMonitorSkill();
+  } else {
+    const rawSkills = base.getSkills();
+    const sortedSkills = [...rawSkills.skills].sort(byNameAndPath);
+    regularSkills = {
       skills: sortedSkills.filter((skill) => allowSkillFor(skill.name, false)),
       diagnostics: rawSkills.diagnostics,
-    },
-    monitorSkills: {
-      skills: sortedSkills.filter((skill) => allowSkillFor(skill.name, true)),
-      diagnostics: rawSkills.diagnostics,
-    },
+    };
+    const monitorList = sortedSkills.filter((skill) => allowSkillFor(skill.name, true));
+    if (!monitorList.some((skill) => skill.name === MONITOR_SKILL)) {
+      const bundled = bundledMonitorSkill();
+      monitorSkills = {
+        skills: [...monitorList, ...bundled.skills].sort(byNameAndPath),
+        diagnostics: [...rawSkills.diagnostics, ...bundled.diagnostics],
+      };
+    } else {
+      monitorSkills = { skills: monitorList, diagnostics: rawSkills.diagnostics };
+    }
+  }
+  const prompts = base.getPrompts();
+  return {
+    regularSkills,
+    monitorSkills,
     prompts: {
       prompts: [...prompts.prompts].sort(byNameAndPath),
       diagnostics: prompts.diagnostics,
@@ -223,8 +277,9 @@ const workerOverrides = (
 export class ResourceLoaderCache {
   readonly #entries = new Map<string, Promise<unknown>>();
 
-  acquire<T>(cwd: string, agentDir: string, load: () => Promise<T>): Promise<T> {
-    const key = `${cwd}\u0000${agentDir}`;
+  acquire<T>(cwd: string, agentDir: string, load: () => Promise<T>, variant = ""): Promise<T> {
+    const key =
+      variant === "" ? `${cwd}\u0000${agentDir}` : `${cwd}\u0000${agentDir}\u0000${variant}`;
     const cached = this.#entries.get(key) as Promise<T> | undefined;
     if (cached !== undefined) return cached;
     const loading = Promise.resolve()
@@ -247,6 +302,9 @@ export interface WorkerSessionConfig {
   modelRuntime: ModelRuntime;
   sessionDir: string;
   workerExtensions?: WorkerExtensions;
+  workerSkills?: WorkerSkills;
+  workerContextFiles?: WorkerContextFiles;
+  workerThinkingLevel?: WorkerThinkingLevel;
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
   createBaseLoader?: BaseResourceLoaderFactory;
@@ -255,6 +313,7 @@ export interface WorkerSessionConfig {
 
 export interface StartWorkerSessionInput {
   cwd: string;
+  repoRoot?: string | null;
   model: WorkerModel;
   worker: WorkerPromptContext;
   forkFrom?: string;
@@ -262,6 +321,7 @@ export interface StartWorkerSessionInput {
 
 export interface ReopenWorkerSessionInput {
   cwd: string;
+  repoRoot?: string | null;
   model: WorkerModel;
   worker: WorkerPromptContext;
   sessionFile: string;
@@ -276,25 +336,37 @@ const sessionManagerFor = (sessionDir: string, input: StartWorkerSessionInput): 
 
 const resourceLoaderFor = async (
   config: WorkerSessionConfig,
-  input: { cwd: string; worker: WorkerPromptContext },
+  input: { cwd: string; repoRoot?: string | null; worker: WorkerPromptContext },
   settingsManager: SettingsManager,
   extensionOptions: WorkerExtensionLoaderOptions,
 ): Promise<ResourceLoader> => {
+  const workerSkills = config.workerSkills ?? "none";
+  const workerContextFiles = config.workerContextFiles ?? "none";
+  const staticOptions: StaticResourceLoaderOptions = {
+    ...(workerSkills === "none" ? { noSkills: true } : {}),
+    ...(workerContextFiles === "none" ? { noContextFiles: true } : {}),
+  };
+  const cacheCwd =
+    workerSkills === "none" && workerContextFiles === "none" && input.repoRoot != null
+      ? input.repoRoot
+      : input.cwd;
+  const variant = `${workerSkills}:${workerContextFiles}`;
   const create = config.createBaseLoader ?? defaultBaseResourceLoader;
   const loadStatic = async (): Promise<StaticResources> => {
     const loader = create({
-      cwd: input.cwd,
+      cwd: cacheCwd,
       agentDir: config.agentDir,
       settingsManager,
       extensionOptions: { noExtensions: true },
+      staticOptions,
     });
     await loader.reload();
-    return snapshotStatic(loader);
+    return snapshotStatic(loader, workerSkills);
   };
   const shared =
     config.resourceCache === undefined
       ? await loadStatic()
-      : await config.resourceCache.acquire(input.cwd, config.agentDir, loadStatic);
+      : await config.resourceCache.acquire(cacheCwd, config.agentDir, loadStatic, variant);
   const perWorkerCreate = extensionOptions.noExtensions ? defaultBaseResourceLoader : create;
   const loader = perWorkerCreate({
     cwd: input.cwd,
@@ -309,7 +381,12 @@ const resourceLoaderFor = async (
 
 const createWorkerSession = async (
   config: WorkerSessionConfig,
-  input: { cwd: string; model: WorkerModel; worker: WorkerPromptContext },
+  input: {
+    cwd: string;
+    repoRoot?: string | null;
+    model: WorkerModel;
+    worker: WorkerPromptContext;
+  },
   sessionManager: SessionManager,
 ): Promise<AgentSession> => {
   const settingsManager = SettingsManager.create(input.cwd, config.agentDir);
@@ -330,6 +407,10 @@ const createWorkerSession = async (
       sessionManager,
       settingsManager,
       customTools: config.customTools?.(input.worker.name) ?? [],
+      ...(extensionOptions.noExtensions ? { tools: resolveWorkerTools(settingsManager) } : {}),
+      ...(config.workerThinkingLevel === undefined
+        ? {}
+        : { thinkingLevel: config.workerThinkingLevel }),
     };
     const create = config.createSession ?? ((request) => createAgentSession(request.options));
     return create({ name: input.worker.name, options });

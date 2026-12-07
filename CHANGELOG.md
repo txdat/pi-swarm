@@ -10,6 +10,32 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-07
+
+### Added
+
+- **Lean worker settings (`pi-swarm.json`):** added `workerSkills` (`"none" | "inherit"`, default `"none"` — still providing bundled `swarm-monitor` to `monitor`/`monitor-N`), `workerContextFiles` (`"none" | "inherit"`, default `"none"`), and optional `workerThinkingLevel` (`"off" | "minimal" | "low" | "medium" | "high" | "xhigh"`), cutting ~4.9k default system-prompt tokens per worker.
+- **Platform-aware worker tool allowlist:** pins workers to `read`, resolved `bash`/`powershell`, `edit`, `write`, and the 4 swarm tools when `workerExtensions === "none"`.
+- **`read_board` paging cursor (`cursor: M`):** returns `head: N | cursor: M` whenever posts are returned so paginated reads never skip middle posts; updated `skills/swarm-monitor/SKILL.md`.
+- **Status table lineage (`from`):** restored `<spawner>(d<depth>)` lineage in `swarm({ action: "status" })` and `read_board({ status: true })`.
+- **Safe `killed` name reuse:** `swarm(add)` can now reuse a `killed` worker name once its workspace cleanup has completed (still rejecting names with `cleanupPending: true`).
+
+### Changed
+
+- **Group-committed board writes & global `ModelRuntime` cache:** `BoardStore` coalesces concurrent queued appends into a single `write` + `sync` per batch, and `WorkerRuntime` caches the default `ModelRuntime` per `agentDir` on `globalThis`.
+- **Shared static scan across `share`/`branch` worktrees:** `ResourceLoaderCache` keys by `repoRoot` when `workerSkills` and `workerContextFiles` are `"none"`; batch `swarm(add)` output omits repeated identical workspace paths.
+- **Board & wake burst caps:** enforced `MAX_POST_CHARS = 2000` on `post_message` (with `...[truncated]` marker and warning; `swarm(add)` briefs exempt) and `MAX_WAIT_POSTS = 25` on `swarm_wait` and wake/restore/revival paths (with an omitted-posts notice).
+- **Thinner runtime & prompt surface:** removed `SwarmSession`'s 9 pass-through wrappers (exposing `session.actions`), `WorkerRuntime.read`/`wait`, and unused `RosterStore.killedCount()`; unified `<prefix>-<digits>` matching (`matchesNumberedGroup`); trimmed redundant worker system-prompt and tool-description prose.
+
+### Fixed
+
+- **Torn-tail & trailing-newline recovery on `board.jsonl`:** truncates a corrupt/partial final line (salvaging a valid leading JSON object if merged) and normalizes missing trailing `\n` on load instead of moving the entire board to `.bak` and resetting `#nextSeq` to `1`.
+- **First `post_message` on a fresh swarm:** creates `<swarmDir>` (`mkdir -p`) before lazily opening `board.jsonl`, preventing `ENOENT` when posting before the first roster write.
+- **Markdown/punctuation `@mention` addressing:** matches `**@w1**`, `(@w1)`, `"@w1"`, `'@w1'`, and `[@w1]` while still blocking emails (`foo@bar`), escaped `\@`, and code spans.
+- **`readSeq` persistence & legacy reload safety:** persists `readSeq` (including for `coordinator`) on shutdown, advances coordinator `readSeq` on `swarm_wake`, trusts `Math.max(parkedOn, readSeq)` on restore, and falls back to `board.head()` for legacy rosters without `readSeq` to avoid replay storms.
+- **Spawn orphan cleanup & `maxLiveWorkers` race:** cleans up live session, workspace, and roster if posting the brief or updating the roster fails during spawn, and reserves worker slots in `#reserved` so concurrent `swarm(add)` calls cannot exceed `maxLiveWorkers`.
+- **Cancelled switch safety & bounded shutdown:** removed premature teardown in `session_before_switch` (relying on `session_shutdown`), preserved coordinator `mentions_only: false` parks across wakes, prevented `readSeq` advance when `prompt()` fails before `preflightResult`, and bounded `#settleHandlers()` with `shutdownTimeoutMs`.
+
 ## [0.3.1] - 2026-12-06
 
 ### Added

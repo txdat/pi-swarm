@@ -21,7 +21,10 @@ import { WorkerRuntime } from "../../src/runtime/worker-runtime.ts";
 import {
   type BaseResourceLoaderFactory,
   type SessionRequest,
+  type WorkerContextFiles,
   type WorkerExtensions,
+  type WorkerSkills,
+  type WorkerThinkingLevel,
   workerSystemPrompt,
 } from "../../src/runtime/worker-session.ts";
 import { WorkspaceManager } from "../../src/workspace/workspace-manager.ts";
@@ -56,6 +59,9 @@ interface CacheHarness {
 async function createCacheHarness(
   options: {
     workerExtensions?: WorkerExtensions;
+    workerSkills?: WorkerSkills;
+    workerContextFiles?: WorkerContextFiles;
+    workerThinkingLevel?: WorkerThinkingLevel;
     appendPrompts?: { static: string[]; extensions: string[] };
     staticOrder?: "descending";
   } = {},
@@ -163,6 +169,11 @@ async function createCacheHarness(
     modelRuntime,
     agentDir,
     workerExtensions: options.workerExtensions ?? "none",
+    workerSkills: options.workerSkills ?? "inherit",
+    workerContextFiles: options.workerContextFiles ?? "inherit",
+    ...(options.workerThinkingLevel === undefined
+      ? {}
+      : { workerThinkingLevel: options.workerThinkingLevel }),
     createBaseLoader,
     createSession: recordSession,
   });
@@ -543,6 +554,37 @@ test("the cache loads a key once, drops it on clear, and retries a failed load",
   );
   await cache.acquire(other, root, loader.bind(null, other));
   assert.deepEqual(built, [root, other, root, other]);
+});
+
+test("workerSkills and workerContextFiles default to none, keep swarm-monitor for monitors, and share worktree scans", async (t) => {
+  const harness = await createCacheHarness({
+    workerSkills: "none",
+    workerContextFiles: "none",
+  });
+  t.after(harness.cleanup);
+
+  await seedSkill(harness.agentDir, "custom-skill");
+  await writeFile(path.join(harness.agentDir, "AGENTS.md"), "global guidance\n");
+
+  await spawnWorker(harness, "w1", "inherit");
+  await spawnWorker(harness, "w2", "share");
+  await spawnWorker(harness, "monitor", "inherit");
+
+  const w1 = loaderOf(harness, "w1");
+  const w2 = loaderOf(harness, "w2");
+  const mon = loaderOf(harness, "monitor");
+
+  assert.deepEqual(w1.getSkills().skills, []);
+  assert.deepEqual(w1.getAgentsFiles().agentsFiles, []);
+  assert.deepEqual(w2.getSkills().skills, []);
+  assert.deepEqual(w2.getAgentsFiles().agentsFiles, []);
+  assert.deepEqual(
+    mon.getSkills().skills.map((s) => s.name),
+    ["swarm-monitor"],
+  );
+  assert.deepEqual(mon.getAgentsFiles().agentsFiles, []);
+  assert.equal(harness.loads.length, 1);
+  assert.deepEqual(harness.loads, [`${harness.repo}|${harness.agentDir}`]);
 });
 
 async function waitFor<T>(

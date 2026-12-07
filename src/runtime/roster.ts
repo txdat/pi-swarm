@@ -19,6 +19,7 @@ export interface PersistedMember {
   workspaceRecord: WorkspaceRecord | null;
   parkedOn: number | null;
   parkedMode: ParkedMode | null;
+  readSeq?: number;
 }
 
 export interface RosterMember extends PersistedMember {
@@ -51,6 +52,8 @@ const COORDINATOR = "coordinator";
 const MODES = new Set<string>(["inherit", "share", "branch"]);
 const isCounter = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= 0;
+const normalizeReadSeq = (v: unknown): number =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0;
 
 const coordinatorRecord = (model: string | null): PersistedMember => ({
   name: COORDINATOR,
@@ -126,6 +129,8 @@ function parseMember(raw: unknown, index: number, where: string): PersistedMembe
       : parkedOn !== null
         ? "mentions"
         : null;
+  const hasReadSeq = m.readSeq !== undefined;
+  const readSeq = hasReadSeq ? normalizeReadSeq(m.readSeq) : undefined;
   return {
     name: m.name,
     status,
@@ -136,6 +141,7 @@ function parseMember(raw: unknown, index: number, where: string): PersistedMembe
     workspaceRecord: parseWorkspace(m.workspaceRecord, at),
     parkedOn,
     parkedMode,
+    ...(readSeq === undefined ? {} : { readSeq }),
   };
 }
 
@@ -183,10 +189,6 @@ export class RosterStore {
     return found === undefined ? undefined : this.#project(found);
   }
 
-  killedCount(): number {
-    return this.#members.filter((member) => member.status === "killed").length;
-  }
-
   /** Update in-memory live state (`spawning | working | waiting`) with zero disk writes. */
   setLiveState(name: string, state: LiveState): void {
     const member = this.#members.find((entry) => entry.name === name);
@@ -200,12 +202,22 @@ export class RosterStore {
     validateName(input.name);
     return this.#commit(
       (draft) => {
-        if (draft.members.some((member) => member.name === input.name)) {
-          throw new Error(`member "${input.name}" already exists`);
-        }
         const spawner = draft.members.find((member) => member.name === input.spawner);
         if (spawner === undefined) {
           throw new Error(`unknown spawner "${input.spawner}" for "${input.name}"`);
+        }
+        const existingIndex = draft.members.findIndex((member) => member.name === input.name);
+        if (existingIndex >= 0) {
+          const existing = draft.members[existingIndex];
+          if (existing.status !== "killed") {
+            throw new Error(`member "${input.name}" already exists`);
+          }
+          if (existing.workspaceRecord?.cleanupPending === true) {
+            throw new Error(
+              `cannot reuse killed member name "${input.name}": workspace cleanup is still pending at "${existing.workspaceRecord.path}"`,
+            );
+          }
+          draft.members.splice(existingIndex, 1);
         }
         const member: PersistedMember = {
           name: input.name,
@@ -261,7 +273,12 @@ export class RosterStore {
   }
 
   async persistShutdown(
-    updates: readonly { name: string; parkedOn: number | null; parkedMode: ParkedMode | null }[],
+    updates: readonly {
+      name: string;
+      parkedOn: number | null;
+      parkedMode: ParkedMode | null;
+      readSeq?: number;
+    }[],
   ): Promise<void> {
     if (updates.length === 0) return;
     const byName = new Map(updates.map((entry) => [entry.name, entry]));
@@ -269,16 +286,23 @@ export class RosterStore {
       (draft) => {
         for (const member of draft.members) {
           const entry = byName.get(member.name);
-          if (entry === undefined || member.name === COORDINATOR || member.status === "killed") {
+          if (entry === undefined || member.status === "killed") {
             continue;
           }
-          member.status = "stopped";
+          if (member.name !== COORDINATOR) {
+            member.status = "stopped";
+          }
           member.parkedOn = entry.parkedOn;
           member.parkedMode = entry.parkedMode;
+          if (entry.readSeq !== undefined) {
+            member.readSeq = normalizeReadSeq(entry.readSeq);
+          }
         }
       },
       () => {
-        for (const name of byName.keys()) this.#liveStates.delete(name);
+        for (const name of byName.keys()) {
+          if (name !== COORDINATOR) this.#liveStates.delete(name);
+        }
       },
     );
   }

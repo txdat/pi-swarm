@@ -64,7 +64,7 @@ test("only the stopped transition writes a park point and mode", async (t) => {
   const parked = await createSpawnHarness();
   t.after(parked.cleanup);
   await settledWorker(parked);
-  assert.equal(parked.runtime.wait("w1", 1, false).status, "parked");
+  assert.equal(parked.actions.wait("w1", 1, false).status, "parked");
   await parked.runtime.shutdown(200);
   const stoppedWithPark = await rosterFileRow(parked, "w1");
   assert.equal(stoppedWithPark?.status, "stopped");

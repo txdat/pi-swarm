@@ -10,9 +10,8 @@ import {
   type BoardPost,
   type BoardStore,
   detail,
+  formatOmittedNotice,
   formatPostLine,
-  type ReadBoardInput,
-  type WaitResult,
 } from "../board/board-store.ts";
 import type {
   CleanupResult,
@@ -28,9 +27,12 @@ import {
   reopenWorkerSession,
   type SessionFactory,
   startWorkerSession,
+  type WorkerContextFiles,
   type WorkerExtensions,
   type WorkerModel,
   type WorkerSessionConfig,
+  type WorkerSkills,
+  type WorkerThinkingLevel,
   type WorkerToolFactory,
 } from "./worker-session.ts";
 
@@ -38,11 +40,32 @@ export type { SessionFactory, SessionRequest, WorkerToolFactory } from "./worker
 
 export const DEFAULT_MAX_LIVE_WORKERS = 8;
 
-export const LIVE_WORKER_STATES: ReadonlySet<RosterState> = new Set([
-  "spawning",
-  "working",
-  "waiting",
-]);
+const LIVE_WORKER_STATES: ReadonlySet<RosterState> = new Set(["spawning", "working", "waiting"]);
+
+const MODEL_RUNTIME_CACHE_SYMBOL = Symbol.for("pi-swarm.modelRuntimeCache");
+
+const defaultModelRuntime = (agentDir: string): Promise<ModelRuntime> => {
+  const scope = globalThis as unknown as Record<
+    symbol,
+    Map<string, Promise<ModelRuntime>> | undefined
+  >;
+  let cache = scope[MODEL_RUNTIME_CACHE_SYMBOL];
+  if (cache === undefined) {
+    cache = new Map();
+    scope[MODEL_RUNTIME_CACHE_SYMBOL] = cache;
+  }
+  const cached = cache.get(agentDir);
+  if (cached !== undefined) return cached;
+  const created = ModelRuntime.create({
+    authPath: path.join(agentDir, "auth.json"),
+    modelsPath: path.join(agentDir, "models.json"),
+  }).catch((error: unknown) => {
+    if (cache.get(agentDir) === created) cache.delete(agentDir);
+    throw error;
+  });
+  cache.set(agentDir, created);
+  return created;
+};
 
 export const liveWorkerCount = (members: Iterable<RosterMember>): number => {
   let live = 0;
@@ -61,6 +84,9 @@ export interface WorkerRuntimeOptions {
   modelRuntime?: ModelRuntime;
   agentDir?: string;
   workerExtensions?: WorkerExtensions;
+  workerSkills?: WorkerSkills;
+  workerContextFiles?: WorkerContextFiles;
+  workerThinkingLevel?: WorkerThinkingLevel;
   maxLiveWorkers?: number;
   recordUsage?: (record: UsageRecord) => void;
   customTools?: WorkerToolFactory;
@@ -102,6 +128,7 @@ interface LiveWorker {
   session: AgentSession;
   unsubscribe: () => void;
   pending: BoardPost[];
+  omitted: number;
   failure: string | null;
   dispatching: boolean;
   failing: boolean;
@@ -153,6 +180,9 @@ export class WorkerRuntime {
       modelRuntime,
       sessionDir: path.join(options.swarmDir, "sessions"),
       workerExtensions: options.workerExtensions,
+      workerSkills: options.workerSkills,
+      workerContextFiles: options.workerContextFiles,
+      workerThinkingLevel: options.workerThinkingLevel,
       customTools: options.customTools,
       createSession: options.createSession,
       createBaseLoader: options.createBaseLoader,
@@ -162,17 +192,16 @@ export class WorkerRuntime {
 
   static async open(options: WorkerRuntimeOptions): Promise<WorkerRuntime> {
     const agentDir = options.agentDir ?? getAgentDir();
-    const modelRuntime =
-      options.modelRuntime ??
-      (await ModelRuntime.create({
-        authPath: path.join(agentDir, "auth.json"),
-        modelsPath: path.join(agentDir, "models.json"),
-      }));
+    const modelRuntime = options.modelRuntime ?? (await defaultModelRuntime(agentDir));
     return new WorkerRuntime(options, modelRuntime, agentDir);
   }
 
   isLive(name: string): boolean {
     return this.#liveSession(name) !== undefined;
+  }
+
+  reservedCount(): number {
+    return this.#reserved.size;
   }
 
   sessionFile(name: string): string | undefined {
@@ -209,21 +238,6 @@ export class WorkerRuntime {
     return receipt;
   }
 
-  read(
-    caller: string,
-    input: Omit<ReadBoardInput, "member">,
-  ): { kind: "posts"; head: number; posts: BoardPost[] } {
-    return this.#board.readPosts({ ...input, member: caller });
-  }
-
-  wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult {
-    return this.#board.wait({
-      member: caller,
-      since,
-      ...(mentionsOnly === undefined ? {} : { mentionsOnly }),
-    });
-  }
-
   async spawn(input: SpawnWorkerInput): Promise<SpawnedWorker> {
     let released = false;
     const releaseTurn = (): void => {
@@ -255,7 +269,22 @@ export class WorkerRuntime {
 
     const model = this.#resolveModel(input.model);
     const spawnStartSeq = this.#board.head();
-    await this.#roster.add({ name: input.name, spawner: input.caller, model: input.model });
+    if (this.#reserved.has(input.name)) {
+      throw new Error(`member "${input.name}" is already starting or reviving`);
+    }
+    const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+    const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+    if (liveNow >= limit) {
+      throw new Error(
+        `cannot add 1 worker: ${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
+      );
+    }
+    this.#reserved.add(input.name);
+    try {
+      await this.#roster.add({ name: input.name, spawner: input.caller, model: input.model });
+    } finally {
+      this.#reserved.delete(input.name);
+    }
 
     let workspaceRecord: WorkspaceRecord;
     try {
@@ -269,6 +298,7 @@ export class WorkerRuntime {
     try {
       session = await startWorkerSession(this.#sessions, {
         cwd: workspaceRecord.path,
+        repoRoot: workspaceRecord.repoRoot,
         model,
         worker: { name: input.name },
         forkFrom: input.forkFrom,
@@ -294,6 +324,7 @@ export class WorkerRuntime {
       session,
       unsubscribe: () => undefined,
       pending: [],
+      omitted: 0,
       failure: null,
       dispatching: false,
       failing: false,
@@ -302,9 +333,9 @@ export class WorkerRuntime {
     live.unsubscribe = this.#observe(input.name, session);
     this.#live.set(input.name, live);
 
-    await input.briefOrder?.turn;
-
+    let abandoned = false;
     const abandon = async (): Promise<never> => {
+      abandoned = true;
       if (!live.disposed) {
         live.disposed = true;
         live.unsubscribe();
@@ -330,50 +361,84 @@ export class WorkerRuntime {
       return current !== undefined && current.status !== "killed";
     };
 
-    if (!stillLive()) await abandon();
+    try {
+      await input.briefOrder?.turn;
 
-    const briefText = input.brief.trimEnd();
-    const receipt = await this.#board.postMessage({
-      member: input.caller,
-      text: `@${input.name} ${briefText}`,
-    });
-    releaseTurn();
+      if (!stillLive()) await abandon();
 
-    if (!stillLive()) await abandon();
+      const briefText = input.brief.trimEnd();
+      const receipt = await this.#board.postMessage({
+        member: input.caller,
+        text: `@${input.name} ${briefText}`,
+        truncate: false,
+      });
+      releaseTurn();
 
-    await this.#roster.update(input.name, {
-      sessionFile: session.sessionFile ?? null,
-      workspaceRecord,
-    });
+      if (!stillLive()) await abandon();
 
-    if (!stillLive()) await abandon();
+      await this.#roster.update(input.name, {
+        sessionFile: session.sessionFile ?? null,
+        workspaceRecord,
+      });
 
-    // Catch any mention that landed in the spawn window before the brief was posted.
-    const window = this.#board.wait({
-      member: input.name,
-      since: spawnStartSeq,
-      mentionsOnly: true,
-    });
-    this.#board.unregisterWait(input.name);
-    if (window.status === "unread") {
-      const earlier = window.posts.filter((post) => post.seq !== receipt.seq);
-      if (earlier.length > 0) live.pending.push(...earlier);
+      if (!stillLive()) await abandon();
+
+      // Catch any mention that landed in the spawn window before the brief was posted.
+      const window = this.#board.wait({
+        member: input.name,
+        since: spawnStartSeq,
+        mentionsOnly: true,
+      });
+      this.#board.unregisterWait(input.name);
+      if (window.status === "unread") {
+        const earlier = window.posts.filter((post) => post.seq !== receipt.seq);
+        if (earlier.length > 0) live.pending.push(...earlier);
+        if (window.omitted !== undefined && window.omitted > 0) {
+          live.omitted += window.omitted;
+        }
+      }
+
+      this.#board.advanceReadSeq(input.name, receipt.seq);
+      this.#roster.setLiveState(input.name, "working");
+      const identity = `You are "${input.name}" (spawner: ${input.caller}, workspace: ${workspaceRecord.mode} ${workspaceRecord.path}).`;
+      await this.#dispatch(
+        input.name,
+        `${identity}\n#${receipt.seq} ${input.caller}: ${briefText}`,
+      );
+
+      return {
+        name: input.name,
+        state: "working",
+        model: input.model,
+        sessionFile: session.sessionFile ?? null,
+        workspaceRecord,
+        briefSeq: receipt.seq,
+        briefWarnings: [...receipt.warnings],
+      };
+    } catch (error) {
+      if (!abandoned) {
+        this.#board.unregisterWait(input.name);
+        if (!live.disposed) {
+          live.disposed = true;
+          live.unsubscribe();
+          if (this.#live.get(input.name) === live) this.#live.delete(input.name);
+          await session.abort().catch(() => undefined);
+          session.dispose();
+        }
+        const cleanup = await this.#workspace.cleanup(input.name, workspaceRecord);
+        if (cleanup.status === "cleanup_pending") {
+          await this.#roster
+            .update(input.name, {
+              status: "killed",
+              workspaceRecord: { ...workspaceRecord, cleanupPending: true },
+            })
+            .catch(() => undefined);
+        } else {
+          await this.#roster.remove(input.name).catch(() => undefined);
+        }
+      }
+      throw error;
     }
-
-    this.#board.advanceReadSeq(input.name, receipt.seq);
-    this.#roster.setLiveState(input.name, "working");
-    const identity = `You are "${input.name}" (spawner: ${input.caller}, workspace: ${workspaceRecord.mode} ${workspaceRecord.path}).`;
-    await this.#dispatch(input.name, `${identity}\n#${receipt.seq} ${input.caller}: ${briefText}`);
-
-    return {
-      name: input.name,
-      state: "working",
-      model: input.model,
-      sessionFile: session.sessionFile ?? null,
-      workspaceRecord,
-      briefSeq: receipt.seq,
-      briefWarnings: [...receipt.warnings],
-    };
   }
 
   async kill(name: string): Promise<KilledWorker> {
@@ -457,7 +522,7 @@ export class WorkerRuntime {
     return { model: ref, state: "working", switched: "waiting" };
   }
 
-  async wake(member: string, posts: readonly BoardPost[]): Promise<void> {
+  async wake(member: string, posts: readonly BoardPost[], omitted = 0): Promise<void> {
     if (this.#closed) return;
     const live = this.#live.get(member);
     const reviving = live === undefined || live.disposed;
@@ -472,6 +537,7 @@ export class WorkerRuntime {
     }
     this.#board.unregisterWait(member);
     target.pending.push(...posts);
+    if (omitted > 0) target.omitted += omitted;
     this.#track(
       this.#flushWakes(member).catch((error: unknown) =>
         this.#failWorker(member, detail(error)).catch((err: unknown) =>
@@ -516,23 +582,38 @@ export class WorkerRuntime {
     });
     try {
       await Promise.race([Promise.all(aborts), deadline]);
+      for (const worker of live) worker.session.dispose();
+      await Promise.race([this.#settleHandlers(), deadline]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
-    for (const worker of live) worker.session.dispose();
-    await this.#settleHandlers();
 
-    const updates: { name: string; parkedOn: number | null; parkedMode: ParkedMode | null }[] = [];
+    const updates: {
+      name: string;
+      parkedOn: number | null;
+      parkedMode: ParkedMode | null;
+      readSeq: number;
+    }[] = [];
+    let hasNonTrivial = false;
     for (const member of this.#roster.members()) {
-      if (member.name === COORDINATOR || member.status === "killed") continue;
+      if (member.status === "killed") continue;
       const park = this.#board.parkState(member.name);
+      const { readSeq } = this.#board.counters(member.name);
+      const parkedOn = park?.since ?? null;
+      const parkedMode = park === undefined ? null : park.mentionsOnly ? "mentions" : "anything";
+      if (member.name !== COORDINATOR || parkedOn !== null || readSeq > 0) {
+        hasNonTrivial = true;
+      }
       updates.push({
         name: member.name,
-        parkedOn: park?.since ?? null,
-        parkedMode: park === undefined ? null : park.mentionsOnly ? "mentions" : "anything",
+        parkedOn,
+        parkedMode,
+        readSeq,
       });
     }
-    await this.#roster.persistShutdown(updates).catch(() => undefined);
+    if (hasNonTrivial) {
+      await this.#roster.persistShutdown(updates).catch(() => undefined);
+    }
     this.#revivals.clear();
     this.#resources.clear();
   }
@@ -624,27 +705,45 @@ export class WorkerRuntime {
     this.#board.park(name, since, true);
   }
 
-  async #dispatch(name: string, text: string): Promise<void> {
+  async #dispatch(
+    name: string,
+    text: string,
+    undeliveredSeqs?: readonly number[],
+  ): Promise<boolean> {
     const live = this.#live.get(name);
-    if (live === undefined || live.disposed) return;
+    if (live === undefined || live.disposed) return false;
     live.dispatching = true;
     this.#roster.setLiveState(name, "working");
     const signal = started();
+    let accepted = false;
+    const onPromptFailure = (error: unknown): void => {
+      signal.resolve();
+      const undelivered =
+        !accepted && undeliveredSeqs !== undefined && undeliveredSeqs.length > 0
+          ? ` (undelivered: ${undeliveredSeqs.map((seq) => `#${seq}`).join(", ")})`
+          : "";
+      this.#track(
+        this.#failWorker(name, `${detail(error)}${undelivered}`).catch((err: unknown) =>
+          this.#reportHandlerFailure(name, err),
+        ),
+      );
+    };
     try {
-      live.session
-        .prompt(text, {
-          expandPromptTemplates: false,
-          preflightResult: () => signal.resolve(),
-        })
-        .catch((error: unknown) => {
-          signal.resolve();
-          this.#track(
-            this.#failWorker(name, detail(error)).catch((err: unknown) =>
-              this.#reportHandlerFailure(name, err),
-            ),
-          );
-        });
+      try {
+        live.session
+          .prompt(text, {
+            expandPromptTemplates: false,
+            preflightResult: () => {
+              accepted = true;
+              signal.resolve();
+            },
+          })
+          .catch(onPromptFailure);
+      } catch (error) {
+        onPromptFailure(error);
+      }
       await signal.promise;
+      return accepted;
     } finally {
       live.dispatching = false;
     }
@@ -656,9 +755,19 @@ export class WorkerRuntime {
     if (live.failing || live.dispatching || live.session.isStreaming) return;
     if (live.pending.length === 0) return;
     const posts = live.pending.splice(0, live.pending.length);
-    const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
-    if (highest > 0) this.#board.advanceReadSeq(name, highest);
-    await this.#dispatch(name, posts.map(formatPostLine).join("\n"));
+    const omitted = live.omitted;
+    live.omitted = 0;
+    const seqs = posts.map((post) => post.seq);
+    const hint = omitted > 0 && seqs.length > 0 ? `${formatOmittedNotice(omitted, seqs[0])}\n` : "";
+    const accepted = await this.#dispatch(
+      name,
+      `${hint}${posts.map(formatPostLine).join("\n")}`,
+      seqs,
+    );
+    if (accepted) {
+      const highest = seqs.reduce((max, seq) => Math.max(max, seq), 0);
+      if (highest > 0) this.#board.advanceReadSeq(name, highest);
+    }
   }
 
   async #failWorker(name: string, message: string): Promise<void> {
@@ -705,7 +814,7 @@ export class WorkerRuntime {
   #armPark(member: string, posts: readonly BoardPost[]): void {
     const since = posts.reduce((highest, post) => Math.max(highest, post.seq), 0);
     const armed = this.#board.wait({ member, since, mentionsOnly: true });
-    if (armed.status === "unread") void this.wake(member, armed.posts);
+    if (armed.status === "unread") void this.wake(member, armed.posts, armed.omitted);
   }
 
   async #revive(name: string, posts: readonly BoardPost[]): Promise<string | null> {
@@ -779,6 +888,7 @@ export class WorkerRuntime {
       try {
         const session = await reopenWorkerSession(this.#sessions, {
           cwd,
+          repoRoot: member.workspaceRecord?.repoRoot ?? null,
           model,
           worker: { name },
           sessionFile: member.sessionFile,
@@ -795,6 +905,7 @@ export class WorkerRuntime {
           session,
           unsubscribe: () => undefined,
           pending: [],
+          omitted: 0,
           failure: null,
           dispatching: false,
           failing: false,

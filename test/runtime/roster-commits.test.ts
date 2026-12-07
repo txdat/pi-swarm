@@ -94,7 +94,7 @@ test("0 roster.json writes occur across working <-> waiting, park, and wake cycl
   harness.clearCommits();
 
   // Explicit wait, post wake, working turn, and auto-park on settle all write 0 times to roster.json.
-  const park = harness.runtime.wait("w1", 1, true);
+  const park = harness.actions.wait("w1", 1, true);
   assert.deepEqual(park, { status: "parked", since: 1, mentionsOnly: true });
 
   harness.respond([fauxAssistantMessage("took it")]);

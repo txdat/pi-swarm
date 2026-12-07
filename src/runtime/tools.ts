@@ -67,7 +67,7 @@ export interface SwarmActionHandler {
   read(
     caller: string,
     input: Omit<ReadBoardInput, "member">,
-  ): { kind: "posts"; head: number; posts: BoardPost[] };
+  ): { kind: "posts"; head: number; cursor: number | null; posts: BoardPost[] };
   wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult;
 }
 
@@ -124,12 +124,14 @@ const formatPost = (receipt: PostReceipt): string =>
     ? `#${receipt.seq}`
     : `#${receipt.seq}\n${receipt.warnings.map((w) => `warn: ${w}`).join("\n")}`;
 
-const formatPosts = (head: number, posts: readonly BoardPost[]): string =>
-  posts.length === 0
-    ? `head: ${head}\n(no posts)`
-    : `head: ${head}\n${posts.map(formatPostLine).join("\n")}`;
+const formatPosts = (head: number, posts: readonly BoardPost[]): string => {
+  if (posts.length === 0) return `head: ${head}\n(no posts)`;
+  const cursor = posts[posts.length - 1].seq;
+  return `head: ${head} | cursor: ${cursor}\n${posts.map(formatPostLine).join("\n")}`;
+};
 
 const formatRow = (m: RosterRow): string => {
+  const from = m.spawner === null ? "-" : `${m.spawner}(d${m.depth})`;
   const model = m.model ?? "-";
   const ws = `${m.workspace.mode}:${m.workspace.path}`;
   const park =
@@ -138,33 +140,46 @@ const formatRow = (m: RosterRow): string => {
       : `${m.parkedOn}(${m.parkedMode === "anything" ? "any" : "mentions"})`;
   const time = m.lastPostTs ? m.lastPostTs.slice(11, 16) : "";
   const last = m.lastPostSeq === 0 ? "-" : `#${m.lastPostSeq}${time ? `@${time}` : ""}`;
-  return `${m.name}  ${m.state}  ${model}  ${ws}  ${park}  ${m.readSeq}  ${last}`;
+  return `${m.name}  ${m.state}  ${from}  ${model}  ${ws}  ${park}  ${m.readSeq}  ${last}`;
 };
 
 export const formatStatusTable = (table: SwarmStatus): string => {
   const header = `title: ${table.title ?? "(none)"} | killed: ${table.killedCount}`;
   if (table.members.length === 0) return `${header}\n(no members)`;
-  return `${header}\nname  state  model  workspace  park  read  lastPost\n${table.members.map(formatRow).join("\n")}`;
+  return `${header}\nname  state  from  model  workspace  park  read  lastPost\n${table.members.map(formatRow).join("\n")}`;
 };
 
-const formatWait = (wait: WaitResult): string =>
-  wait.status === "parked"
-    ? wait.note === undefined
+const formatWait = (wait: WaitResult): string => {
+  if (wait.status === "parked") {
+    return wait.note === undefined
       ? `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly})`
-      : `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly}) — ${wait.note}`
-    : formatPosts(wait.head, wait.posts);
+      : `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly}) — ${wait.note}`;
+  }
+  const body = formatPosts(wait.head, wait.posts);
+  if (wait.omitted === undefined || wait.omitted === 0) return body;
+  const cursor = wait.posts[wait.posts.length - 1]?.seq ?? wait.head;
+  const earliest = wait.posts[0]?.seq ?? cursor;
+  return `${body}\n(${wait.omitted} older matching posts omitted; use read_board with since < ${earliest} for earlier posts or swarm_wait since=${cursor} to continue)`;
+};
 
-const formatAdded = (result: SwarmAddResult): string =>
-  [
-    ...result.members.flatMap((m) => [
-      `added ${m.name} (#${m.briefSeq}, ${m.workspaceRecord.mode}:${m.workspaceRecord.path})`,
-      ...m.briefWarnings.map((w) => `warn: ${m.name}: ${w}`),
-    ]),
+const formatAdded = (result: SwarmAddResult): string => {
+  const seenWorkspaces = new Set<string>();
+  return [
+    ...result.members.flatMap((m) => {
+      const wsKey = `${m.workspaceRecord.mode}:${m.workspaceRecord.path}`;
+      const wsLabel = seenWorkspaces.has(wsKey) ? m.workspaceRecord.mode : wsKey;
+      seenWorkspaces.add(wsKey);
+      return [
+        `added ${m.name} (#${m.briefSeq}, ${wsLabel})`,
+        ...m.briefWarnings.map((w) => `warn: ${m.name}: ${w}`),
+      ];
+    }),
     ...(result.failed ?? []).map((f) => `failed ${f.name}: ${f.error}`),
     ...(result.skipped !== undefined && result.skipped.length > 0
       ? [`skipped ${result.skipped.join(", ")} (batch stopped after failure)`]
       : []),
   ].join("\n");
+};
 
 const formatKilled = (killed: readonly KilledWorker[]): string => {
   const head = `killed ${killed.map((k) => k.name).join(", ")}`;
@@ -181,11 +196,8 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm",
     label: "Swarm",
     description: [
-      "Manage the swarm (`add`, `status`, `models`, `model`, `kill`, `title`).",
-      "States: `spawning`, `working`, `waiting` (parked/idle), `stopped` (revived on @mention), `killed` (gone).",
-      "`add` requires non-empty `brief`; supports `n` copies (`<name>-1..n`), `tasks` slices, `workspace` (`inherit`|`share`|`branch`), and `fork`.",
-      "`kill` removes a worker (or numbered `<name>-1..k` group) permanently and deletes its `share`/`branch` workspace.",
-      "`model` switches `waiting`/`stopped` workers or self (omitted `name` = caller; omitted `model` = caller's model).",
+      "Manage swarm: `add` (requires `brief`; supports `n`, `tasks`, `workspace` `inherit`|`share`|`branch`, `fork`), `status`, `models`, `model` (omitted `name`/`model` defaults to caller), `kill` (worker or `<prefix>-1..k` group; deletes `share`/`branch` workspace), `title`.",
+      "States: `spawning`, `working`, `waiting`, `stopped`, `killed`.",
       "Workers may run `status`, `models`, `add` (helpers up to maxDepth), and `model`/`kill` on self or helpers they added.",
     ].join(" "),
     parameters: swarmParameters,
@@ -242,7 +254,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "post_message",
     label: "Post Message",
     description:
-      "Post a message to the shared board as the calling member. Mention @name, @<prefix>, or @all to wake matching members.",
+      "Post to the shared board as caller (max 2000 chars); @name, @<prefix>, or @all wakes matching members.",
     parameters: postParameters,
     execute: async (_toolCallId, params) =>
       textResult(formatPost(await actions.post(caller, params.text))),
@@ -252,7 +264,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "read_board",
     label: "Read Board",
     description:
-      "Read board posts: the 20 newest posts when `since` is omitted, up to `limit` (default 50) posts after `since`, or exact `seqs`; with `status: true`, returns the status table. Pass `since` as the last `#seq` you saw, and do not re-read a post a wake `#<seq> <member>: <text>` already showed you.",
+      "Read board posts: 20 newest without `since`, up to `limit` (default 50) after `since` (pass `cursor` to page without skipping), or exact `seqs`; `status: true` returns the status table.",
     parameters: readParameters,
     execute: async (_toolCallId, params) => {
       if (params.status === true) {
@@ -271,7 +283,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm_wait",
     label: "Swarm Wait",
     description:
-      "Park until a post after `since` mentions this member (mentions_only, default true). Returns immediately with unread posts or parked status; auto-parks mentions-only at turn end if omitted.",
+      "Park on posts after `since` (`mentions_only` default true). Returns unread posts or parked status immediately.",
     parameters: waitParameters,
     execute: async (_toolCallId, params) =>
       textResult(formatWait(actions.wait(caller, params.since, params.mentions_only))),
