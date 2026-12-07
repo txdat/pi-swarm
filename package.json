@@ -1,6 +1,6 @@
 {
   "name": "pi-swarm",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Pi swarm extension: a coordinator and named workers sharing an append-only message board.",
   "type": "module",
   "keywords": ["pi-package"],

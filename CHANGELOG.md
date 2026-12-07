@@ -10,6 +10,8 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-07
+
 Audit backlog pass 1 (#132).
 
 ### Fixed
@@ -24,6 +26,8 @@ Audit backlog pass 1 (#132).
 
 - The coordinator's `swarm` description says to call it only for a requested or active swarm (F22).
 - `ModelRuntime` is created on first use (F23); workers load no prompt templates or themes (F26); dead code removed (F27).
+- `read_board` now rejects a `limit` above 100 or more than 100 `seqs` instead of accepting them.
+- When two mentions compete for the last free worker slot, either worker may be revived; mention order no longer decides.
 
 ## [0.3.3] - 2026-12-07
 
