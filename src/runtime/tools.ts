@@ -204,7 +204,7 @@ const formatKilled = (killed: readonly KilledWorker[]): string => {
         ? [`warn: ${k.name}: workspace cleanup_pending`]
         : []),
       ...(orphans.length > 0
-        ? [`warn: ${k.name} left ${orphans.join(", ")} running (kill them by name)`]
+        ? [`warn: ${k.name} left helpers ${orphans.join(", ")} (kill them by name)`]
         : []),
     ];
   });

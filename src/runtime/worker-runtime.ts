@@ -117,7 +117,7 @@ export interface SpawnedWorker {
 export interface KilledWorker {
   name: string;
   workspace: { status: "noop" | "cleaned" | "cleanup_pending" };
-  /** Live helpers the killed member leaves behind. */
+  /** Helpers, running or stopped, the killed member leaves behind. */
   orphans?: string[];
 }
 
@@ -491,7 +491,7 @@ export class WorkerRuntime {
 
     const orphans = this.#roster
       .members()
-      .filter((helper) => helper.spawner === name && helper.status === "active")
+      .filter((helper) => helper.spawner === name && helper.status !== "killed")
       .map((helper) => helper.name);
     const record = member.workspaceRecord;
     const starting = this.#starting.has(name) && !this.#live.has(name);

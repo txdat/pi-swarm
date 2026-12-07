@@ -34,6 +34,6 @@ Manage parallel workers through `swarm`, `post_message`, `read_board`, and `swar
 
 ## Finishing and cleanup
 
-- **Group kill:** `swarm({ action: "kill", name })` kills one worker or all live authorized `<name>-<digits>` copies. A killed worker's helpers keep running: when the output warns `left <names> running`, kill them by name.
+- **Group kill:** `swarm({ action: "kill", name })` kills one worker or all live authorized `<name>-<digits>` copies. A killed worker's helpers survive it: when the output warns `left helpers <names>`, kill them by name.
 - **Land before killing:** for `share`/`branch` workers, merge/cherry-pick/inspect their committed worktrees **before** calling `kill`, because `kill` prunes the worktree/clone permanently (use `reload`/`new`/`resume` safely—worktrees survive everything except `kill` and `quit`).
 - **End cleanly:** once all work is landed and verified, post `[done] <summary>` via `post_message` starting with `[done]` and **no `@mentions`** so the watchdog clears its timer cleanly.
