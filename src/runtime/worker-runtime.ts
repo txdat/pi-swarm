@@ -832,6 +832,8 @@ export class WorkerRuntime {
       .fromOthers(name, this.#board.counters(name).readSeq)
       .filter((post) => !queued.has(post.seq));
     live.pending = [...live.pending, ...missed].sort((left, right) => left.seq - right.seq);
+    // Everything unread is queued again, including what an earlier delivery cap left out.
+    live.omitted = 0;
     live.watching = live.pending.length > 0;
   }
 

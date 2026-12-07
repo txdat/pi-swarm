@@ -473,7 +473,7 @@ export const createSwarmExtension = (
     bound.parkCoordinator();
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
     const unread = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
-    const omitted = pendingOmitted;
+    let omitted = pendingOmitted;
     pendingOmitted = 0;
     // The same debt as a worker's: what was posted during an anything-park's turn.
     if (watching) {
@@ -482,6 +482,8 @@ export const createSwarmExtension = (
         ...bound.board.fromOthers(COORDINATOR, readSeq).filter((post) => !queued.has(post.seq)),
       );
       unread.sort((left, right) => left.seq - right.seq);
+      // As for a worker: the capped-out posts are back in the list, to be counted once.
+      omitted = 0;
     }
     watching = watching && unread.length > 0;
     if (unread.length === 0) return;
