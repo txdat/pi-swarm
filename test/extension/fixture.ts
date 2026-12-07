@@ -527,6 +527,8 @@ export const toolText = (result: { content: { type: string; text: string }[] }):
 export interface ParsedStatusRow {
   name: string;
   state: string;
+  spawner: string | null;
+  depth: number;
   model: string | null;
   workspace: { mode: string; path: string };
   parkedOn: number | null;
@@ -555,7 +557,18 @@ export const parseStatus = (result: {
   const members: ParsedStatusRow[] = [];
   for (const line of lines.slice(2)) {
     if (line.trim() === "") continue;
-    const [name, state, rawModel, rawWs, rawPark, rawRead, rawLast] = line.split("  ");
+    const [name, state, rawFrom, rawModel, rawWs, rawPark, rawRead, rawLast] = line
+      .trim()
+      .split(/ {2,}/);
+    let spawner: string | null = null;
+    let depth = 0;
+    if (rawFrom !== "-") {
+      const m = /^(.+)\(d(\d+)\)$/.exec(rawFrom);
+      if (m !== null) {
+        spawner = m[1];
+        depth = Number(m[2]);
+      }
+    }
     const colon = rawWs.indexOf(":");
     const workspace = {
       mode: colon >= 0 ? rawWs.slice(0, colon) : rawWs,
@@ -582,6 +595,8 @@ export const parseStatus = (result: {
     members.push({
       name,
       state,
+      spawner,
+      depth,
       model: rawModel === "-" ? null : rawModel,
       workspace,
       parkedOn,
@@ -596,22 +611,28 @@ export const parseStatus = (result: {
 
 export const parsePosts = (result: {
   content: { type: string; text: string }[];
-}): { kind: "posts"; head: number; posts: { seq: number; member: string; text: string }[] } => {
+}): {
+  kind: "posts";
+  head: number;
+  cursor: number | null;
+  posts: { seq: number; member: string; text: string }[];
+} => {
   const text = toolText(result);
   const firstNl = text.indexOf("\n");
   const headLine = firstNl >= 0 ? text.slice(0, firstNl) : text;
-  const headMatch = /^head: (\d+)$/.exec(headLine);
+  const headMatch = /^head: (\d+)(?: \| cursor: (\d+))?$/.exec(headLine);
   if (headMatch === null) throw new Error(`unexpected read_board header: ${headLine}`);
   const head = Number(headMatch[1]);
+  const cursor = headMatch[2] === undefined ? null : Number(headMatch[2]);
   const body = firstNl >= 0 ? text.slice(firstNl + 1) : "";
-  if (body === "(no posts)" || body === "") return { kind: "posts", head, posts: [] };
+  if (body === "(no posts)" || body === "") return { kind: "posts", head, cursor, posts: [] };
   const chunks = body.split(/\n(?=#\d+ [a-z0-9_-]+: )/);
   const posts = chunks.map((chunk) => {
     const m = /^#(\d+) ([a-z0-9_-]+): ([\s\S]*)$/.exec(chunk);
     if (m === null) throw new Error(`unexpected post chunk: ${chunk}`);
     return { seq: Number(m[1]), member: m[2], text: m[3] };
   });
-  return { kind: "posts", head, posts };
+  return { kind: "posts", head, cursor, posts };
 };
 
 export const parsePost = (result: {

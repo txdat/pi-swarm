@@ -263,3 +263,32 @@ test("the CT-1 clause states the read window, head, and seq lookup", async () =>
   assert.ok(clause.includes("default 20"), `tail window defaults to 20: ${clause}`);
   assert.ok(clause.includes("head:"), `returns head: ${clause}`);
 });
+
+test("readPosts returns cursor for multi-page iteration without skipping posts", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w1")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 7; seq++) {
+    await store.postMessage({ member: "coordinator", text: `m${seq}` });
+  }
+
+  const page1 = store.readPosts({ member: "w1", since: 0, limit: 3 });
+  assert.equal(page1.head, 7);
+  assert.equal(page1.cursor, 3);
+  assert.deepEqual(postSeqs(page1), [1, 2, 3]);
+
+  const page2 = store.readPosts({ member: "w1", since: page1.cursor ?? 0, limit: 3 });
+  assert.equal(page2.head, 7);
+  assert.equal(page2.cursor, 6);
+  assert.deepEqual(postSeqs(page2), [4, 5, 6]);
+
+  const page3 = store.readPosts({ member: "w1", since: page2.cursor ?? 0, limit: 3 });
+  assert.equal(page3.head, 7);
+  assert.equal(page3.cursor, 7);
+  assert.deepEqual(postSeqs(page3), [7]);
+
+  const page4 = store.readPosts({ member: "w1", since: page3.cursor ?? 0, limit: 3 });
+  assert.equal(page4.head, 7);
+  assert.equal(page4.cursor, null);
+  assert.deepEqual(postSeqs(page4), []);
+});

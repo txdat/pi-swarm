@@ -6,6 +6,7 @@ import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { type AgentSession, createAgentSession } from "@earendil-works/pi-coding-agent";
 import type { BoardPost } from "../../src/board/board-store.ts";
+import { WorkerRuntime } from "../../src/runtime/worker-runtime.ts";
 import {
   createSpawnHarness,
   firstRequest,
@@ -1135,4 +1136,80 @@ test("a mention landing during roster.update after receipt.seq is caught in the 
   assert.equal(dispatched.length, 2);
   assert.match(dispatched[0], /#1 coordinator: work$/);
   assert.equal(dispatched[1], "#2 coordinator: @w1 late window note");
+});
+
+test("killed worker name can be reused after cleanup and blocks while cleanupPending is true", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("first run")]);
+  await add(harness, { name: "w1", brief: "first" });
+  await idle(harness, "w1");
+  await harness.actions.kill("coordinator", "w1");
+
+  harness.respond([fauxAssistantMessage("second run")]);
+  const reused = await add(harness, { name: "w1", brief: "second" });
+  await idle(harness, "w1");
+  assert.equal(reused.members[0]?.name, "w1");
+
+  await harness.actions.kill("coordinator", "w1");
+  await harness.roster.update("w1", {
+    workspaceRecord: {
+      mode: "share",
+      path: path.join(harness.swarmDir, "worktrees", "w1"),
+      managed: true,
+      cleanupPending: true,
+      repoRoot: harness.repo,
+    },
+  });
+  await assert.rejects(add(harness, { name: "w1", brief: "blocked" }), /cleanup is still pending/);
+});
+
+test("WorkerRuntime.open reuses cached default ModelRuntime per agentDir", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  const rt1 = await WorkerRuntime.open({
+    swarmDir: harness.swarmDir,
+    coordinatorCwd: harness.repo,
+    roster: harness.roster,
+    board: harness.board,
+    workspace: harness.workspace,
+    agentDir: harness.agentDir,
+  });
+  const rt2 = await WorkerRuntime.open({
+    swarmDir: harness.swarmDir,
+    coordinatorCwd: harness.repo,
+    roster: harness.roster,
+    board: harness.board,
+    workspace: harness.workspace,
+    agentDir: harness.agentDir,
+  });
+  const cache = (
+    globalThis as unknown as Record<symbol, Map<string, Promise<unknown>> | undefined>
+  )[Symbol.for("pi-swarm.modelRuntimeCache")];
+  assert.ok(cache !== undefined);
+  assert.equal(cache.has(harness.agentDir), true);
+  await rt1.dispose();
+  await rt2.dispose();
+});
+
+test("spawn brief longer than MAX_POST_CHARS is posted to the board untruncated with trailing mentions intact", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("done"), fauxAssistantMessage("done2")]);
+
+  await add(harness, { name: "w2", brief: "helper" });
+  await idle(harness, "w2");
+
+  const longBrief = `${"x".repeat(2400)} end @w2`;
+  const added = await add(harness, { name: "w1", brief: longBrief });
+  await idle(harness, "w1");
+
+  assert.deepEqual(added.members[0]?.briefWarnings, []);
+  const posts = await readBoardFile(harness.swarmDir);
+  assert.equal(posts[1]?.text, `@w1 ${longBrief}`);
+  assert.deepEqual(posts[1]?.mentions, ["w1", "w2"]);
+  assert.equal(
+    harness.prompts.get("w1")?.[0]?.text,
+    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#2 coordinator: ${longBrief}`,
+  );
 });

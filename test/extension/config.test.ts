@@ -63,18 +63,24 @@ test("a host setting overrides the user file and defaults workerExtensions to no
   assert.deepEqual(resolveSettings({ maxLiveWorkers: 6 }, loaded.settings), {
     maxLiveWorkers: 6,
     workerExtensions: "none",
+    workerSkills: "none",
+    workerContextFiles: "none",
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
   });
   assert.deepEqual(resolveSettings({ workerExtensions: "load" }, loaded.settings), {
     maxLiveWorkers: 3,
     workerExtensions: "load",
+    workerSkills: "none",
+    workerContextFiles: "none",
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
   });
   assert.deepEqual(resolveSettings({ watchdogIntervalMs: 50 }, loaded.settings), {
     maxLiveWorkers: 3,
     workerExtensions: "none",
+    workerSkills: "none",
+    workerContextFiles: "none",
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 50,
   });
@@ -152,4 +158,63 @@ test("a bad user file is reported where the user can see it and the swarm still 
     instance.uiCalls.notify.some(([, type]) => type === "error"),
     false,
   );
+});
+
+test("workerSkills, workerContextFiles, and workerThinkingLevel parse, warn on invalid, and reach worker sessions", async (t) => {
+  const validDir = await agentDirWith(
+    JSON.stringify({
+      workerSkills: "inherit",
+      workerContextFiles: "inherit",
+      workerThinkingLevel: "high",
+    }),
+  );
+  t.after(validDir.cleanup);
+  const loaded = await loadUserSettings(validDir.dir);
+  assert.deepEqual(loaded.warnings, []);
+  assert.deepEqual(loaded.settings, {
+    workerSkills: "inherit",
+    workerContextFiles: "inherit",
+    workerThinkingLevel: "high",
+  });
+  assert.deepEqual(resolveSettings({}, loaded.settings), {
+    workerExtensions: "none",
+    workerSkills: "inherit",
+    workerContextFiles: "inherit",
+    workerThinkingLevel: "high",
+  });
+
+  const invalidDir = await agentDirWith(
+    JSON.stringify({
+      workerSkills: "all",
+      workerContextFiles: true,
+      workerThinkingLevel: "turbo",
+    }),
+  );
+  t.after(invalidDir.cleanup);
+  const bad = await loadUserSettings(invalidDir.dir);
+  assert.deepEqual(bad.settings, {});
+  assert.equal(bad.warnings.length, 3);
+
+  const recordedOptions: Record<string, unknown>[] = [];
+  const harness = await createExtensionHarness({
+    beforeSession: (request) => {
+      recordedOptions.push(request.options as unknown as Record<string, unknown>);
+    },
+  });
+  t.after(harness.cleanup);
+  await writeFile(
+    path.join(harness.agentDir, USER_CONFIG_FILE),
+    JSON.stringify({ workerThinkingLevel: "low" }),
+  );
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  harness.respond([fauxAssistantMessage("ready")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "work",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  assert.equal(recordedOptions[0]?.thinkingLevel, "low");
 });

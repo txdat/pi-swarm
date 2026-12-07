@@ -25,7 +25,12 @@ import {
   type SpawnedWorker,
   WorkerRuntime,
 } from "../runtime/worker-runtime.ts";
-import type { WorkerExtensions } from "../runtime/worker-session.ts";
+import type {
+  WorkerContextFiles,
+  WorkerExtensions,
+  WorkerSkills,
+  WorkerThinkingLevel,
+} from "../runtime/worker-session.ts";
 import { exists, WorkspaceManager } from "../workspace/workspace-manager.ts";
 import { StallWatchdog, type WatchdogScheduler } from "./watchdog.ts";
 
@@ -55,6 +60,9 @@ export interface SwarmSessionOptions {
   modelRuntime?: ModelRuntime;
   createSession?: SessionFactory;
   workerExtensions?: WorkerExtensions;
+  workerSkills?: WorkerSkills;
+  workerContextFiles?: WorkerContextFiles;
+  workerThinkingLevel?: WorkerThinkingLevel;
   watchdogIntervalMs?: number;
   watchdogScheduler?: WatchdogScheduler;
   shutdownTimeoutMs: number;
@@ -114,7 +122,14 @@ async function openBoard(
   onWake: (member: string, posts: BoardPost[]) => void,
   onCommit: (post: BoardPost) => void,
 ): Promise<BoardStore> {
-  const open = () => BoardStore.open({ swarmDir, members, onWake, onCommit });
+  const open = () =>
+    BoardStore.open({
+      swarmDir,
+      members,
+      onWake,
+      onCommit,
+      onWarn: (warning) => options.notify(`pi-swarm: ${warning}`, "warning"),
+    });
   try {
     return await open();
   } catch (error) {
@@ -366,11 +381,15 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     },
 
     read(caller: string, input) {
-      return deps.runtime.read(caller, input);
+      return deps.board.readPosts({ ...input, member: caller });
     },
 
     wait(caller: string, since: number, mentionsOnly?: boolean) {
-      const result = deps.runtime.wait(caller, since, mentionsOnly);
+      const result = deps.board.wait({
+        member: caller,
+        since,
+        ...(mentionsOnly === undefined ? {} : { mentionsOnly }),
+      });
       if (result.status === "unread") {
         const lastSeq = result.posts.at(-1)?.seq ?? 0;
         if (lastSeq > 0) deps.board.advanceReadSeq(caller, lastSeq);
@@ -387,15 +406,15 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
  * One Pi session's swarm: owns roster, flat board, workspace manager, worker runtime, watchdog,
  * and swarm actions without circular late-binding.
  */
-export class SwarmSession implements SwarmActionHandler {
+export class SwarmSession {
   readonly swarmDir: string;
   readonly roster: RosterStore;
   readonly board: BoardStore;
   readonly workspace: WorkspaceManager;
   readonly runtime: WorkerRuntime;
   readonly watchdog: StallWatchdog;
+  readonly actions: SwarmActionHandler;
   readonly active: boolean;
-  readonly #actions: SwarmActionHandler;
   readonly #shutdownTimeoutMs: number;
   readonly #listeners: Set<() => void>;
   #closed = false;
@@ -418,7 +437,7 @@ export class SwarmSession implements SwarmActionHandler {
     this.workspace = input.workspace;
     this.runtime = input.runtime;
     this.watchdog = input.watchdog;
-    this.#actions = input.actions;
+    this.actions = input.actions;
     this.active = input.active;
     this.#shutdownTimeoutMs = input.shutdownTimeoutMs;
     this.#listeners = input.listeners;
@@ -481,6 +500,13 @@ export class SwarmSession implements SwarmActionHandler {
       ...(options.workerExtensions === undefined
         ? {}
         : { workerExtensions: options.workerExtensions }),
+      ...(options.workerSkills === undefined ? {} : { workerSkills: options.workerSkills }),
+      ...(options.workerContextFiles === undefined
+        ? {}
+        : { workerContextFiles: options.workerContextFiles }),
+      ...(options.workerThinkingLevel === undefined
+        ? {}
+        : { workerThinkingLevel: options.workerThinkingLevel }),
       ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
       ...(options.recordUsage === undefined ? {} : { recordUsage: options.recordUsage }),
       customTools: (name) => {
@@ -518,8 +544,14 @@ export class SwarmSession implements SwarmActionHandler {
     });
 
     for (const member of roster.members()) {
+      const readSeq = member.readSeq ?? 0;
+      if (readSeq > 0) board.advanceReadSeq(member.name, readSeq);
+    }
+
+    for (const member of roster.members()) {
       if (member.status === "killed" || member.state === "spawning") continue;
-      const since = member.parkedOn ?? board.head();
+      const readSeq = member.readSeq ?? 0;
+      const since = member.parkedOn !== null ? Math.max(member.parkedOn, readSeq) : readSeq;
       const mentionsOnly = member.parkedMode !== "anything";
       const parked = board.wait({ member: member.name, since, mentionsOnly });
       if (parked.status === "unread") {
@@ -543,49 +575,14 @@ export class SwarmSession implements SwarmActionHandler {
     });
   }
 
-  add(caller: string, input: SwarmAddInput) {
-    return this.#actions.add(caller, input);
-  }
-
-  kill(caller: string, name: string) {
-    return this.#actions.kill(caller, name);
-  }
-
-  model(caller: string, input: SwarmModelInput) {
-    return this.#actions.model(caller, input);
-  }
-
-  status(caller: string) {
-    return this.#actions.status(caller);
-  }
-
-  models(caller: string, options?: { all?: boolean }) {
-    return this.#actions.models(caller, options);
-  }
-
-  title(caller: string, title: string) {
-    return this.#actions.title(caller, title);
-  }
-
-  post(caller: string, text: string) {
-    return this.#actions.post(caller, text);
-  }
-
-  read(caller: string, input: Parameters<SwarmActionHandler["read"]>[1]) {
-    return this.#actions.read(caller, input);
-  }
-
-  wait(caller: string, since: number, mentionsOnly?: boolean) {
-    return this.#actions.wait(caller, since, mentionsOnly);
-  }
-
   setCoordinatorState(state: "working" | "waiting"): void {
     this.roster.setLiveState(COORDINATOR, state);
   }
 
   parkCoordinator(): void {
     if (this.board.isParked(COORDINATOR)) return;
-    this.board.park(COORDINATOR, this.board.head(), true);
+    const since = Math.max(this.board.counters(COORDINATOR).readSeq, this.board.head());
+    this.board.park(COORDINATOR, since, true);
   }
 
   async close(): Promise<void> {

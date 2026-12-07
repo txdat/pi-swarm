@@ -13,7 +13,12 @@ import { type BoardPost, detail, formatPostLine } from "../board/board-store.ts"
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
-import type { WorkerExtensions } from "../runtime/worker-session.ts";
+import type {
+  WorkerContextFiles,
+  WorkerExtensions,
+  WorkerSkills,
+  WorkerThinkingLevel,
+} from "../runtime/worker-session.ts";
 import { renderStatus, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
 import { SwarmPanel } from "../ui/panel.ts";
 import { readPlan } from "../ui/plan.ts";
@@ -39,6 +44,9 @@ const COORDINATOR_GUIDELINES = [
 export interface UserSettings {
   maxLiveWorkers?: number;
   workerExtensions?: WorkerExtensions;
+  workerSkills?: WorkerSkills;
+  workerContextFiles?: WorkerContextFiles;
+  workerThinkingLevel?: WorkerThinkingLevel;
   shutdownTimeoutMs?: number;
   watchdogIntervalMs?: number;
 }
@@ -64,14 +72,22 @@ export interface SwarmExtensionHandle {
 const SETTING_KEYS = new Set([
   "maxLiveWorkers",
   "workerExtensions",
+  "workerSkills",
+  "workerContextFiles",
+  "workerThinkingLevel",
   "shutdownTimeoutMs",
   "watchdogIntervalMs",
 ]);
+
+const THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh"]);
 
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const isExtensions = (v: unknown): v is WorkerExtensions => v === "none" || v === "load";
+const isInheritOrNone = (v: unknown): v is "none" | "inherit" => v === "none" || v === "inherit";
+const isThinkingLevel = (v: unknown): v is WorkerThinkingLevel =>
+  typeof v === "string" && THINKING_LEVELS.has(v);
 
 export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSettings> => {
   let raw: string;
@@ -117,6 +133,23 @@ export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSett
       warnings.push(`${USER_CONFIG_FILE}: ignoring "workerExtensions": expected "load" or "none"`);
     }
   }
+  const modeField = (key: "workerSkills" | "workerContextFiles"): void => {
+    const value = doc[key];
+    if (value === undefined) return;
+    if (isInheritOrNone(value)) settings[key] = value;
+    else warnings.push(`${USER_CONFIG_FILE}: ignoring "${key}": expected "inherit" or "none"`);
+  };
+  modeField("workerSkills");
+  modeField("workerContextFiles");
+  if (doc.workerThinkingLevel !== undefined) {
+    if (isThinkingLevel(doc.workerThinkingLevel)) {
+      settings.workerThinkingLevel = doc.workerThinkingLevel;
+    } else {
+      warnings.push(
+        `${USER_CONFIG_FILE}: ignoring "workerThinkingLevel": expected "off", "minimal", "low", "medium", "high", or "xhigh"`,
+      );
+    }
+  }
   return { settings, warnings };
 };
 
@@ -130,6 +163,15 @@ export const resolveSettings = (
   const workerExtensions = isExtensions(explicit.workerExtensions)
     ? explicit.workerExtensions
     : (file.workerExtensions ?? "none");
+  const workerSkills = isInheritOrNone(explicit.workerSkills)
+    ? explicit.workerSkills
+    : (file.workerSkills ?? "none");
+  const workerContextFiles = isInheritOrNone(explicit.workerContextFiles)
+    ? explicit.workerContextFiles
+    : (file.workerContextFiles ?? "none");
+  const workerThinkingLevel = isThinkingLevel(explicit.workerThinkingLevel)
+    ? explicit.workerThinkingLevel
+    : file.workerThinkingLevel;
   const shutdownTimeoutMs = isPosInt(explicit.shutdownTimeoutMs)
     ? explicit.shutdownTimeoutMs
     : file.shutdownTimeoutMs;
@@ -139,6 +181,9 @@ export const resolveSettings = (
   return {
     ...(maxLiveWorkers === undefined ? {} : { maxLiveWorkers }),
     workerExtensions,
+    workerSkills,
+    workerContextFiles,
+    ...(workerThinkingLevel === undefined ? {} : { workerThinkingLevel }),
     ...(shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs }),
     ...(watchdogIntervalMs === undefined ? {} : { watchdogIntervalMs }),
   };
@@ -160,6 +205,7 @@ export const createSwarmExtension = (
   let closed = false;
   let active = false;
   let wakeBuffer: BoardPost[] = [];
+  let pendingOpenWakes: BoardPost[] = [];
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   let bufferParked = false;
   const wakeDebounceMs = options.coordinatorWakeMs ?? COORDINATOR_WAKE_DEBOUNCE_MS;
@@ -189,6 +235,7 @@ export const createSwarmExtension = (
       session?.board.unregisterWait(COORDINATOR);
     }
     wakeBuffer = [];
+    pendingOpenWakes = [];
   };
 
   const flushCoordinatorWake = (): void => {
@@ -201,6 +248,8 @@ export const createSwarmExtension = (
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
     const posts = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
     if (posts.length === 0) return;
+    const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
+    if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
     // Keep the buffer park armed until `agent_start` transitions coordinator to `"working"` so
     // any `@coordinator` post arriving between sendMessage and `agent_start` is never dropped.
     pi.sendMessage(
@@ -318,7 +367,7 @@ export const createSwarmExtension = (
   const register = (bound: SwarmSession): void => {
     const [swarm, postMessage, readBoard, swarmWait] = createWorkerTools({
       caller: COORDINATOR,
-      actions: bound,
+      actions: bound.actions,
     });
     if (!swarm || !postMessage || !readBoard || !swarmWait) {
       throw new Error("the coordinator tool set is incomplete");
@@ -400,6 +449,8 @@ export const createSwarmExtension = (
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
     const unread = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
     if (unread.length === 0) return;
+    const highest = unread.reduce((max, post) => Math.max(max, post.seq), 0);
+    if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
     bufferParked = true;
     pi.sendMessage(
       {
@@ -456,6 +507,13 @@ export const createSwarmExtension = (
         ...(settings.workerExtensions === undefined
           ? {}
           : { workerExtensions: settings.workerExtensions }),
+        ...(settings.workerSkills === undefined ? {} : { workerSkills: settings.workerSkills }),
+        ...(settings.workerContextFiles === undefined
+          ? {}
+          : { workerContextFiles: settings.workerContextFiles }),
+        ...(settings.workerThinkingLevel === undefined
+          ? {}
+          : { workerThinkingLevel: settings.workerThinkingLevel }),
         ...(settings.watchdogIntervalMs === undefined
           ? {}
           : { watchdogIntervalMs: settings.watchdogIntervalMs }),
@@ -470,12 +528,21 @@ export const createSwarmExtension = (
           ? { recordUsage: (record: UsageRecord) => pi.appendUsage(record) }
           : {}),
         notify: (message, type) => notifyTui(ctx, message, type),
-        wakeCoordinator: queueCoordinatorWake,
+        wakeCoordinator: (posts) => {
+          if (session === undefined) {
+            pendingOpenWakes.push(...posts);
+            return;
+          }
+          queueCoordinatorWake(posts);
+        },
       });
       session = bound;
       register(bound);
       await syncCoordinatorModel(ctx, bound, modelRef(ctx.model));
       setActive(ctx, bound.active);
+      if (pendingOpenWakes.length > 0) {
+        queueCoordinatorWake(pendingOpenWakes.splice(0, pendingOpenWakes.length));
+      }
     } catch (error) {
       session = undefined;
       active = false;

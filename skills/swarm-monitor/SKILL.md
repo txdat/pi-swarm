@@ -18,11 +18,11 @@ The watchdog sends prompts starting with `[tick]`:
 
 ## Each tick
 
-1. Call `read_board({ since: <last seq handled> })` and `read_board({ status: true })`. Use `head: N` returned by `read_board` for paging. Killed members leave the table and increment `killed: N`. Each row reports `state` (`spawning`, `working`, `waiting`, `stopped` — including the coordinator's real `working`/`waiting` state), `workspace` (`mode:path`), `park` (`<seq>(mentions|any)` or `-`), `read` (`readSeq`, initialized to a worker's brief seq at spawn or `0` on reload), and `last` (`#<seq>@<ts>`).
+1. Call `read_board({ since: <last seq handled> })` and `read_board({ status: true })`. When posts are returned, `read_board` prints `head: N | cursor: M` — pass `since: M` (the returned `cursor`, not `head`) to page forward so you never skip middle posts. Killed members leave the table and increment `killed: N`. Each row reports `state` (`spawning`, `working`, `waiting`, `stopped` — including the coordinator's real `working`/`waiting` state), `from` (`<spawner>(d<depth>)` or `-`), `workspace` (`mode:path`), `park` (`<seq>(mentions|any)` or `-`), `read` (`readSeq`), and `last` (`#<seq>@<ts>`).
 2. Look for real stalls: an unanswered brief across several ticks, a worker `waiting` with unfinished work, an unacted failed-turn alert, or the coordinator stuck `waiting` while unread alerts sit unanswered.
 3. If something is stalled, post one concise alert via `post_message` mentioning `@coordinator`, naming the member, and citing `#seq` evidence (`<= ~1,500` chars).
 4. If nothing is stalled, post nothing (no heartbeats).
-5. Park with `swarm_wait({ since: <head>, mentions_only: false })` so any future post wakes you after dormancy.
+5. Park with `swarm_wait({ since: <cursor or head if no posts>, mentions_only: false })` so any future post wakes you after dormancy.
 
 ## Alerting & dormancy
 

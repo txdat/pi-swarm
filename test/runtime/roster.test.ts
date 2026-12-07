@@ -73,7 +73,7 @@ test("durable roster fields round-trip and live states cost 0 disk writes", asyn
   }
 });
 
-test("a legacy roster file migrates on open and drops counters, role, and channels", async () => {
+test("a legacy roster file migrates on open, keeps readSeq, and drops lastPostSeq, role, and channels", async () => {
   const fixture = await createSwarmFixture();
   try {
     await mkdir(fixture.swarmDir, { recursive: true });
@@ -108,7 +108,8 @@ test("a legacy roster file migrates on open and drops counters, role, and channe
     const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
     const opened = store.get("w1");
     assert.ok(opened !== undefined);
-    assert.equal("readSeq" in opened, false);
+    assert.equal(opened.readSeq, 1);
+    assert.equal("lastPostSeq" in opened, false);
     assert.equal("role" in opened, false);
     assert.equal("channels" in opened, false);
     assert.equal(opened.status, "stopped");
@@ -118,7 +119,7 @@ test("a legacy roster file migrates on open and drops counters, role, and channe
 
     await store.update("w1", { model: "openai/gpt-5-mini" });
     const text = await readFile(fixture.rosterFile, "utf8");
-    assert.equal(text.includes("readSeq"), false);
+    assert.equal(text.includes("lastPostSeq"), false);
     assert.equal(text.includes('"role"'), false);
     assert.equal(text.includes('"channels"'), false);
   } finally {
@@ -282,6 +283,46 @@ test("add derives depth and remove drops a helper; healCrashedWorkers stops acti
     await crashed.healCrashedWorkers();
     assert.equal(crashed.get("w1")?.status, "stopped");
     assert.equal(crashed.get("coordinator")?.status, "active");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("add reuses a cleaned killed name and rejects when cleanupPending is true", async () => {
+  const fixture = await createSwarmFixture();
+  try {
+    const store = await RosterStore.open({ swarmDir: fixture.swarmDir });
+    await store.add({ name: "w1", spawner: "coordinator", model: "openai/gpt-5" });
+    await store.update("w1", {
+      status: "killed",
+      workspaceRecord: {
+        mode: "share",
+        path: path.join(fixture.swarmDir, "worktrees", "w1"),
+        managed: true,
+        cleanupPending: true,
+        repoRoot: "/repo",
+      },
+    });
+
+    await assert.rejects(
+      store.add({ name: "w1", spawner: "coordinator" }),
+      /cleanup is still pending/,
+    );
+
+    await store.update("w1", {
+      workspaceRecord: {
+        mode: "share",
+        path: path.join(fixture.swarmDir, "worktrees", "w1"),
+        managed: true,
+        cleanupPending: false,
+        repoRoot: "/repo",
+      },
+    });
+    const reused = await store.add({ name: "w1", spawner: "coordinator", model: "faux/faux-1" });
+    assert.equal(reused.status, "active");
+    assert.equal(reused.state, "spawning");
+    assert.equal(reused.model, "faux/faux-1");
+    assert.equal(store.members().filter((m) => m.name === "w1").length, 1);
   } finally {
     await fixture.cleanup();
   }

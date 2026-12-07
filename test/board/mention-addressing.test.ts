@@ -56,39 +56,43 @@ test("fenced blocks (backticks and tildes) are inert while sentences beside them
   assert.deepEqual((await readLines(fx.boardFile))[0].mentions, ["bob"]);
 });
 
-test("a token after punctuation or a backslash is ignored, and one after whitespace addresses", async (t) => {
+test("tokens after markdown or punctuation address while emails, backslashes, and code spans do not", async (t) => {
   const fx = await createBoardFixture({
     members: [
       coordinator(),
       member("bob", { state: "waiting" }),
       member("w3", { state: "waiting" }),
+      member("w1", { state: "waiting" }),
     ],
   });
   t.after(fx.cleanup);
   const store = await fx.open();
   store.wait({ member: "bob", since: 0 });
   store.wait({ member: "w3", since: 0 });
+  store.wait({ member: "w1", since: 0 });
 
   assert.deepEqual(
     await store.postMessage({
       member: "coordinator",
-      text: 'inspector wrote "@w3 are you up?" and (@bob) in his report',
+      text: "we escaped \\@bob and \\@w3, and emailed foo@bob or user.name@w1",
     }),
     { seq: 1, mentions: [], warnings: [] },
   );
-  assert.deepEqual(
-    await store.postMessage({ member: "coordinator", text: "we escaped \\@bob and \\@w3 here" }),
-    { seq: 2, mentions: [], warnings: [] },
-  );
   assert.equal(fx.wakes.length, 0);
 
-  const addressed = await store.postMessage({ member: "coordinator", text: "@bob doing it now" });
-  assert.deepEqual(addressed.mentions, ["bob"]);
-  assert.equal(fx.wakes.length, 1);
-  assert.equal(fx.wakes[0].member, "bob");
+  const addressed = await store.postMessage({
+    member: "coordinator",
+    text: "check **@w1**, (@bob), \"@w3\", '@w1', and [@bob]",
+  });
+  assert.deepEqual(addressed.mentions, ["w1", "bob", "w3"]);
+  assert.deepEqual(addressed.warnings, []);
   assert.deepEqual(
-    fx.wakes[0].posts.map((post) => post.seq),
-    [3],
+    fx.wakes.map((wake) => wake.member),
+    ["bob", "w3", "w1"],
+  );
+  assert.deepEqual(
+    fx.wakes.map((wake) => wake.posts.map((post) => post.seq)),
+    [[2], [2], [2]],
   );
 });
 

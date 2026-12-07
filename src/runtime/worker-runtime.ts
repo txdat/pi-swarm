@@ -6,14 +6,7 @@ import {
   ModelRuntime,
   type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
-import {
-  type BoardPost,
-  type BoardStore,
-  detail,
-  formatPostLine,
-  type ReadBoardInput,
-  type WaitResult,
-} from "../board/board-store.ts";
+import { type BoardPost, type BoardStore, detail, formatPostLine } from "../board/board-store.ts";
 import type {
   CleanupResult,
   WorkspaceManager,
@@ -28,9 +21,12 @@ import {
   reopenWorkerSession,
   type SessionFactory,
   startWorkerSession,
+  type WorkerContextFiles,
   type WorkerExtensions,
   type WorkerModel,
   type WorkerSessionConfig,
+  type WorkerSkills,
+  type WorkerThinkingLevel,
   type WorkerToolFactory,
 } from "./worker-session.ts";
 
@@ -38,11 +34,32 @@ export type { SessionFactory, SessionRequest, WorkerToolFactory } from "./worker
 
 export const DEFAULT_MAX_LIVE_WORKERS = 8;
 
-export const LIVE_WORKER_STATES: ReadonlySet<RosterState> = new Set([
-  "spawning",
-  "working",
-  "waiting",
-]);
+const LIVE_WORKER_STATES: ReadonlySet<RosterState> = new Set(["spawning", "working", "waiting"]);
+
+const MODEL_RUNTIME_CACHE_SYMBOL = Symbol.for("pi-swarm.modelRuntimeCache");
+
+const defaultModelRuntime = (agentDir: string): Promise<ModelRuntime> => {
+  const scope = globalThis as unknown as Record<
+    symbol,
+    Map<string, Promise<ModelRuntime>> | undefined
+  >;
+  let cache = scope[MODEL_RUNTIME_CACHE_SYMBOL];
+  if (cache === undefined) {
+    cache = new Map();
+    scope[MODEL_RUNTIME_CACHE_SYMBOL] = cache;
+  }
+  const cached = cache.get(agentDir);
+  if (cached !== undefined) return cached;
+  const created = ModelRuntime.create({
+    authPath: path.join(agentDir, "auth.json"),
+    modelsPath: path.join(agentDir, "models.json"),
+  }).catch((error: unknown) => {
+    if (cache.get(agentDir) === created) cache.delete(agentDir);
+    throw error;
+  });
+  cache.set(agentDir, created);
+  return created;
+};
 
 export const liveWorkerCount = (members: Iterable<RosterMember>): number => {
   let live = 0;
@@ -61,6 +78,9 @@ export interface WorkerRuntimeOptions {
   modelRuntime?: ModelRuntime;
   agentDir?: string;
   workerExtensions?: WorkerExtensions;
+  workerSkills?: WorkerSkills;
+  workerContextFiles?: WorkerContextFiles;
+  workerThinkingLevel?: WorkerThinkingLevel;
   maxLiveWorkers?: number;
   recordUsage?: (record: UsageRecord) => void;
   customTools?: WorkerToolFactory;
@@ -153,6 +173,9 @@ export class WorkerRuntime {
       modelRuntime,
       sessionDir: path.join(options.swarmDir, "sessions"),
       workerExtensions: options.workerExtensions,
+      workerSkills: options.workerSkills,
+      workerContextFiles: options.workerContextFiles,
+      workerThinkingLevel: options.workerThinkingLevel,
       customTools: options.customTools,
       createSession: options.createSession,
       createBaseLoader: options.createBaseLoader,
@@ -162,12 +185,7 @@ export class WorkerRuntime {
 
   static async open(options: WorkerRuntimeOptions): Promise<WorkerRuntime> {
     const agentDir = options.agentDir ?? getAgentDir();
-    const modelRuntime =
-      options.modelRuntime ??
-      (await ModelRuntime.create({
-        authPath: path.join(agentDir, "auth.json"),
-        modelsPath: path.join(agentDir, "models.json"),
-      }));
+    const modelRuntime = options.modelRuntime ?? (await defaultModelRuntime(agentDir));
     return new WorkerRuntime(options, modelRuntime, agentDir);
   }
 
@@ -207,21 +225,6 @@ export class WorkerRuntime {
     const warnings = await this.#revivalWarnings(receipt.seq);
     receipt.warnings.push(...warnings);
     return receipt;
-  }
-
-  read(
-    caller: string,
-    input: Omit<ReadBoardInput, "member">,
-  ): { kind: "posts"; head: number; posts: BoardPost[] } {
-    return this.#board.readPosts({ ...input, member: caller });
-  }
-
-  wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult {
-    return this.#board.wait({
-      member: caller,
-      since,
-      ...(mentionsOnly === undefined ? {} : { mentionsOnly }),
-    });
   }
 
   async spawn(input: SpawnWorkerInput): Promise<SpawnedWorker> {
@@ -269,6 +272,7 @@ export class WorkerRuntime {
     try {
       session = await startWorkerSession(this.#sessions, {
         cwd: workspaceRecord.path,
+        repoRoot: workspaceRecord.repoRoot,
         model,
         worker: { name: input.name },
         forkFrom: input.forkFrom,
@@ -336,6 +340,7 @@ export class WorkerRuntime {
     const receipt = await this.#board.postMessage({
       member: input.caller,
       text: `@${input.name} ${briefText}`,
+      truncate: false,
     });
     releaseTurn();
 
@@ -522,17 +527,32 @@ export class WorkerRuntime {
     for (const worker of live) worker.session.dispose();
     await this.#settleHandlers();
 
-    const updates: { name: string; parkedOn: number | null; parkedMode: ParkedMode | null }[] = [];
+    const updates: {
+      name: string;
+      parkedOn: number | null;
+      parkedMode: ParkedMode | null;
+      readSeq: number;
+    }[] = [];
+    let hasNonTrivial = false;
     for (const member of this.#roster.members()) {
-      if (member.name === COORDINATOR || member.status === "killed") continue;
+      if (member.status === "killed") continue;
       const park = this.#board.parkState(member.name);
+      const { readSeq } = this.#board.counters(member.name);
+      const parkedOn = park?.since ?? null;
+      const parkedMode = park === undefined ? null : park.mentionsOnly ? "mentions" : "anything";
+      if (member.name !== COORDINATOR || parkedOn !== null || readSeq > 0) {
+        hasNonTrivial = true;
+      }
       updates.push({
         name: member.name,
-        parkedOn: park?.since ?? null,
-        parkedMode: park === undefined ? null : park.mentionsOnly ? "mentions" : "anything",
+        parkedOn,
+        parkedMode,
+        readSeq,
       });
     }
-    await this.#roster.persistShutdown(updates).catch(() => undefined);
+    if (hasNonTrivial) {
+      await this.#roster.persistShutdown(updates).catch(() => undefined);
+    }
     this.#revivals.clear();
     this.#resources.clear();
   }
@@ -779,6 +799,7 @@ export class WorkerRuntime {
       try {
         const session = await reopenWorkerSession(this.#sessions, {
           cwd,
+          repoRoot: member.workspaceRecord?.repoRoot ?? null,
           model,
           worker: { name },
           sessionFile: member.sessionFile,

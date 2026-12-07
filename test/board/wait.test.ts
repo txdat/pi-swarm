@@ -210,3 +210,25 @@ test("wait clamps future since to board head so the next post wakes an anything-
     [["monitor", [2]]],
   );
 });
+
+test("wait caps unread burst to the latest MAX_WAIT_POSTS and reports omitted count", async (t) => {
+  const { MAX_WAIT_POSTS } = await import("../../src/board/board-store.ts");
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("monitor", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= MAX_WAIT_POSTS + 7; seq += 1) {
+    await store.postMessage({ member: "coordinator", text: `note ${seq}` });
+  }
+
+  const res = store.wait({ member: "monitor", since: 0, mentionsOnly: false });
+  assert.equal(res.status, "unread");
+  if (res.status === "unread") {
+    assert.equal(res.head, MAX_WAIT_POSTS + 7);
+    assert.equal(res.posts.length, MAX_WAIT_POSTS);
+    assert.equal(res.omitted, 7);
+    assert.equal(res.posts[0]?.seq, 8);
+    assert.equal(res.posts.at(-1)?.seq, MAX_WAIT_POSTS + 7);
+  }
+});
