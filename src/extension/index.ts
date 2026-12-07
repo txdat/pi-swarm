@@ -470,21 +470,20 @@ export const createSwarmExtension = (
       clearWakeTimer();
       return;
     }
-    const parkedItself = bound.board.isParked(COORDINATOR);
     bound.parkCoordinator();
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
     const unread = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
     const omitted = pendingOmitted;
     pendingOmitted = 0;
     // The same debt as a worker's: what was posted during an anything-park's turn.
-    if (watching && !parkedItself) {
+    if (watching) {
       const queued = new Set(unread.map((post) => post.seq));
       unread.push(
         ...bound.board.fromOthers(COORDINATOR, readSeq).filter((post) => !queued.has(post.seq)),
       );
       unread.sort((left, right) => left.seq - right.seq);
     }
-    watching = watching && !parkedItself && unread.length > 0;
+    watching = watching && unread.length > 0;
     if (unread.length === 0) return;
     const highest = unread.reduce((max, post) => Math.max(max, post.seq), 0);
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
@@ -566,6 +565,9 @@ export const createSwarmExtension = (
           ? { recordUsage: (record: UsageRecord) => pi.appendUsage(record) }
           : {}),
         notify: (message, type) => notifyTui(ctx, message, type),
+        endCoordinatorCatchUp: () => {
+          watching = false;
+        },
         wakeCoordinator: (posts, omitted = 0, mentionsOnly = true) => {
           if (session === undefined) {
             pendingOpenWakes.push(...posts);

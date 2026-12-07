@@ -71,6 +71,7 @@ export interface SwarmSessionOptions {
   recordUsage?: (record: UsageRecord) => void;
   notify: (message: string, type: "info" | "warning" | "error") => void;
   wakeCoordinator: (posts: readonly BoardPost[], omitted?: number, mentionsOnly?: boolean) => void;
+  endCoordinatorCatchUp?: () => void;
 }
 
 export const swarmDirFor = (agentDir: string, sessionId: string): string =>
@@ -208,6 +209,7 @@ export interface SwarmActionsDeps {
   coordinatorSessionFile?: () => string | undefined;
   setCoordinatorModel: (ref: string) => Promise<boolean>;
   maxLiveWorkers?: number;
+  endCoordinatorCatchUp?: () => void;
 }
 
 /**
@@ -454,6 +456,11 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         const seen = Math.min(since, deps.board.head());
         if (seen > 0) deps.board.advanceReadSeq(caller, seen);
       }
+      // Parking, or asking for mentions only, is the member choosing what wakes it from here.
+      if (mentionsOnly !== false || result.status === "parked") {
+        if (caller === COORDINATOR) deps.endCoordinatorCatchUp?.();
+        else deps.runtime.endCatchUp(caller);
+      }
       return result;
     },
   };
@@ -615,6 +622,7 @@ export class SwarmSession {
       coordinatorSessionFile: options.coordinatorSessionFile,
       setCoordinatorModel: options.setCoordinatorModel,
       maxLiveWorkers: options.maxLiveWorkers,
+      endCoordinatorCatchUp: options.endCoordinatorCatchUp,
     });
 
     for (const member of roster.members()) {

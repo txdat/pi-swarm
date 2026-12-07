@@ -618,6 +618,11 @@ export class WorkerRuntime {
     return { model: ref, state: "working", switched: "waiting" };
   }
 
+  endCatchUp(name: string): void {
+    const live = this.#live.get(name);
+    if (live !== undefined) live.watching = false;
+  }
+
   wake(
     member: string,
     posts: readonly BoardPost[],
@@ -819,13 +824,9 @@ export class WorkerRuntime {
 
   /**
    * A turn started by an anything-mode park still owes the member what was posted during it. This
-   * repeats until a turn ends with nothing new, or the member parks itself.
+   * repeats until a turn ends with nothing new, or `swarm_wait` ends it (`endCatchUp`).
    */
   #catchUp(name: string, live: LiveWorker): void {
-    if (this.#board.isParked(name)) {
-      live.watching = false;
-      return;
-    }
     const queued = new Set(live.pending.map((post) => post.seq));
     const missed = this.#board
       .fromOthers(name, this.#board.counters(name).readSeq)
