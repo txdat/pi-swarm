@@ -309,7 +309,7 @@ test("shutdown disposes workers, persists stopped, clears TUI state, and is idem
     originalDispose();
   };
 
-  await instance.emit("session_before_switch", { reason: "new" });
+  await instance.emit("session_shutdown", { reason: "reload" });
   await instance.emit("session_shutdown", { reason: "quit" });
   await instance.emit("session_shutdown", { reason: "quit" });
 
@@ -325,6 +325,27 @@ test("shutdown disposes workers, persists stopped, clears TUI state, and is idem
   assert.equal(typeof instance.uiCalls.setWidget[0][1], "function");
   assert.deepEqual(instance.uiCalls.setStatus.at(-1), ["swarm", undefined]);
   assert.ok(instance.uiCalls.setStatus.length >= 2);
+});
+
+test("cancelled session_before_switch leaves the active swarm open and responsive", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged"), fauxAssistantMessage("still alive")]);
+  const instance = await harness.start({ mode: "tui" });
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+
+  await instance.emit("session_before_switch", { reason: "new" });
+
+  assert.ok(instance.activeTools().includes("read_board"));
+  await instance.call("post_message", { text: "@w1 still here?" });
+  await waitFor(
+    () => (harness.prompts.get("w1") ?? []).length,
+    (count) => count === 2,
+    "worker w1 responds after cancelled switch",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+  assert.equal((await rosterRow(instance, "w1")).state, "waiting");
 });
 
 test("a hung abort is force-disposed within the deadline", async (t) => {

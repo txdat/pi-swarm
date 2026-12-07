@@ -68,7 +68,7 @@ export interface SwarmSessionOptions {
   shutdownTimeoutMs: number;
   recordUsage?: (record: UsageRecord) => void;
   notify: (message: string, type: "info" | "warning" | "error") => void;
-  wakeCoordinator: (posts: readonly BoardPost[]) => void;
+  wakeCoordinator: (posts: readonly BoardPost[], omitted?: number, mentionsOnly?: boolean) => void;
 }
 
 export const swarmDirFor = (agentDir: string, sessionId: string): string =>
@@ -119,7 +119,7 @@ async function openBoard(
   options: SwarmSessionOptions,
   swarmDir: string,
   members: () => readonly ReturnType<typeof boardMember>[],
-  onWake: (member: string, posts: BoardPost[]) => void,
+  onWake: (member: string, posts: BoardPost[], mentionsOnly?: boolean) => void,
   onCommit: (post: BoardPost) => void,
 ): Promise<BoardStore> {
   const open = () =>
@@ -235,7 +235,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       const workspace = input.workspace ?? "inherit";
 
       const limit = deps.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-      const live = liveWorkerCount(deps.roster.members());
+      const live = liveWorkerCount(deps.roster.members()) + (deps.runtime.reservedCount?.() ?? 0);
       if (live + names.length > limit) {
         throw new Error(
           `cannot add ${names.length} worker${names.length === 1 ? "" : "s"}: ${live} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
@@ -474,9 +474,9 @@ export class SwarmSession {
       options,
       swarmDir,
       () => roster.members().map((member) => boardMember(member, options.cwd)),
-      (member, posts) => {
+      (member, posts, mentionsOnly) => {
         if (member === COORDINATOR) {
-          options.wakeCoordinator(posts);
+          options.wakeCoordinator(posts, 0, mentionsOnly);
           return;
         }
         void runtime?.wake(member, posts);
@@ -550,13 +550,20 @@ export class SwarmSession {
 
     for (const member of roster.members()) {
       if (member.status === "killed" || member.state === "spawning") continue;
+      const hasReadSeq = member.readSeq !== undefined;
       const readSeq = member.readSeq ?? 0;
-      const since = member.parkedOn !== null ? Math.max(member.parkedOn, readSeq) : readSeq;
+      const since =
+        member.parkedOn !== null
+          ? Math.max(member.parkedOn, readSeq)
+          : hasReadSeq
+            ? readSeq
+            : board.head();
       const mentionsOnly = member.parkedMode !== "anything";
       const parked = board.wait({ member: member.name, since, mentionsOnly });
       if (parked.status === "unread") {
-        if (member.name === COORDINATOR) options.wakeCoordinator(parked.posts);
-        else void runtime.wake(member.name, parked.posts);
+        if (member.name === COORDINATOR) {
+          options.wakeCoordinator(parked.posts, parked.omitted, mentionsOnly);
+        } else void runtime.wake(member.name, parked.posts, parked.omitted);
       }
     }
 

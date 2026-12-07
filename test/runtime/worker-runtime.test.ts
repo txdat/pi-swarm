@@ -1213,3 +1213,97 @@ test("spawn brief longer than MAX_POST_CHARS is posted to the board untruncated 
     `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#2 coordinator: ${longBrief}`,
   );
 });
+
+test("board post failure during spawn cleans up session, workspace, and roster with no orphan", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  const originalPost = harness.board.postMessage.bind(harness.board);
+  let failOnce = true;
+  harness.board.postMessage = async (input) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("disk full on brief");
+    }
+    return originalPost(input);
+  };
+
+  await assert.rejects(
+    add(harness, { name: "w1", brief: "work", workspace: "share" }),
+    /disk full on brief/,
+  );
+
+  assert.equal(harness.roster.get("w1"), undefined);
+  assert.equal(harness.runtime.isLive("w1"), false);
+  await assert.rejects(stat(path.join(harness.swarmDir, "worktrees", "w1")));
+  assert.deepEqual(await worktrees(harness.repo), []);
+});
+
+test("two concurrent swarm(add) calls at maxLiveWorkers - 1 allow only one to succeed", async (t) => {
+  let releaseCreate: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    releaseCreate = resolve;
+  });
+  let inCreate = 0;
+  const harness = await createSpawnHarness({
+    maxLiveWorkers: 1,
+    beforeSession: async () => {
+      inCreate += 1;
+      if (inCreate === 1) await gate;
+    },
+  });
+  t.after(() => {
+    releaseCreate();
+    return harness.cleanup();
+  });
+
+  harness.respond([fauxAssistantMessage("ok")]);
+  const p1 = add(harness, { name: "w1", brief: "first" });
+  const p2 = add(harness, { name: "w2", brief: "second" });
+  const both = Promise.allSettled([p1, p2]);
+
+  // Let w1 enter session creation, then release it.
+  await waitFor(
+    () => inCreate,
+    (n) => n >= 1,
+    "first spawn entered session creation",
+  );
+  releaseCreate();
+
+  const results = await both;
+  const fulfilled = results.filter((r) => r.status === "fulfilled");
+  const rejected = results.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.match((rejected[0] as PromiseRejectedResult).reason.message, /maxLiveWorkers 1/);
+  await idle(harness, "w1");
+});
+
+test("shutdown(timeoutMs) returns within deadline even when a tracked handler hangs", async (t) => {
+  const harness = await createSpawnHarness();
+  let releaseWait: () => void = () => undefined;
+  const hungWait = new Promise<void>((resolve) => {
+    releaseWait = resolve;
+  });
+  t.after(() => {
+    releaseWait();
+    return harness.cleanup();
+  });
+  harness.respond([fauxAssistantMessage("ready")]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  // Make waitForIdle hang across shutdown(60), then release it in t.after for cleanup().
+  session.waitForIdle = () => hungWait;
+  session.prompt = () => Promise.reject(new Error("boom"));
+
+  await harness.runtime.post("coordinator", "@w1 trigger hang");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const startedAt = performance.now();
+  await harness.runtime.shutdown(60);
+  const elapsed = performance.now() - startedAt;
+  assert.ok(elapsed < 1000, `shutdown hung for ${elapsed} ms`);
+});

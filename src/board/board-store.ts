@@ -1,4 +1,11 @@
-import { type FileHandle, mkdir, open as openFile, readFile, truncate } from "node:fs/promises";
+import {
+  appendFile,
+  type FileHandle,
+  mkdir,
+  open as openFile,
+  readFile,
+  truncate,
+} from "node:fs/promises";
 import path from "node:path";
 import { matchesNumberedGroup } from "../runtime/names.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
@@ -114,7 +121,7 @@ interface WaitInput {
 export interface BoardStoreOptions {
   swarmDir: string;
   members: () => readonly BoardMember[];
-  onWake?: (member: string, posts: BoardPost[]) => void;
+  onWake?: (member: string, posts: BoardPost[], mentionsOnly?: boolean) => void;
   onCommit?: (post: BoardPost) => void;
   onWarn?: (warning: string) => void;
 }
@@ -196,13 +203,52 @@ export const detail = (error: unknown): string =>
 export const formatPostLine = (post: Pick<BoardPost, "seq" | "member" | "text">): string =>
   `#${post.seq} ${post.member}: ${post.text}`;
 
+export const formatOmittedNotice = (omitted: number, earliestSeq: number): string =>
+  `(${omitted} older matching posts omitted; use read_board with since < ${earliestSeq} if needed)`;
+
+const leadingJsonObject = (line: string): { json: string; hasTail: boolean } | undefined => {
+  const start = line.search(/\S/);
+  if (start < 0 || line[start] !== "{") return undefined;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < line.length; index += 1) {
+    const ch = line[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { json: line.slice(start, index + 1), hasTail: index + 1 < line.length };
+      }
+    }
+  }
+  return undefined;
+};
+
+const toBoardPost = (raw: Partial<BoardPost> & { seq: number }): BoardPost => ({
+  seq: raw.seq,
+  ts: String(raw.ts ?? ""),
+  member: String(raw.member ?? ""),
+  text: String(raw.text ?? ""),
+  mentions: Array.isArray(raw.mentions) ? raw.mentions.map(String) : [],
+});
+
 /**
  * Flat append-only shared board and unified reactive wake router for one swarm session.
  */
 export class BoardStore {
   private readonly boardFile: string;
   private readonly members: () => readonly BoardMember[];
-  private readonly onWake: ((member: string, posts: BoardPost[]) => void) | undefined;
+  private readonly onWake:
+    | ((member: string, posts: BoardPost[], mentionsOnly?: boolean) => void)
+    | undefined;
   private readonly onCommit: ((post: BoardPost) => void) | undefined;
   private readonly onWarn: ((warning: string) => void) | undefined;
 
@@ -413,9 +459,12 @@ export class BoardStore {
       }
     }
 
-    const truncateTail = async (lineNumber: number): Promise<void> => {
+    const truncateTail = async (lineNumber: number, salvaged?: string): Promise<void> => {
       const validBytes = Buffer.byteLength(contents.slice(0, validEnd), "utf8");
       await truncate(this.boardFile, validBytes);
+      if (salvaged !== undefined) {
+        await appendFile(this.boardFile, `${salvaged}\n`);
+      }
       try {
         this.onWarn?.(
           `truncated torn tail at line ${lineNumber} in ${path.basename(this.boardFile)}`,
@@ -428,6 +477,7 @@ export class BoardStore {
     const posts: BoardPost[] = [];
     let validEnd = 0;
     let offset = 0;
+    let truncatedTail = false;
     for (let index = 0; index < lines.length; index += 1) {
       const line = lines[index];
       const nextOffset = offset + line.length + 1;
@@ -444,7 +494,32 @@ export class BoardStore {
       }
       if (parseError !== undefined) {
         if (index === lastNonEmpty) {
+          const leading = leadingJsonObject(line);
+          if (leading?.hasTail) {
+            try {
+              const salvaged = JSON.parse(leading.json) as unknown;
+              const rawSalvaged =
+                typeof salvaged === "object" && salvaged !== null && !Array.isArray(salvaged)
+                  ? (salvaged as Partial<BoardPost>)
+                  : undefined;
+              const prev = posts.at(-1)?.seq;
+              if (
+                rawSalvaged !== undefined &&
+                typeof rawSalvaged.seq === "number" &&
+                Number.isFinite(rawSalvaged.seq) &&
+                (prev === undefined || rawSalvaged.seq > prev)
+              ) {
+                posts.push(toBoardPost(rawSalvaged as Partial<BoardPost> & { seq: number }));
+                await truncateTail(index + 1, leading.json);
+                truncatedTail = true;
+                break;
+              }
+            } catch {
+              // Fall through to full torn-tail truncation.
+            }
+          }
           await truncateTail(index + 1);
+          truncatedTail = true;
           break;
         }
         throw new Error(`malformed board line ${index + 1} in ${this.boardFile}`, {
@@ -458,6 +533,7 @@ export class BoardStore {
       if (raw === undefined || typeof raw.seq !== "number" || !Number.isFinite(raw.seq)) {
         if (index === lastNonEmpty) {
           await truncateTail(index + 1);
+          truncatedTail = true;
           break;
         }
         throw new Error(`malformed board line ${index + 1} in ${this.boardFile}: no numeric seq`);
@@ -468,16 +544,13 @@ export class BoardStore {
           `malformed board line ${index + 1} in ${this.boardFile}: seq ${raw.seq} must ascend above the previous line's ${previous}`,
         );
       }
-      const post: BoardPost = {
-        seq: raw.seq,
-        ts: String(raw.ts ?? ""),
-        member: String(raw.member ?? ""),
-        text: String(raw.text ?? ""),
-        mentions: Array.isArray(raw.mentions) ? raw.mentions.map(String) : [],
-      };
-      posts.push(post);
+      posts.push(toBoardPost(raw as Partial<BoardPost> & { seq: number }));
       validEnd = Math.min(contents.length, nextOffset);
       offset = nextOffset;
+    }
+
+    if (!truncatedTail && posts.length > 0 && !contents.endsWith("\n")) {
+      await appendFile(this.boardFile, "\n");
     }
 
     this.#posts = posts;
@@ -564,10 +637,10 @@ export class BoardStore {
 
   #dispatch(post: BoardPost, members: readonly BoardMember[], warnings: string[]): void {
     const woken = new Set<string>();
-    const wake = (name: string): void => {
+    const wake = (name: string, mentionsOnly?: boolean): void => {
       woken.add(name);
       try {
-        this.onWake?.(name, [post]);
+        this.onWake?.(name, [post], mentionsOnly);
       } catch (error) {
         warnings.push(`wake failed for @${name}: ${detail(error)}`);
       }
@@ -576,7 +649,7 @@ export class BoardStore {
       if (post.seq <= subscription.since) continue;
       if (subscription.mentionsOnly && !this.#mentions(name, post)) continue;
       this.#waits.delete(name);
-      wake(name);
+      wake(name, subscription.mentionsOnly);
     }
     for (const member of members) {
       if ((member.state !== "working" && member.state !== "waiting") || woken.has(member.name)) {

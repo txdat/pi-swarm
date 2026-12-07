@@ -87,16 +87,26 @@ export type WorkerThinkingLevel = Extract<
   "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
 >;
 
-export const DEFAULT_WORKER_TOOLS = [
-  "read",
-  "bash",
-  "edit",
-  "write",
-  "post_message",
-  "read_board",
-  "swarm_wait",
-  "swarm",
-] as const;
+export const SWARM_TOOL_NAMES = ["post_message", "read_board", "swarm_wait", "swarm"] as const;
+
+export const resolveWorkerTools = (
+  settingsManager?: Pick<SettingsManager, "getDefaultTools">,
+  platform: NodeJS.Platform = process.platform,
+): string[] => {
+  const defaults = settingsManager?.getDefaultTools();
+  const hasPowershell = defaults?.includes("powershell") === true;
+  const hasBash = defaults?.includes("bash") === true;
+  const shellTools = hasPowershell
+    ? hasBash
+      ? ["bash", "powershell"]
+      : ["powershell"]
+    : platform === "win32" && defaults === undefined
+      ? ["bash", "powershell"]
+      : ["bash"];
+  return ["read", ...shellTools, "edit", "write", ...SWARM_TOOL_NAMES];
+};
+
+export const DEFAULT_WORKER_TOOLS: readonly string[] = resolveWorkerTools(undefined, "linux");
 
 export interface WorkerExtensionLoaderOptions {
   noExtensions: boolean;
@@ -397,7 +407,7 @@ const createWorkerSession = async (
       sessionManager,
       settingsManager,
       customTools: config.customTools?.(input.worker.name) ?? [],
-      ...(extensionOptions.noExtensions ? { tools: [...DEFAULT_WORKER_TOOLS] } : {}),
+      ...(extensionOptions.noExtensions ? { tools: resolveWorkerTools(settingsManager) } : {}),
       ...(config.workerThinkingLevel === undefined
         ? {}
         : { thinkingLevel: config.workerThinkingLevel }),

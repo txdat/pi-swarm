@@ -307,7 +307,7 @@ test("read_board paginates across 3 pages using returned cursor without skipping
   assert.equal(p4, "head: 7\n(no posts)");
 });
 
-test("status table aligns columns and includes spawner/depth lineage", async (t) => {
+test("status table keeps compact 2-space format and includes spawner/depth lineage", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
   harness.respond([fauxAssistantMessage("ok1"), fauxAssistantMessage("ok2")]);
@@ -328,21 +328,13 @@ test("status table aligns columns and includes spawner/depth lineage", async (t)
   const table = await callTool(harness, "coordinator", "swarm", { action: "status" });
   const lines = table.split("\n");
   assert.equal(lines.length, 5);
-  const headerLine = lines[1];
-  const cols = ["name", "state", "from", "model", "workspace", "park", "read", "lastPost"];
-  const starts = cols.map((col) => headerLine.indexOf(col));
-  for (const row of lines.slice(2)) {
-    for (let i = 1; i < starts.length; i += 1) {
-      assert.equal(
-        row.slice(starts[i] - 2, starts[i]),
-        "  ",
-        `misaligned col ${cols[i]} in: ${row}`,
-      );
-    }
-  }
-  assert.match(lines[2], /^coordinator +waiting +- +/);
-  assert.match(lines[3], /^worker-alpha +waiting +coordinator\(d1\) +/);
-  assert.match(lines[4], /^h1 +waiting +worker-alpha\(d2\) +/);
+  assert.equal(lines[1], "name  state  from  model  workspace  park  read  lastPost");
+  assert.match(lines[2], /^coordinator {2}waiting {2}- {2}faux\/faux-1 {2}inherit:/);
+  assert.match(
+    lines[3],
+    /^worker-alpha {2}waiting {2}coordinator\(d1\) {2}faux\/faux-1 {2}inherit:/,
+  );
+  assert.match(lines[4], /^h1 {2}waiting {2}worker-alpha\(d2\) {2}faux\/faux-1 {2}inherit:/);
 });
 
 test("swarm_wait formats omission notice and post_message enforces length cap", async (t) => {
@@ -369,8 +361,26 @@ test("swarm_wait formats omission notice and post_message enforces length cap", 
 });
 
 test("worker session options pin tools when workerExtensions is none and pass thinkingLevel", async (t) => {
-  const { DEFAULT_WORKER_TOOLS } = await import("../../src/runtime/worker-session.ts");
+  const { DEFAULT_WORKER_TOOLS, resolveWorkerTools } = await import(
+    "../../src/runtime/worker-session.ts"
+  );
   const { createSpawnHarness: makeHarness } = await import("./spawn-fixture.ts");
+
+  assert.deepEqual(
+    resolveWorkerTools({ getDefaultTools: () => ["read", "powershell", "edit", "write"] }, "win32"),
+    ["read", "powershell", "edit", "write", "post_message", "read_board", "swarm_wait", "swarm"],
+  );
+  assert.deepEqual(resolveWorkerTools({ getDefaultTools: () => undefined }, "win32"), [
+    "read",
+    "bash",
+    "powershell",
+    "edit",
+    "write",
+    "post_message",
+    "read_board",
+    "swarm_wait",
+    "swarm",
+  ]);
 
   const noneHarness = await makeHarness({ workerExtensions: "none" });
   t.after(noneHarness.cleanup);

@@ -388,6 +388,51 @@ test("torn-tail recovery truncates only a corrupt final line, warns, and keeps #
   await assert.rejects(fx.open(), /no numeric seq/);
 });
 
+test("board without trailing newline normalizes newline before next append and salvages leading JSON prefix", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const line1 = durableLine(1, "first");
+  const line2 = durableLine(2, "second");
+  await writeFile(fx.boardFile, `${line1}\n${line2}`);
+
+  const store = await fx.open();
+  assert.deepEqual(
+    store.readPosts({ member: "coordinator" }).posts.map((p) => p.seq),
+    [1, 2],
+  );
+  assert.equal((await store.postMessage({ member: "coordinator", text: "third" })).seq, 3);
+  await store.close();
+
+  const reopened = await fx.open();
+  assert.deepEqual(
+    reopened.readPosts({ member: "coordinator" }).posts.map((p) => [p.seq, p.text]),
+    [
+      [1, "first"],
+      [2, "second"],
+      [3, "third"],
+    ],
+  );
+  await reopened.close();
+
+  // Leading valid JSON object prefix concatenated with a torn second object salvages the first.
+  await writeFile(fx.boardFile, `${line1}\n${line2}{"seq":3,"text":"torn`);
+  const warnings: string[] = [];
+  const salvaged = await fx.open({ onWarn: (w) => warnings.push(w) });
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(
+    salvaged.readPosts({ member: "coordinator" }).posts.map((p) => [p.seq, p.text]),
+    [
+      [1, "first"],
+      [2, "second"],
+    ],
+  );
+  assert.equal(
+    (await salvaged.postMessage({ member: "coordinator", text: "after salvage" })).seq,
+    3,
+  );
+  await salvaged.close();
+});
+
 test("first post_message on a fresh non-existent swarmDir creates the directory without ENOENT", async (t) => {
   const fx = await createBoardFixture();
   t.after(fx.cleanup);

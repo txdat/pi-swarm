@@ -130,18 +130,7 @@ const formatPosts = (head: number, posts: readonly BoardPost[]): string => {
   return `head: ${head} | cursor: ${cursor}\n${posts.map(formatPostLine).join("\n")}`;
 };
 
-const STATUS_HEADERS = [
-  "name",
-  "state",
-  "from",
-  "model",
-  "workspace",
-  "park",
-  "read",
-  "lastPost",
-] as const;
-
-const statusCells = (m: RosterRow): string[] => {
+const formatRow = (m: RosterRow): string => {
   const from = m.spawner === null ? "-" : `${m.spawner}(d${m.depth})`;
   const model = m.model ?? "-";
   const ws = `${m.workspace.mode}:${m.workspace.path}`;
@@ -151,26 +140,13 @@ const statusCells = (m: RosterRow): string[] => {
       : `${m.parkedOn}(${m.parkedMode === "anything" ? "any" : "mentions"})`;
   const time = m.lastPostTs ? m.lastPostTs.slice(11, 16) : "";
   const last = m.lastPostSeq === 0 ? "-" : `#${m.lastPostSeq}${time ? `@${time}` : ""}`;
-  return [m.name, m.state, from, model, ws, park, String(m.readSeq), last];
+  return `${m.name}  ${m.state}  ${from}  ${model}  ${ws}  ${park}  ${m.readSeq}  ${last}`;
 };
-
-const formatAlignedRow = (cells: readonly string[], widths: readonly number[]): string =>
-  cells
-    .map((cell, index) => (index === cells.length - 1 ? cell : cell.padEnd(widths[index])))
-    .join("  ");
 
 export const formatStatusTable = (table: SwarmStatus): string => {
   const header = `title: ${table.title ?? "(none)"} | killed: ${table.killedCount}`;
   if (table.members.length === 0) return `${header}\n(no members)`;
-  const rows = table.members.map(statusCells);
-  const widths = STATUS_HEADERS.map((col, index) =>
-    Math.max(col.length, ...rows.map((row) => row[index].length)),
-  );
-  return [
-    header,
-    formatAlignedRow(STATUS_HEADERS, widths),
-    ...rows.map((row) => formatAlignedRow(row, widths)),
-  ].join("\n");
+  return `${header}\nname  state  from  model  workspace  park  read  lastPost\n${table.members.map(formatRow).join("\n")}`;
 };
 
 const formatWait = (wait: WaitResult): string => {

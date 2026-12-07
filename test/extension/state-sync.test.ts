@@ -93,7 +93,7 @@ test("drawing the widget leaves the coordinator's readSeq to its own reads", asy
   panel.dispose();
 });
 
-test("restoring a swarm with unread mentions off readSeq parks at readSeq without skipping posts", async (t) => {
+test("legacy roster without readSeq and parkedOn=null resumes at board.head() without historical replay storm", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   await writeRoster(harness.swarmDir, null, [
@@ -103,20 +103,28 @@ test("restoring a swarm with unread mentions off readSeq parks at readSeq withou
   await writeFile(
     path.join(harness.swarmDir, "board.jsonl"),
     boardFile([
-      boardLine({ seq: 1, member: "w1", channel: "main", text: "a" }),
-      boardLine({ seq: 2, member: "w1", channel: "main", text: "b" }),
-      boardLine({ seq: 3, member: "w1", channel: "side", text: "c" }),
+      boardLine({ seq: 1, member: "coordinator", text: "@w1 old task", mentions: ["w1"] }),
+      boardLine({
+        seq: 2,
+        member: "w1",
+        text: "@coordinator old reply",
+        mentions: ["coordinator"],
+      }),
+      boardLine({ seq: 3, member: "w1", text: "plain note" }),
     ]),
   );
 
   const instance = await harness.start();
+  await new Promise((resolve) => setTimeout(resolve, 220));
   const coordinatorRow = await boardRow(instance, "coordinator");
   const workerRow = await boardRow(instance, "w1");
 
-  assert.equal(coordinatorRow.parkedOn, 0);
-  assert.equal(workerRow.parkedOn, 0);
+  assert.equal(coordinatorRow.parkedOn, 3);
+  assert.equal(workerRow.parkedOn, 3);
   assert.equal(coordinatorRow.readSeq, 0);
   assert.equal(workerRow.readSeq, 0);
+  assert.equal(instance.pi.sent.length, 0);
+  assert.equal(harness.sessionsFor("w1").length, 0);
 });
 
 test("after a restart readSeq restores from roster while lastPostSeq comes from the board", async (t) => {
@@ -313,9 +321,9 @@ test("reload persists readSeq for worker and coordinator and resumes unread ment
   harness.respond([fauxAssistantMessage("resumed unread")]);
   const second = await harness.start({ sessionId: harness.sessionId });
   await waitFor(
-    () => harness.sessionsFor("w1").length,
+    () => (harness.prompts.get("w1") ?? []).length,
     (count) => count === 2,
-    "w1 revived for unread mention",
+    "w1 revived and prompted for unread mention",
   );
   await harness.sessionFor("w1").waitForIdle();
   assert.deepEqual(
@@ -412,4 +420,91 @@ test("reload does not replay already-handled posts for parked coordinator or mon
   assert.equal(harness.sessionsFor("monitor").length, 0);
   assert.equal((await boardRow(second, "coordinator")).parkedOn, 2);
   assert.equal((await boardRow(second, "monitor")).parkedOn, 3);
+});
+
+test("coordinator parked with mentions_only=false preserves mode across buffered wakes", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start();
+  await instance.call("swarm", { action: "title", title: "Demo" });
+  await instance.call("swarm_wait", { since: 0, mentions_only: false });
+
+  // An unmentioned post wakes coordinator because mentions_only=false; during debounce window
+  // the buffer park must preserve mentions_only=false rather than downgrading to mentions.
+  await instance.call("post_message", { text: "broadcast-like note" });
+  const beforeFlush = await boardRow(instance, "coordinator");
+  assert.equal(beforeFlush.parkedMode, "anything");
+
+  // Wait for wake flush, then ensure non-mention post before agent_start still wakes via anything mode.
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "coordinator anything-mode wake sent",
+  );
+  assert.equal((await boardRow(instance, "coordinator")).parkedMode, "anything");
+});
+
+test("restore wake with >25 unread posts surfaces omitted-posts hint for worker and coordinator", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("seeded")]);
+  const first = await harness.start();
+  await first.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "seed",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  const w1SessionFile = harness.sessionFor("w1").sessionFile;
+  await first.emit("session_shutdown", { reason: "reload" });
+
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef, parkedOn: 1, readSeq: 1 }),
+    member("w1", {
+      state: "stopped",
+      status: "stopped",
+      sessionFile: w1SessionFile,
+      parkedOn: 1,
+      readSeq: 1,
+    }),
+  ]);
+  const lines: string[] = [boardLine({ seq: 1, member: "coordinator", text: "init" })];
+  for (let seq = 2; seq <= 31; seq += 1) {
+    lines.push(
+      boardLine({
+        seq,
+        member: "w2",
+        text: `@w1 @coordinator msg ${seq}`,
+        mentions: ["w1", "coordinator"],
+      }),
+    );
+  }
+  await writeFile(path.join(harness.swarmDir, "board.jsonl"), boardFile(lines));
+
+  harness.respond([fauxAssistantMessage("caught up")]);
+  const second = await harness.start({ sessionId: harness.sessionId });
+  await waitFor(
+    () => (harness.prompts.get("w1") ?? []).length,
+    (count) => count === 2,
+    "w1 revived and prompted on capped unread burst",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+
+  const workerPrompt = harness.prompts.get("w1")?.at(-1)?.text ?? "";
+  assert.match(
+    workerPrompt,
+    /\(5 older matching posts omitted; use read_board with since < 7 if needed\)/,
+  );
+
+  await waitFor(
+    () => second.pi.sent.length,
+    (count) => count >= 1,
+    "coordinator restore wake sent",
+  );
+  const coordWake = String(second.pi.sent.at(-1)?.message.content ?? "");
+  assert.match(
+    coordWake,
+    /\(5 older matching posts omitted; use read_board with since < 7 if needed\)/,
+  );
 });

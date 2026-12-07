@@ -9,7 +9,12 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getCapabilities } from "@earendil-works/pi-tui";
-import { type BoardPost, detail, formatPostLine } from "../board/board-store.ts";
+import {
+  type BoardPost,
+  detail,
+  formatOmittedNotice,
+  formatPostLine,
+} from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
@@ -205,7 +210,10 @@ export const createSwarmExtension = (
   let closed = false;
   let active = false;
   let wakeBuffer: BoardPost[] = [];
+  let pendingOmitted = 0;
   let pendingOpenWakes: BoardPost[] = [];
+  let pendingOpenOmitted = 0;
+  let pendingOpenMentionsOnly = true;
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   let bufferParked = false;
   const wakeDebounceMs = options.coordinatorWakeMs ?? COORDINATOR_WAKE_DEBOUNCE_MS;
@@ -235,7 +243,10 @@ export const createSwarmExtension = (
       session?.board.unregisterWait(COORDINATOR);
     }
     wakeBuffer = [];
+    pendingOmitted = 0;
     pendingOpenWakes = [];
+    pendingOpenOmitted = 0;
+    pendingOpenMentionsOnly = true;
   };
 
   const flushCoordinatorWake = (): void => {
@@ -243,19 +254,23 @@ export const createSwarmExtension = (
     const bound = session;
     if (closed || bound === undefined || wakeBuffer.length === 0) {
       wakeBuffer = [];
+      pendingOmitted = 0;
       return;
     }
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
     const posts = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
+    const omitted = pendingOmitted;
+    pendingOmitted = 0;
     if (posts.length === 0) return;
     const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
+    const hint = omitted > 0 ? `${formatOmittedNotice(omitted, posts[0].seq)}\n` : "";
     // Keep the buffer park armed until `agent_start` transitions coordinator to `"working"` so
     // any `@coordinator` post arriving between sendMessage and `agent_start` is never dropped.
     pi.sendMessage(
       {
         customType: "swarm_wake",
-        content: posts.map(formatPostLine).join("\n"),
+        content: `${hint}${posts.map(formatPostLine).join("\n")}`,
         display: true,
         details: { posts },
       },
@@ -263,15 +278,22 @@ export const createSwarmExtension = (
     );
   };
 
-  const queueCoordinatorWake = (posts: readonly BoardPost[]): void => {
+  const queueCoordinatorWake = (
+    posts: readonly BoardPost[],
+    omitted = 0,
+    mentionsOnly?: boolean,
+  ): void => {
     const bound = session;
     if (closed || bound === undefined || posts.length === 0) return;
     wakeBuffer.push(...posts);
+    if (omitted > 0) pendingOmitted += omitted;
     // While coordinator is actively working, hold wakes until `agent_settled` so posts read
     // mid-turn via `read_board`/`swarm_wait` do not replay as redundant follow-up turns.
     if (bound.roster.get(COORDINATOR)?.state === "working") return;
+    const parkMentionsOnly =
+      bound.board.parkState(COORDINATOR)?.mentionsOnly ?? mentionsOnly ?? true;
     const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
-    bound.board.park(COORDINATOR, highest, true);
+    bound.board.park(COORDINATOR, highest, parkMentionsOnly);
     bufferParked = true;
     if (wakeTimer !== undefined) clearTimeout(wakeTimer);
     wakeTimer = setTimeout(flushCoordinatorWake, wakeDebounceMs);
@@ -448,14 +470,17 @@ export const createSwarmExtension = (
     bound.parkCoordinator();
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
     const unread = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
+    const omitted = pendingOmitted;
+    pendingOmitted = 0;
     if (unread.length === 0) return;
     const highest = unread.reduce((max, post) => Math.max(max, post.seq), 0);
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
+    const hint = omitted > 0 ? `${formatOmittedNotice(omitted, unread[0].seq)}\n` : "";
     bufferParked = true;
     pi.sendMessage(
       {
         customType: "swarm_wake",
-        content: unread.map(formatPostLine).join("\n"),
+        content: `${hint}${unread.map(formatPostLine).join("\n")}`,
         display: true,
         details: { posts: unread },
       },
@@ -528,12 +553,14 @@ export const createSwarmExtension = (
           ? { recordUsage: (record: UsageRecord) => pi.appendUsage(record) }
           : {}),
         notify: (message, type) => notifyTui(ctx, message, type),
-        wakeCoordinator: (posts) => {
+        wakeCoordinator: (posts, omitted = 0, mentionsOnly = true) => {
           if (session === undefined) {
             pendingOpenWakes.push(...posts);
+            if (omitted > 0) pendingOpenOmitted += omitted;
+            pendingOpenMentionsOnly = pendingOpenMentionsOnly && mentionsOnly;
             return;
           }
-          queueCoordinatorWake(posts);
+          queueCoordinatorWake(posts, omitted, mentionsOnly);
         },
       });
       session = bound;
@@ -541,7 +568,15 @@ export const createSwarmExtension = (
       await syncCoordinatorModel(ctx, bound, modelRef(ctx.model));
       setActive(ctx, bound.active);
       if (pendingOpenWakes.length > 0) {
-        queueCoordinatorWake(pendingOpenWakes.splice(0, pendingOpenWakes.length));
+        const omitted = pendingOpenOmitted;
+        const mentionsOnly = pendingOpenMentionsOnly;
+        pendingOpenOmitted = 0;
+        pendingOpenMentionsOnly = true;
+        queueCoordinatorWake(
+          pendingOpenWakes.splice(0, pendingOpenWakes.length),
+          omitted,
+          mentionsOnly,
+        );
       }
     } catch (error) {
       session = undefined;
@@ -564,7 +599,6 @@ export const createSwarmExtension = (
     clearTui(ctx);
   };
 
-  pi.on("session_before_switch", async (_event, ctx) => close(ctx, false));
   pi.on("session_shutdown", async (event, ctx) => close(ctx, event.reason === "quit"));
 
   return {

@@ -129,7 +129,8 @@ function parseMember(raw: unknown, index: number, where: string): PersistedMembe
       : parkedOn !== null
         ? "mentions"
         : null;
-  const readSeq = normalizeReadSeq(m.readSeq);
+  const hasReadSeq = m.readSeq !== undefined;
+  const readSeq = hasReadSeq ? normalizeReadSeq(m.readSeq) : undefined;
   return {
     name: m.name,
     status,
@@ -140,7 +141,7 @@ function parseMember(raw: unknown, index: number, where: string): PersistedMembe
     workspaceRecord: parseWorkspace(m.workspaceRecord, at),
     parkedOn,
     parkedMode,
-    ...(readSeq > 0 ? { readSeq } : {}),
+    ...(readSeq === undefined ? {} : { readSeq }),
   };
 }
 
@@ -294,9 +295,7 @@ export class RosterStore {
           member.parkedOn = entry.parkedOn;
           member.parkedMode = entry.parkedMode;
           if (entry.readSeq !== undefined) {
-            const seq = normalizeReadSeq(entry.readSeq);
-            if (seq > 0) member.readSeq = seq;
-            else delete member.readSeq;
+            member.readSeq = normalizeReadSeq(entry.readSeq);
           }
         }
       },
