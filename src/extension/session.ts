@@ -563,7 +563,7 @@ export class SwarmSession {
           options.wakeCoordinator(posts, omitted, mentionsOnly);
           return;
         }
-        void runtime?.wake(member, posts, omitted);
+        void runtime?.wake(member, posts, omitted, mentionsOnly);
       },
       (post) => {
         changed();
@@ -647,7 +647,7 @@ export class SwarmSession {
       if (parked.status === "unread") {
         if (member.name === COORDINATOR) {
           options.wakeCoordinator(parked.posts, parked.omitted, mentionsOnly);
-        } else void runtime.wake(member.name, parked.posts, parked.omitted);
+        } else void runtime.wake(member.name, parked.posts, parked.omitted, mentionsOnly);
       }
     }
 

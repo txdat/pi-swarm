@@ -126,6 +126,8 @@ interface LiveWorker {
   unsubscribe: () => void;
   pending: BoardPost[];
   omitted: number;
+  /** The current turns were started by an anything-mode park. */
+  watching: boolean;
   failure: string | null;
   dispatching: boolean;
   failing: boolean;
@@ -361,6 +363,7 @@ export class WorkerRuntime {
       unsubscribe: () => undefined,
       pending: [],
       omitted: 0,
+      watching: false,
       failure: null,
       dispatching: false,
       failing: false,
@@ -602,15 +605,25 @@ export class WorkerRuntime {
     return { model: ref, state: "working", switched: "waiting" };
   }
 
-  wake(member: string, posts: readonly BoardPost[], omitted = 0): Promise<void> {
-    const run = this.#wake(member, posts, omitted).catch((error: unknown) =>
+  wake(
+    member: string,
+    posts: readonly BoardPost[],
+    omitted = 0,
+    mentionsOnly?: boolean,
+  ): Promise<void> {
+    const run = this.#wake(member, posts, omitted, mentionsOnly).catch((error: unknown) =>
       this.#reportHandlerFailure(member, error),
     );
     this.#track(run);
     return run;
   }
 
-  async #wake(member: string, posts: readonly BoardPost[], omitted: number): Promise<void> {
+  async #wake(
+    member: string,
+    posts: readonly BoardPost[],
+    omitted: number,
+    mentionsOnly?: boolean,
+  ): Promise<void> {
     if (this.#closed) return;
     const live = this.#live.get(member);
     const reviving = live === undefined || live.disposed;
@@ -624,6 +637,7 @@ export class WorkerRuntime {
       return;
     }
     this.#board.unregisterWait(member);
+    if (mentionsOnly === false) target.watching = true;
     target.pending.push(...posts);
     if (omitted > 0) target.omitted += omitted;
     this.#track(
@@ -778,6 +792,7 @@ export class WorkerRuntime {
       await this.#failWorker(name, failure);
       return;
     }
+    if (live.watching) this.#catchUp(name, live);
     if (live.pending.length > 0) {
       // Let Pi's _emitAgentSettled finish setting _isEmittingAgentSettled = false before prompt().
       await Promise.resolve();
@@ -787,6 +802,23 @@ export class WorkerRuntime {
     if (live.dispatching || live.session.isStreaming) return;
     this.#roster.setLiveState(name, "waiting");
     this.#autoPark(name);
+  }
+
+  /**
+   * A turn started by an anything-mode park still owes the member what was posted during it. This
+   * repeats until a turn ends with nothing new, or the member parks itself.
+   */
+  #catchUp(name: string, live: LiveWorker): void {
+    if (this.#board.isParked(name)) {
+      live.watching = false;
+      return;
+    }
+    const queued = new Set(live.pending.map((post) => post.seq));
+    const missed = this.#board
+      .fromOthers(name, this.#board.counters(name).readSeq)
+      .filter((post) => !queued.has(post.seq));
+    live.pending = [...live.pending, ...missed].sort((left, right) => left.seq - right.seq);
+    live.watching = live.pending.length > 0;
   }
 
   #autoPark(name: string): void {
@@ -878,6 +910,7 @@ export class WorkerRuntime {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed || live.failing) return;
     live.failing = true;
+    live.watching = false;
     try {
       await live.session.abort().catch(() => undefined);
       await live.session.waitForIdle().catch(() => undefined);
@@ -1026,6 +1059,7 @@ export class WorkerRuntime {
           unsubscribe: () => undefined,
           pending: [],
           omitted: 0,
+          watching: false,
           failure: null,
           dispatching: false,
           failing: false,

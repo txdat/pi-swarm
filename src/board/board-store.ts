@@ -376,6 +376,13 @@ export class BoardStore {
     };
   }
 
+  /** What an anything-mode park at `since` would deliver, without parking or marking it read. */
+  fromOthers(member: string, since: number): BoardPost[] {
+    return this.#posts
+      .slice(this.#firstIndexAfter(since))
+      .filter((post) => this.#wakes(member, false, post));
+  }
+
   /** One post by seq, without marking it read for anyone. */
   post(seq: number): BoardPost | undefined {
     const post = this.#posts[this.#firstIndexAfter(seq - 1)];
