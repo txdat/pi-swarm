@@ -354,8 +354,9 @@ export class WorkerRuntime {
           cause: error,
         });
       }
-    } finally {
+    } catch (error) {
       this.#starting.delete(input.name);
+      throw error;
     }
 
     const live: LiveWorker = {
@@ -489,6 +490,10 @@ export class WorkerRuntime {
         }
       }
       throw error;
+    } finally {
+      // Released only here: until the spawn settles it may still remove this name's workspace and
+      // row, so a replacement must not exist yet.
+      this.#starting.delete(input.name);
     }
   }
 
