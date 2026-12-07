@@ -146,6 +146,8 @@ export class WorkspaceManager {
     workerName: string,
     mode: WorkspaceMode,
     parentCwd: string,
+    /** Awaited before anything is created on disk, so the caller can persist what to reclaim. */
+    planned?: (record: WorkspaceRecord) => Promise<unknown>,
   ): Promise<PreparedWorkspace> {
     // The parent's own directory is the workspace: no copy, no cleanup, and the path is returned
     // exactly as given so a caller's relative or symlinked form keeps working.
@@ -170,6 +172,14 @@ export class WorkspaceManager {
     // call's to delete when the Git command below fails, so only a target this call creates is
     // ever removed.
     const existed = await exists(target);
+    const record: WorkspaceRecord = {
+      mode,
+      path: target,
+      managed: true,
+      cleanupPending: false,
+      repoRoot,
+    };
+    if (!existed) await planned?.(record);
     await mkdir(container, { recursive: true });
     try {
       if (mode === "share") {
@@ -215,10 +225,7 @@ export class WorkspaceManager {
       // Non-fatal: failing to inspect parent status must not abort a healthy workspace prepare.
     }
 
-    return {
-      record: { mode, path: target, managed: true, cleanupPending: false, repoRoot },
-      warnings,
-    };
+    return { record, warnings };
   }
 
   /**

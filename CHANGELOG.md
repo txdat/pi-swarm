@@ -18,7 +18,7 @@ Audit backlog pass 1 (#132).
 - **Token caps:** `read_board` returns at most 100 posts and clamps every rendered body (F7); the status title is capped at 120 chars and the table at 40 rows (F20).
 - **Authorization and roster:** inactive callers cannot `add`/`kill`/`model` (F4); a killed name is not reused while its helpers live (F5); `kill` names every helper it leaves behind, running or stopped (F9); a killed row no longer shadows a group kill (F10).
 - **Runtime:** one process owns a swarm directory (F2); a rejected spawn brief stays unread (F11), and a worker that never accepted it revives with a fresh session and the brief (F11, F12); revival requires the session file, workspace record, and workspace directory (F12, F13, F18); `shutdown` fences spawns (F14) and drains wakes (F28); a model switch no longer aborts a racing wake (F15); board tools stay off when only killed members remain (F29).
-- **Workspaces:** records are persisted before the session starts and interrupted spawns are reclaimed (F6); `share` cleanup works after its repository is gone (F16); containment follows symlinks (F17); removal intent is persisted before removal, including at quit (F19).
+- **Workspaces:** records are persisted before the workspace is created and interrupted spawns are reclaimed (F6); `share` cleanup works after its repository is gone (F16); containment follows symlinks (F17); removal intent is persisted before removal, including at quit (F19).
 
 ### Changed
 

@@ -301,11 +301,21 @@ export class WorkerRuntime {
         this.#reserved.delete(input.name);
       }
 
+      // Recorded before it exists, so a quit or crash mid-spawn leaves nothing untracked. A kill
+      // that already landed keeps the removal pending.
+      const recordWorkspace = (record: WorkspaceRecord) => {
+        const killed = this.#roster.get(input.name)?.status === "killed";
+        return this.#roster.update(input.name, {
+          workspaceRecord: { ...record, cleanupPending: killed },
+        });
+      };
+
       try {
         const prepared = await this.#workspace.prepareWithWarnings(
           input.name,
           input.workspace,
           parentCwd,
+          recordWorkspace,
         );
         workspaceRecord = prepared.record;
         workspaceWarnings = prepared.warnings;
@@ -315,12 +325,9 @@ export class WorkerRuntime {
       }
 
       try {
-        // Recorded before the session starts, so a quit or crash mid-spawn leaves nothing untracked.
-        if (workspaceRecord.managed) {
-          const killed = this.#roster.get(input.name)?.status === "killed";
-          await this.#roster.update(input.name, {
-            workspaceRecord: { ...workspaceRecord, cleanupPending: killed },
-          });
+        // A kill that landed while the workspace was being created marks it for removal.
+        if (workspaceRecord.managed && this.#roster.get(input.name)?.status === "killed") {
+          await recordWorkspace(workspaceRecord);
         }
         session = await startWorkerSession(sessions, {
           cwd: workspaceRecord.path,
