@@ -360,7 +360,7 @@ export class BoardStore {
         posts = this.#posts.slice(Math.max(0, this.#posts.length - count));
         const older = this.#posts.length - posts.length;
         if (requested > MAX_READ_POSTS && older > 0) {
-          notice = `(${capped}; ${older} older, page forward with since)`;
+          notice = `(${capped}; ${older} older, page forward from since=0)`;
         }
       }
     }
