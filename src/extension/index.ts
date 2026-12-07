@@ -512,6 +512,7 @@ export const createSwarmExtension = (
     closed = false;
     active = false;
     clearWakeTimer();
+    let opened: SwarmSession | undefined;
     try {
       const agentDir = options.agentDir ?? getAgentDir();
       const user = await loadUserSettings(agentDir);
@@ -581,6 +582,7 @@ export const createSwarmExtension = (
         },
       });
       session = bound;
+      opened = bound;
       register(bound);
       await syncCoordinatorModel(ctx, bound, modelRef(ctx.model));
       setActive(ctx, bound.active);
@@ -596,8 +598,11 @@ export const createSwarmExtension = (
         );
       }
     } catch (error) {
+      clearWakeTimer();
       session = undefined;
       active = false;
+      // A half-bound session still holds the swarm directory, which would refuse every later start.
+      await opened?.close().catch(() => undefined);
       notifyTui(ctx, `pi-swarm: the swarm could not be restored: ${detail(error)}`, "error");
     }
   });
