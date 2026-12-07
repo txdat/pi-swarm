@@ -376,6 +376,12 @@ export class BoardStore {
     };
   }
 
+  /** One post by seq, without marking it read for anyone. */
+  post(seq: number): BoardPost | undefined {
+    const post = this.#posts[this.#firstIndexAfter(seq - 1)];
+    return post?.seq === seq ? post : undefined;
+  }
+
   counters(name: string): MemberCounters {
     const { readSeq, lastPostSeq } = this.#boardState(name);
     return { readSeq, lastPostSeq };

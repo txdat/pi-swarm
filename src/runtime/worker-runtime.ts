@@ -419,6 +419,7 @@ export class WorkerRuntime {
 
       await this.#roster.update(input.name, {
         sessionFile: session.sessionFile ?? null,
+        briefSeq: receipt.seq,
         ...(workspaceRecord.managed ? {} : { workspaceRecord }),
       });
 
@@ -440,13 +441,11 @@ export class WorkerRuntime {
       }
 
       this.#roster.setLiveState(input.name, "working");
-      const identity = `You are "${input.name}" (spawner: ${input.caller}, workspace: ${workspaceRecord.mode} ${workspaceRecord.path}).`;
-      const accepted = await this.#dispatch(
-        input.name,
-        `${identity}\n#${receipt.seq} ${input.caller}: ${briefText}`,
-        [receipt.seq],
-      );
-      if (accepted) this.#board.advanceReadSeq(input.name, receipt.seq);
+      await this.#dispatchBrief(input.name, workspaceRecord, {
+        seq: receipt.seq,
+        member: input.caller,
+        text: briefText,
+      });
 
       return {
         name: input.name,
@@ -833,6 +832,21 @@ export class WorkerRuntime {
     }
   }
 
+  /** The first prompt of a worker. It stays unread until the session accepts it. */
+  async #dispatchBrief(
+    name: string,
+    workspace: WorkspaceRecord,
+    brief: Pick<BoardPost, "seq" | "member" | "text">,
+  ): Promise<void> {
+    const identity = `You are "${name}" (spawner: ${brief.member}, workspace: ${workspace.mode} ${workspace.path}).`;
+    const accepted = await this.#dispatch(
+      name,
+      `${identity}\n#${brief.seq} ${brief.member}: ${brief.text}`,
+      [brief.seq],
+    );
+    if (accepted) this.#board.advanceReadSeq(name, brief.seq);
+  }
+
   async #flushWakes(name: string): Promise<void> {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed) return;
@@ -953,7 +967,17 @@ export class WorkerRuntime {
       if (member.sessionFile === null) {
         throw new Error(`member "${name}" has no session file to reopen`);
       }
-      if (!(await exists(member.sessionFile))) {
+      const missing = !(await exists(member.sessionFile));
+      // Pi writes the file only once there is a conversation, so a worker whose brief was never
+      // accepted has none: it alone may start over, and is handed the brief again.
+      const post = member.briefSeq === undefined ? undefined : this.#board.post(member.briefSeq);
+      const unread =
+        missing &&
+        post?.text.startsWith(`@${name} `) === true &&
+        this.#board.counters(name).readSeq < post.seq
+          ? { ...post, text: post.text.slice(name.length + 2) }
+          : undefined;
+      if (missing && unread === undefined) {
         throw new Error(`session file "${member.sessionFile}" is missing`);
       }
       if (member.model === null) throw new Error(`member "${name}" has no model to reopen`);
@@ -1024,6 +1048,7 @@ export class WorkerRuntime {
           if (killedDuringRevive) return null;
           throw error;
         }
+        if (unread !== undefined) await this.#dispatchBrief(name, record, unread);
       } finally {
         this.#reserved.delete(name);
       }

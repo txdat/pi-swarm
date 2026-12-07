@@ -20,6 +20,8 @@ export interface PersistedMember {
   parkedOn: number | null;
   parkedMode: ParkedMode | null;
   readSeq?: number;
+  /** Board seq of the spawn brief. */
+  briefSeq?: number;
 }
 
 export interface RosterMember extends PersistedMember {
@@ -34,6 +36,7 @@ export interface RosterPatch {
   workspaceRecord?: WorkspaceRecord | null;
   parkedOn?: number | null;
   parkedMode?: ParkedMode | null;
+  briefSeq?: number;
 }
 
 export interface AddMemberInput {
@@ -143,6 +146,7 @@ function parseMember(raw: unknown, index: number, where: string): PersistedMembe
     parkedOn,
     parkedMode,
     ...(readSeq === undefined ? {} : { readSeq }),
+    ...(isCounter(m.briefSeq) ? { briefSeq: m.briefSeq } : {}),
   };
 }
 
@@ -273,6 +277,7 @@ export class RosterStore {
         }
         if (patch.parkedOn !== undefined) target.parkedOn = patch.parkedOn;
         if (patch.parkedMode !== undefined) target.parkedMode = patch.parkedMode;
+        if (patch.briefSeq !== undefined) target.briefSeq = patch.briefSeq;
         return copyPersisted(target);
       },
       (target) => {
