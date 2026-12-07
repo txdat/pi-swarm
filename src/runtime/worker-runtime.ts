@@ -1106,10 +1106,11 @@ export class WorkerRuntime {
           if (killedDuringRevive) return null;
           throw error;
         }
-        if (unread !== undefined) await this.#dispatchBrief(name, record, unread);
       } finally {
         this.#reserved.delete(name);
       }
+      // Outside the reservation: the row is active now, and holding both would count it twice.
+      if (unread !== undefined) await this.#dispatchBrief(name, record, unread);
       return null;
     } catch (error) {
       if (this.#roster.get(name)?.status === "killed") return null;
