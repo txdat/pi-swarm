@@ -1020,3 +1020,104 @@ test("a mentions-only swarm_wait ends the coordinator's catch-up", async (t) => 
   );
   assert.match(String(instance.pi.sent[1]?.message.content), /^#\d+ w1: @coordinator ping$/);
 });
+
+test("a catch-up counts each omitted post once", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
+    fauxAssistantMessage("parked"),
+  ]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "watch",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await idleRow(instance, "w1");
+
+  let reparked = false;
+  let release = (): void => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 2, mentions_only: false })]),
+    async () => {
+      reparked = true;
+      await held;
+      return fauxAssistantMessage("watching again");
+    },
+    fauxAssistantMessage("read"),
+  ]);
+  await post(instance, "alpha");
+  await waitFor(
+    () => reparked,
+    (done) => done,
+    "the renewed anything park",
+  );
+  // One committed batch, so the park hands over the newest 25 and counts the other 5.
+  await Promise.all(Array.from({ length: 30 }, (_, index) => post(instance, `n${index}`)));
+  release();
+
+  await waitFor(
+    () => promptsFor(harness, "w1").length,
+    (count) => count === 3,
+    "the batch",
+  );
+  assert.match(promptsFor(harness, "w1")[2] ?? "", /^\(5 older matching posts omitted/);
+});
+
+test("the coordinator's catch-up counts each omitted post once", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("standing by")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "stand by",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await idleRow(instance, "w1");
+  await instance.call("swarm_wait", { since: 1, mentions_only: false });
+  await relayThrough(harness, instance, "alpha");
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the alpha wake",
+  );
+
+  await instance.emit("agent_start", {});
+  await instance.call("swarm_wait", {
+    since: (await readBoardFile(harness.swarmDir)).length,
+    mentions_only: false,
+  });
+  harness.respond([
+    fauxAssistantMessage(
+      Array.from({ length: 30 }, (_, index) =>
+        fauxToolCall("post_message", { text: `n${index}` }, { id: `p${index}` }),
+      ),
+    ),
+    fauxAssistantMessage("sent"),
+  ]);
+  await post(instance, "@w1 blast");
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((entry) => entry.text === "n29"),
+    "the blast",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+  await idleRow(instance, "w1");
+  await instance.emit("agent_settled", {});
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 2,
+    "the batch",
+  );
+  assert.match(String(instance.pi.sent[1]?.message.content), /^\(5 older matching posts omitted/);
+});
