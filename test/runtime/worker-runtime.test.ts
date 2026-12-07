@@ -8,6 +8,7 @@ import { type AgentSession, createAgentSession } from "@earendil-works/pi-coding
 import type { BoardPost } from "../../src/board/board-store.ts";
 import { WorkerRuntime } from "../../src/runtime/worker-runtime.ts";
 import type { WorkspaceRecord } from "../../src/workspace/workspace-manager.ts";
+import { exists } from "../../src/workspace/workspace-manager.ts";
 import {
   createSpawnHarness,
   firstRequest,
@@ -1513,3 +1514,42 @@ test("shutdown fences an in-flight spawn, so it never goes live or takes a turn"
   assert.equal(harness.runtime.isLive("w1"), false);
   assert.deepEqual(harness.prompts.get("w1") ?? [], []);
 });
+
+for (const mode of ["share", "branch"] as const) {
+  test(`a crash right after a ${mode} workspace is created leaves a record to reclaim it`, async (t) => {
+    const harness = await createSpawnHarness();
+    t.after(harness.cleanup);
+    let created = (_path: string): void => {};
+    let resume = (): void => {};
+    const creation = new Promise<string>((resolve) => {
+      created = resolve;
+    });
+    const resumed = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const prepare = harness.workspace.prepareWithWarnings.bind(harness.workspace);
+    harness.workspace.prepareWithWarnings = async (...args) => {
+      const prepared = await prepare(...args);
+      created(prepared.record.path);
+      await resumed;
+      return prepared;
+    };
+    const outcome = add(harness, { name: "w1", brief: "work", workspace: mode }).catch(
+      (error: unknown) => error,
+    );
+    const workspacePath = await creation;
+
+    // The process dies here: only what is on disk survives, and the open heals the row.
+    try {
+      await harness.roster.update("w1", { status: "stopped" });
+      await harness.runtime.retryPendingCleanup();
+
+      assert.equal(await exists(workspacePath), false);
+      assert.deepEqual(await worktrees(harness.repo), []);
+      assert.equal(harness.roster.get("w1"), undefined);
+    } finally {
+      resume();
+      await outcome;
+    }
+  });
+}
