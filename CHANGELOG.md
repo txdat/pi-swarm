@@ -10,6 +10,19 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-07
+
+### Added
+
+- **Dirty parent tree warning on `share`/`branch` spawn:** `WorkspaceManager.prepareWithWarnings` checks `git status --porcelain` on the parent tree and surfaces a concise warning in `briefWarnings` when uncommitted changes exist (since isolated workspaces start from committed `HEAD` only).
+
+### Fixed
+
+- **Helper `share` cleanup after spawner kill:** resolves the owning repository's main root via `git rev-parse --path-format=absolute --git-common-dir` for `share` records while still checking out the spawner's exact `HEAD` SHA, preventing permanent `cleanup_pending` and leaked worktree registrations when a `share` spawner is killed before its helper.
+- **Stale worktree pruning on manual deletion & `quit`:** `WorkspaceManager.cleanup` now falls back to `git worktree prune` and reports `cleaned` when a `share` worktree directory is already gone, and `SwarmSession.discard()` still cleans/prunes managed `share` records on `ENOENT` before removing `<swarmDir>`.
+- **`branch` clone `origin` parity:** copies the parent repository's upstream `origin` URL onto `branch` clones (or removes `origin` when the parent has none) instead of leaving `origin` pointing at the coordinator's local filesystem path.
+- **Watchdog monitor revival & dormancy edge cases:** revives `stopped` monitors after `/reload` when a watchdog tick fires, ignores monitor posts while `dormant`, re-checks watchdog state between monitor wakes in `#wakeMonitors`, and treats a `working` monitor as active so long monitor turns do not trigger `dormant("idle")`.
+
 ## [0.3.2] - 2026-12-07
 
 ### Added
