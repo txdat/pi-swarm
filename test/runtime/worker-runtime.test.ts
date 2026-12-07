@@ -1553,3 +1553,37 @@ for (const mode of ["share", "branch"] as const) {
     }
   });
 }
+
+test("a re-added name never loses its workspace to the spawn it replaced", async (t) => {
+  const hold = holdSessions();
+  const harness = await createSpawnHarness({
+    beforeSession: async (name) => {
+      if (name === "g-1") await hold.beforeSession(name);
+    },
+  });
+  t.after(harness.cleanup);
+  harness.respond(Array.from({ length: 3 }, () => fauxAssistantMessage("ok")));
+  const batch = add(harness, { name: "g", n: 2, brief: "work", workspace: "share" }).catch(
+    (error: unknown) => error,
+  );
+  const readd = () => add(harness, { name: "g-2", brief: "again", workspace: "share" });
+  try {
+    await waitFor(
+      () => harness.runtime.isLive("g-2"),
+      (live) => live,
+      "g-2 waiting for its brief turn",
+    );
+    await harness.actions.kill("coordinator", "g-2");
+    // Refused or accepted, a replacement must keep its own workspace.
+    await readd().catch(() => undefined);
+  } finally {
+    hold.open();
+    await batch;
+  }
+
+  if (harness.roster.get("g-2")?.status !== "active") await readd();
+  const workspace = harness.roster.get("g-2")?.workspaceRecord?.path ?? "";
+  assert.equal(harness.roster.get("g-2")?.status, "active");
+  assert.equal(await exists(workspace), true, "the live g-2 lost its worktree");
+  assert.ok((await worktrees(harness.repo)).some((entry) => entry.endsWith("g-2")));
+});
