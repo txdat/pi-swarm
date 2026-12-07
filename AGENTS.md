@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.8.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with three design priorities: **thinnest footprint**, **highest `agy` parity**, and **highest performance**.
+`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.8.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with four design priorities: **thinnest footprint**, **highest `agy` parity**, **highest performance**, and **highest token saving**.
 
 ## Architecture
 
@@ -26,7 +26,7 @@ The system design contract lives in [`docs/architecture/0_pi-swarm-extension.htm
 
 1. **Never mutate `process.cwd()`:** Always pass explicit `cwd` to `createAgentSession` and tools. Helpers inherit their **spawner's** workspace path, never silently falling back to `coordinatorCwd`.
 2. **Global recursion guard:** Anchor `AsyncLocalStorage<boolean>` on `globalThis[Symbol.for("pi-swarm.workerSpawnContext")]` so it survives Pi's `jiti({ moduleCache: false })` re-evaluation when spawning `share`/`branch` workers in a different `cwd`.
-3. **Settle-and-prompt `swarm_wait` + auto-park:** Never hold an unresolved promise inside `swarm_wait`. Return `{ status: "parked", since, mentionsOnly }` immediately so `agent_settled` fires cleanly with no dangling `toolCall` in JSONL. Any live member settling without an explicit park auto-parks at its `readSeq` (mentions-only).
+3. **Settle-and-prompt `swarm_wait` + auto-park:** Never hold an unresolved promise inside `swarm_wait`. Return `{ status: "parked", since, mentionsOnly }` immediately so `agent_settled` fires cleanly with no dangling `toolCall` in JSONL. Any live member settling without an explicit park auto-parks at `max(readSeq, board head)` (mentions-only), so a settled member only wakes on new mentions arriving after it settles.
 4. **Zero per-turn `roster.json` I/O:** Live turn/park state (`spawning`, `working`, `waiting`, `parkedOn`, `parkedMode`, `readSeq`) lives in memory; `roster.json` is written only on durable membership changes (`add`, `kill`, `model`, `title`, `sessionFile`, `workspaceRecord`, and `shutdown`).
 5. **No slash-command interception on board prompts:** Always pass `{ expandPromptTemplates: false }` to `workerSession.prompt(...)` for briefs, wakeups, and switch notices.
 6. **Clean-leaf `forkFrom`:** Fail fast if source `getSessionFile()` is `undefined` (`--no-session`). If the forked branch ends with an unresolved `toolCall`, append a synthetic `toolResult` before prompting the worker.
@@ -70,3 +70,7 @@ Tests import `src/` directly, so a build is not needed to run them; rebuild befo
 ## Testing With Real Workers
 
 Whenever pi-swarm is tested with real workers (a live session, not unit tests or fakes), use **only** the model `opencode-go/deepseek-v4.1-flash` for every worker, e.g. `swarm({ action: "add", name: "w1", model: "opencode-go/deepseek-v4.1-flash" })`. Do not run real-worker tests on any other model.
+
+## Auditing
+
+Before running an audit, read [`docs/auditing.md`](docs/auditing.md) for the invariant groups (A–G), evidence rules, `agy` parity diffing, and finding format.
