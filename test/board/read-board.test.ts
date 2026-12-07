@@ -314,3 +314,20 @@ test("reads cap the post count and clamp every rendered body", async (t) => {
   assert.ok(brief !== undefined);
   assert.ok(formatPostLine(brief).length < 2_100);
 });
+
+test("a capped tail read points at a page that returns the older posts", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= MAX_READ_POSTS + 5; seq++) {
+    await store.postMessage({ member: "coordinator", text: `m${seq}` });
+  }
+
+  const tail = store.readPosts({ member: "coordinator", limit: MAX_READ_POSTS + 1 });
+  assert.ok(tail.kind === "posts");
+  const since = Number(/since=(\d+)/.exec(tail.notice ?? "")?.[1]);
+  assert.deepEqual(
+    postSeqs(store.readPosts({ member: "coordinator", since, limit: 5 })),
+    range(1, 5),
+  );
+});
