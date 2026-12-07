@@ -49,6 +49,7 @@ export interface RosterStoreOptions {
 }
 
 const COORDINATOR = "coordinator";
+export const MAX_TITLE_CHARS = 120;
 const MODES = new Set<string>(["inherit", "share", "branch"]);
 const isCounter = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= 0;
@@ -217,6 +218,15 @@ export class RosterStore {
               `cannot reuse killed member name "${input.name}": workspace cleanup is still pending at "${existing.workspaceRecord.path}"`,
             );
           }
+          // Authority is by name, so a reused name would inherit the dead member's helpers.
+          const helpers = draft.members.filter(
+            (member) => member.spawner === input.name && member.status !== "killed",
+          );
+          if (helpers.length > 0) {
+            throw new Error(
+              `cannot reuse killed member name "${input.name}": kill its helpers first (${helpers.map((member) => member.name).join(", ")})`,
+            );
+          }
           draft.members.splice(existingIndex, 1);
         }
         const member: PersistedMember = {
@@ -346,7 +356,7 @@ export class RosterStore {
   }
 
   async setTitle(title: string): Promise<string> {
-    const trimmed = title.trim();
+    const trimmed = title.trim().slice(0, MAX_TITLE_CHARS);
     if (trimmed === "") throw new Error("the swarm title must not be empty");
     await this.#commit((draft) => {
       draft.title = trimmed;
@@ -424,7 +434,7 @@ export class RosterStore {
     } else {
       this.#members = [coordinatorRecord(coordinatorModel), ...members];
     }
-    this.#title = typeof doc.title === "string" ? doc.title : null;
+    this.#title = typeof doc.title === "string" ? doc.title.slice(0, MAX_TITLE_CHARS) : null;
     this.#liveStates.set(COORDINATOR, "waiting");
     for (const member of this.#members) {
       if (member.name !== COORDINATOR && member.status === "active") {

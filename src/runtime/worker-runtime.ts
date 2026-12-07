@@ -6,18 +6,13 @@ import {
   ModelRuntime,
   type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
+import { type BoardPost, type BoardStore, detail, formatWake } from "../board/board-store.ts";
 import {
-  type BoardPost,
-  type BoardStore,
-  detail,
-  formatOmittedNotice,
-  formatPostLine,
-} from "../board/board-store.ts";
-import type {
-  CleanupResult,
-  WorkspaceManager,
-  WorkspaceMode,
-  WorkspaceRecord,
+  type CleanupResult,
+  exists,
+  type WorkspaceManager,
+  type WorkspaceMode,
+  type WorkspaceRecord,
 } from "../workspace/workspace-manager.ts";
 import { isMonitorName } from "./names.ts";
 import type { ParkedMode, RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
@@ -122,6 +117,8 @@ export interface SpawnedWorker {
 export interface KilledWorker {
   name: string;
   workspace: { status: "noop" | "cleaned" | "cleanup_pending" };
+  /** Live helpers the killed member leaves behind. */
+  orphans?: string[];
 }
 
 interface LiveWorker {
@@ -161,23 +158,26 @@ export class WorkerRuntime {
   readonly #roster: RosterStore;
   readonly #board: BoardStore;
   readonly #workspace: WorkspaceManager;
-  readonly #sessions: WorkerSessionConfig;
+  readonly #agentDir: string;
+  readonly #sessions: Omit<WorkerSessionConfig, "modelRuntime">;
   readonly #resources: ResourceLoaderCache;
   readonly #live = new Map<string, LiveWorker>();
   readonly #revivals = new Map<string, Revival>();
   readonly #reserved = new Set<string>();
+  /** Names whose spawn is still creating its workspace and session, which that spawn cleans up. */
+  readonly #starting = new Set<string>();
   readonly #handlers = new Set<Promise<void>>();
   #closed = false;
 
-  private constructor(options: WorkerRuntimeOptions, modelRuntime: ModelRuntime, agentDir: string) {
+  private constructor(options: WorkerRuntimeOptions, agentDir: string) {
     this.#options = options;
     this.#roster = options.roster;
     this.#board = options.board;
     this.#workspace = options.workspace;
     this.#resources = new ResourceLoaderCache();
+    this.#agentDir = agentDir;
     this.#sessions = {
       agentDir,
-      modelRuntime,
       sessionDir: path.join(options.swarmDir, "sessions"),
       workerExtensions: options.workerExtensions,
       workerSkills: options.workerSkills,
@@ -191,9 +191,7 @@ export class WorkerRuntime {
   }
 
   static async open(options: WorkerRuntimeOptions): Promise<WorkerRuntime> {
-    const agentDir = options.agentDir ?? getAgentDir();
-    const modelRuntime = options.modelRuntime ?? (await defaultModelRuntime(agentDir));
-    return new WorkerRuntime(options, modelRuntime, agentDir);
+    return new WorkerRuntime(options, options.agentDir ?? getAgentDir());
   }
 
   isLive(name: string): boolean {
@@ -252,11 +250,15 @@ export class WorkerRuntime {
       released = true;
       input.briefOrder?.release();
     };
-    try {
-      return await this.#startSpawn(input, releaseTurn);
-    } finally {
-      releaseTurn();
-    }
+    const run = this.#startSpawn(input, releaseTurn).finally(releaseTurn);
+    // `shutdown` drains an in-flight spawn within its deadline.
+    this.#track(
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
   }
 
   async #startSpawn(input: SpawnWorkerInput, releaseTurn: () => void): Promise<SpawnedWorker> {
@@ -274,9 +276,9 @@ export class WorkerRuntime {
       parentCwd = spawnerPath;
     }
 
-    const model = this.#resolveModel(input.model);
+    const { model, sessions } = await this.#resolveModel(input.model);
     const spawnStartSeq = this.#board.head();
-    if (this.#reserved.has(input.name)) {
+    if (this.#reserved.has(input.name) || this.#starting.has(input.name)) {
       throw new Error(`member "${input.name}" is already starting or reviving`);
     }
     const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
@@ -287,51 +289,64 @@ export class WorkerRuntime {
       );
     }
     this.#reserved.add(input.name);
-    try {
-      await this.#roster.add({ name: input.name, spawner: input.caller, model: input.model });
-    } finally {
-      this.#reserved.delete(input.name);
-    }
+    this.#starting.add(input.name);
 
     let workspaceRecord: WorkspaceRecord;
     let workspaceWarnings: string[];
-    try {
-      const prepared = await this.#workspace.prepareWithWarnings(
-        input.name,
-        input.workspace,
-        parentCwd,
-      );
-      workspaceRecord = prepared.record;
-      workspaceWarnings = prepared.warnings;
-    } catch (error) {
-      await this.#roster.remove(input.name).catch(() => undefined);
-      throw error;
-    }
-
     let session: AgentSession;
     try {
-      session = await startWorkerSession(this.#sessions, {
-        cwd: workspaceRecord.path,
-        repoRoot: workspaceRecord.repoRoot,
-        model,
-        worker: { name: input.name },
-        forkFrom: input.forkFrom,
-      });
-    } catch (error) {
-      const cleaned = await this.#workspace.cleanup(input.name, workspaceRecord);
-      if (cleaned.status === "cleanup_pending") {
-        await this.#roster
-          .update(input.name, {
-            status: "killed",
-            workspaceRecord: { ...workspaceRecord, cleanupPending: true },
-          })
-          .catch(() => undefined);
-      } else {
-        await this.#roster.remove(input.name).catch(() => undefined);
+      try {
+        await this.#roster.add({ name: input.name, spawner: input.caller, model: input.model });
+      } finally {
+        this.#reserved.delete(input.name);
       }
-      throw new Error(`worker "${input.name}" could not start a session: ${detail(error)}`, {
-        cause: error,
-      });
+
+      try {
+        const prepared = await this.#workspace.prepareWithWarnings(
+          input.name,
+          input.workspace,
+          parentCwd,
+        );
+        workspaceRecord = prepared.record;
+        workspaceWarnings = prepared.warnings;
+      } catch (error) {
+        await this.#roster.remove(input.name).catch(() => undefined);
+        throw error;
+      }
+
+      try {
+        // Recorded before the session starts, so a quit or crash mid-spawn leaves nothing untracked.
+        if (workspaceRecord.managed) {
+          const killed = this.#roster.get(input.name)?.status === "killed";
+          await this.#roster.update(input.name, {
+            workspaceRecord: { ...workspaceRecord, cleanupPending: killed },
+          });
+        }
+        session = await startWorkerSession(sessions, {
+          cwd: workspaceRecord.path,
+          repoRoot: workspaceRecord.repoRoot,
+          model,
+          worker: { name: input.name },
+          forkFrom: input.forkFrom,
+        });
+      } catch (error) {
+        const cleaned = await this.#workspace.cleanup(input.name, workspaceRecord);
+        if (cleaned.status === "cleanup_pending") {
+          await this.#roster
+            .update(input.name, {
+              status: "killed",
+              workspaceRecord: { ...workspaceRecord, cleanupPending: true },
+            })
+            .catch(() => undefined);
+        } else {
+          await this.#roster.remove(input.name).catch(() => undefined);
+        }
+        throw new Error(`worker "${input.name}" could not start a session: ${detail(error)}`, {
+          cause: error,
+        });
+      }
+    } finally {
+      this.#starting.delete(input.name);
     }
 
     const live: LiveWorker = {
@@ -358,19 +373,31 @@ export class WorkerRuntime {
         session.dispose();
       }
       const cleanup = await this.#workspace.cleanup(input.name, workspaceRecord);
+      const current = this.#roster.get(input.name);
       if (cleanup.status === "cleanup_pending") {
         await this.#roster
           .update(input.name, {
+            ...(this.#closed ? { status: "killed" as const } : {}),
             workspaceRecord: { ...workspaceRecord, cleanupPending: true },
           })
           .catch(() => undefined);
+      } else if (this.#closed && current !== undefined && current.status !== "killed") {
+        // Roll the spawn back, unless a quit has already removed the swarm directory.
+        if (await exists(this.#options.swarmDir)) {
+          await this.#roster.remove(input.name).catch(() => undefined);
+        }
+      } else if (current?.workspaceRecord?.cleanupPending === true) {
+        await this.#roster
+          .update(input.name, { workspaceRecord: { ...workspaceRecord, cleanupPending: false } })
+          .catch(() => undefined);
       }
       const pending = cleanup.status === "cleanup_pending" ? `; ${cleanup.warning}` : "";
-      throw new Error(`worker "${input.name}" was killed while starting${pending}`);
+      const cause = this.#closed ? "was abandoned by shutdown" : "was killed";
+      throw new Error(`worker "${input.name}" ${cause} while starting${pending}`);
     };
 
     const stillLive = (): boolean => {
-      if (live.disposed) return false;
+      if (live.disposed || this.#closed) return false;
       const current = this.#roster.get(input.name);
       return current !== undefined && current.status !== "killed";
     };
@@ -392,7 +419,7 @@ export class WorkerRuntime {
 
       await this.#roster.update(input.name, {
         sessionFile: session.sessionFile ?? null,
-        workspaceRecord,
+        ...(workspaceRecord.managed ? {} : { workspaceRecord }),
       });
 
       if (!stillLive()) await abandon();
@@ -412,13 +439,14 @@ export class WorkerRuntime {
         }
       }
 
-      this.#board.advanceReadSeq(input.name, receipt.seq);
       this.#roster.setLiveState(input.name, "working");
       const identity = `You are "${input.name}" (spawner: ${input.caller}, workspace: ${workspaceRecord.mode} ${workspaceRecord.path}).`;
-      await this.#dispatch(
+      const accepted = await this.#dispatch(
         input.name,
         `${identity}\n#${receipt.seq} ${input.caller}: ${briefText}`,
+        [receipt.seq],
       );
+      if (accepted) this.#board.advanceReadSeq(input.name, receipt.seq);
 
       return {
         name: input.name,
@@ -461,6 +489,13 @@ export class WorkerRuntime {
     if (member.name === COORDINATOR) throw new Error("the coordinator record cannot be killed");
     if (member.status === "killed") throw new Error(`member "${name}" is already killed`);
 
+    const orphans = this.#roster
+      .members()
+      .filter((helper) => helper.spawner === name && helper.status === "active")
+      .map((helper) => helper.name);
+    const record = member.workspaceRecord;
+    const starting = this.#starting.has(name) && !this.#live.has(name);
+
     this.#board.unregisterWait(name);
     const live = this.#live.get(name);
     if (live !== undefined) {
@@ -471,25 +506,45 @@ export class WorkerRuntime {
       live.session.dispose();
     }
 
-    let cleanup: CleanupResult = { status: "noop" };
-    if (member.workspaceRecord !== null) {
-      cleanup = await this.#workspace.cleanup(name, member.workspaceRecord);
-    }
-
+    // The intent to delete is durable before anything is deleted.
     const patch: RosterPatch = { status: "killed", parkedOn: null, parkedMode: null };
-    if (cleanup.status === "cleanup_pending" && member.workspaceRecord !== null) {
-      patch.workspaceRecord = { ...member.workspaceRecord, cleanupPending: true };
-    }
+    if (record?.managed) patch.workspaceRecord = { ...record, cleanupPending: true };
     await this.#roster.update(name, patch);
-    return { name, workspace: { status: cleanup.status } };
+
+    let cleanup: CleanupResult = { status: "noop" };
+    if (record !== null && !starting) {
+      cleanup = await this.#workspace.cleanup(name, record);
+      if (record.managed && cleanup.status !== "cleanup_pending") {
+        await this.#roster.update(name, {
+          workspaceRecord: { ...record, cleanupPending: false },
+        });
+      }
+    }
+    return {
+      name,
+      workspace: { status: cleanup.status },
+      ...(orphans.length > 0 ? { orphans } : {}),
+    };
   }
 
   async retryPendingCleanup(): Promise<void> {
     for (const member of this.#roster.members()) {
-      if (member.status !== "killed") continue;
       const record = member.workspaceRecord;
-      if (record === null || !record.cleanupPending) continue;
+      if (record === null) continue;
+      // A spawn that never reached its brief: nothing to revive, only a workspace to reclaim.
+      const orphaned = record.managed && member.status === "stopped" && member.sessionFile === null;
+      if (!orphaned && !(member.status === "killed" && record.cleanupPending)) continue;
       const cleaned = await this.#workspace.cleanup(member.name, record);
+      if (orphaned) {
+        if (cleaned.status !== "cleanup_pending") await this.#roster.remove(member.name);
+        else {
+          await this.#roster.update(member.name, {
+            status: "killed",
+            workspaceRecord: { ...record, cleanupPending: true },
+          });
+        }
+        continue;
+      }
       if (cleaned.status !== "cleaned") continue;
       await this.#roster.update(member.name, {
         workspaceRecord: { ...record, cleanupPending: false },
@@ -502,7 +557,7 @@ export class WorkerRuntime {
     name: string,
     ref: string,
   ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
-    const model = this.#resolveModel(ref);
+    const { model } = await this.#resolveModel(ref);
     const member = this.#roster.get(name);
     if (member === undefined) throw new Error(`unknown member "${name}"`);
     if (member.status === "killed") throw new Error(`member "${name}" is killed`);
@@ -527,8 +582,13 @@ export class WorkerRuntime {
       return { model: ref, state: updated.state, switched: "self" };
     }
 
+    await this.#roster.update(name, { model: ref });
+    // A wake that landed during the awaits above owns the next turn; prompting over it aborts it.
+    if (live.dispatching || live.failing || live.pending.length > 0 || live.session.isStreaming) {
+      const state = this.#roster.get(name)?.state ?? "working";
+      return { model: ref, state, switched: "waiting" };
+    }
     this.#board.unregisterWait(name);
-    await this.#roster.update(name, { model: ref, liveState: "working" });
     await this.#dispatch(
       name,
       `"${caller}" switched your model to "${ref}". Continue your unfinished work.`,
@@ -536,7 +596,15 @@ export class WorkerRuntime {
     return { model: ref, state: "working", switched: "waiting" };
   }
 
-  async wake(member: string, posts: readonly BoardPost[], omitted = 0): Promise<void> {
+  wake(member: string, posts: readonly BoardPost[], omitted = 0): Promise<void> {
+    const run = this.#wake(member, posts, omitted).catch((error: unknown) =>
+      this.#reportHandlerFailure(member, error),
+    );
+    this.#track(run);
+    return run;
+  }
+
+  async #wake(member: string, posts: readonly BoardPost[], omitted: number): Promise<void> {
     if (this.#closed) return;
     const live = this.#live.get(member);
     const reviving = live === undefined || live.disposed;
@@ -637,14 +705,16 @@ export class WorkerRuntime {
     return live === undefined || live.disposed ? undefined : live;
   }
 
-  #resolveModel(ref: string): WorkerModel {
+  /** Resolves `provider/id`, creating the model runtime on the first call that needs one. */
+  async #resolveModel(ref: string): Promise<{ model: WorkerModel; sessions: WorkerSessionConfig }> {
     const slash = ref.indexOf("/");
     if (slash <= 0 || slash === ref.length - 1) {
       throw new Error(`model "${ref}" must be "provider/id"`);
     }
-    const model = this.#sessions.modelRuntime.getModel(ref.slice(0, slash), ref.slice(slash + 1));
+    const modelRuntime = this.#options.modelRuntime ?? (await defaultModelRuntime(this.#agentDir));
+    const model = modelRuntime.getModel(ref.slice(0, slash), ref.slice(slash + 1));
     if (model === undefined) throw new Error(`unknown model "${ref}"`);
-    return model;
+    return { model, sessions: { ...this.#sessions, modelRuntime } };
   }
 
   #track(promise: Promise<void>): void {
@@ -771,15 +841,14 @@ export class WorkerRuntime {
     const posts = live.pending.splice(0, live.pending.length);
     const omitted = live.omitted;
     live.omitted = 0;
-    const seqs = posts.map((post) => post.seq);
-    const hint = omitted > 0 && seqs.length > 0 ? `${formatOmittedNotice(omitted, seqs[0])}\n` : "";
+    const wake = formatWake(posts, omitted);
     const accepted = await this.#dispatch(
       name,
-      `${hint}${posts.map(formatPostLine).join("\n")}`,
-      seqs,
+      wake.content,
+      wake.posts.map((post) => post.seq),
     );
     if (accepted) {
-      const highest = seqs.reduce((max, seq) => Math.max(max, seq), 0);
+      const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
       if (highest > 0) this.#board.advanceReadSeq(name, highest);
     }
   }
@@ -884,8 +953,15 @@ export class WorkerRuntime {
       if (member.sessionFile === null) {
         throw new Error(`member "${name}" has no session file to reopen`);
       }
+      if (!(await exists(member.sessionFile))) {
+        throw new Error(`session file "${member.sessionFile}" is missing`);
+      }
       if (member.model === null) throw new Error(`member "${name}" has no model to reopen`);
-      const model = this.#resolveModel(member.model);
+      const record = member.workspaceRecord;
+      if (record === null) throw new Error(`member "${name}" has no workspace record`);
+      if (!(await exists(record.path))) throw new Error(`workspace "${record.path}" is missing`);
+      const { model, sessions } = await this.#resolveModel(member.model);
+      // No await between this budget check and the reservation below.
       const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
       const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
       if (liveNow >= limit) {
@@ -897,12 +973,11 @@ export class WorkerRuntime {
         );
       }
 
-      const cwd = member.workspaceRecord?.path ?? this.#options.coordinatorCwd;
       this.#reserved.add(name);
       try {
-        const session = await reopenWorkerSession(this.#sessions, {
-          cwd,
-          repoRoot: member.workspaceRecord?.repoRoot ?? null,
+        const session = await reopenWorkerSession(sessions, {
+          cwd: record.path,
+          repoRoot: record.repoRoot,
           model,
           worker: { name },
           sessionFile: member.sessionFile,

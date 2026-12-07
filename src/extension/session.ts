@@ -1,4 +1,4 @@
-import { rename, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore, detail } from "../board/board-store.ts";
@@ -40,6 +40,8 @@ export const SPAWN_CONCURRENCY = 4;
 const COORDINATOR = "coordinator";
 const SWARM_DIR = "swarm";
 const SAFE_ID = /[^A-Za-z0-9_-]/g;
+const OWNER_FILE = "owner.json";
+const HELD_SYMBOL = Symbol.for("pi-swarm.heldSwarmDirs");
 
 export interface ModelRef {
   provider: string;
@@ -86,6 +88,65 @@ const boardMember = (member: RosterMember, coordinatorCwd: string) => ({
   depth: member.depth,
 });
 
+/** The pid recorded in another claim, when that process is still running. */
+const runningOwner = async (file: string): Promise<number | undefined> => {
+  let pid: unknown;
+  try {
+    pid = (JSON.parse(await readFile(file, "utf8")) as { pid?: unknown } | null)?.pid;
+  } catch {
+    return undefined;
+  }
+  // This process does not hold the claim, so our own pid is a dead process's reused one.
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return undefined;
+  }
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") return undefined;
+  }
+  return pid;
+};
+
+/**
+ * Takes the single-owner claim on a swarm directory: two writers would append duplicate board
+ * `seq`s and overwrite each other's roster. Returns the release.
+ */
+async function claimSwarmDir(swarmDir: string): Promise<() => Promise<void>> {
+  // On `globalThis` so it survives Pi re-evaluating this module.
+  const scope = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+  scope[HELD_SYMBOL] ??= new Set();
+  const held = scope[HELD_SYMBOL];
+  const file = path.join(swarmDir, OWNER_FILE);
+  const taken = (pid: number): Error =>
+    new Error(`this session's swarm is already open in process ${pid} (${file})`);
+  if (held.has(file)) throw taken(process.pid);
+  held.add(file);
+  try {
+    await mkdir(swarmDir, { recursive: true });
+    const claim = () =>
+      writeFile(file, `${JSON.stringify({ pid: process.pid })}\n`, { flag: "wx" });
+    try {
+      await claim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const owner = await runningOwner(file);
+      if (owner !== undefined) throw taken(owner);
+      await rm(file, { force: true });
+      await claim();
+    }
+  } catch (error) {
+    held.delete(file);
+    throw error;
+  }
+  return async () => {
+    await rm(file, { force: true }).catch(() => undefined);
+    // A swarm that never wrote anything leaves no directory behind.
+    await rmdir(swarmDir).catch(() => undefined);
+    held.delete(file);
+  };
+}
+
 const taskBrief = (brief: string, task: string): string =>
   brief.trim() === "" ? task : `${brief}\n\nTarget: ${task}`;
 
@@ -119,7 +180,7 @@ async function openBoard(
   options: SwarmSessionOptions,
   swarmDir: string,
   members: () => readonly ReturnType<typeof boardMember>[],
-  onWake: (member: string, posts: BoardPost[], mentionsOnly?: boolean) => void,
+  onWake: NonNullable<Parameters<typeof BoardStore.open>[0]["onWake"]>,
   onCommit: (post: BoardPost) => void,
 ): Promise<BoardStore> {
   const open = () =>
@@ -260,6 +321,8 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         for (;;) {
           const index = next;
           if (index >= names.length || failedIndex >= 0) return;
+          // A caller killed mid-batch stops spawning; the rest is reported as skipped.
+          if (deps.roster.get(callerMember.name)?.status !== "active") return;
           next += 1;
           try {
             slots[index] = await deps.runtime.spawn({
@@ -287,15 +350,17 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       const failed = failures.filter((entry): entry is AddFailedWorker => entry !== undefined);
       const skipped = names.slice(next);
       if (failed.length > 0 && members.length === 0) throw failedError;
-      return failed.length === 0
-        ? { members }
-        : { members, failed, ...(skipped.length > 0 ? { skipped } : {}) };
+      return {
+        members,
+        ...(failed.length > 0 ? { failed } : {}),
+        ...(skipped.length > 0 ? { skipped } : {}),
+      };
     },
 
     async kill(caller: string, name: string): Promise<{ killed: KilledWorker[] }> {
       const callerMember = actor(caller);
       const exact = deps.roster.get(name);
-      if (exact !== undefined) {
+      if (exact !== undefined && exact.status !== "killed") {
         decide({ action: "kill", caller: callerMember, target: exact });
         return { killed: [await deps.runtime.kill(name)] };
       }
@@ -304,7 +369,9 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         (member) => member.status !== "killed",
       );
       if (liveGroup.length === 0) {
-        throw new Error(`unknown member "${name}"`);
+        if (exact === undefined) throw new Error(`unknown member "${name}"`);
+        decide({ action: "kill", caller: callerMember, target: exact });
+        throw new Error(`member "${name}" is already killed`);
       }
       const authorized = liveGroup.filter(
         (target) =>
@@ -417,6 +484,7 @@ export class SwarmSession {
   readonly active: boolean;
   readonly #shutdownTimeoutMs: number;
   readonly #listeners: Set<() => void>;
+  readonly #release: () => Promise<void>;
   #closed = false;
 
   private constructor(input: {
@@ -430,6 +498,7 @@ export class SwarmSession {
     active: boolean;
     shutdownTimeoutMs: number;
     listeners: Set<() => void>;
+    release: () => Promise<void>;
   }) {
     this.swarmDir = input.swarmDir;
     this.roster = input.roster;
@@ -441,6 +510,7 @@ export class SwarmSession {
     this.active = input.active;
     this.#shutdownTimeoutMs = input.shutdownTimeoutMs;
     this.#listeners = input.listeners;
+    this.#release = input.release;
   }
 
   watch(listener: () => void): () => void {
@@ -452,6 +522,20 @@ export class SwarmSession {
 
   static async open(options: SwarmSessionOptions): Promise<SwarmSession> {
     const swarmDir = swarmDirFor(options.agentDir, options.sessionId);
+    const release = await claimSwarmDir(swarmDir);
+    try {
+      return await SwarmSession.#restore(options, swarmDir, release);
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+
+  static async #restore(
+    options: SwarmSessionOptions,
+    swarmDir: string,
+    release: () => Promise<void>,
+  ): Promise<SwarmSession> {
     const listeners = new Set<() => void>();
     const changed = (): void => {
       for (const listener of [...listeners]) {
@@ -474,12 +558,12 @@ export class SwarmSession {
       options,
       swarmDir,
       () => roster.members().map((member) => boardMember(member, options.cwd)),
-      (member, posts, mentionsOnly) => {
+      (member, posts, mentionsOnly, omitted) => {
         if (member === COORDINATOR) {
-          options.wakeCoordinator(posts, 0, mentionsOnly);
+          options.wakeCoordinator(posts, omitted, mentionsOnly);
           return;
         }
-        void runtime?.wake(member, posts);
+        void runtime?.wake(member, posts, omitted);
       },
       (post) => {
         changed();
@@ -567,7 +651,9 @@ export class SwarmSession {
       }
     }
 
-    const active = roster.members().some((member) => member.name !== COORDINATOR);
+    const active = roster
+      .members()
+      .some((member) => member.name !== COORDINATOR && member.status !== "killed");
     return new SwarmSession({
       swarmDir,
       roster,
@@ -579,6 +665,7 @@ export class SwarmSession {
       active,
       shutdownTimeoutMs: options.shutdownTimeoutMs,
       listeners,
+      release,
     });
   }
 
@@ -592,19 +679,26 @@ export class SwarmSession {
     this.board.park(COORDINATOR, since, true);
   }
 
-  async close(): Promise<void> {
+  /** Shuts the swarm down, removing its directory when `discard` (a `quit`) is set. */
+  async close(options: { discard?: boolean } = {}): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    this.watchdog.dispose();
-    await this.runtime.shutdown(this.#shutdownTimeoutMs);
-    await this.board.close();
+    try {
+      this.watchdog.dispose();
+      await this.runtime.shutdown(this.#shutdownTimeoutMs);
+      await this.board.close();
+      if (options.discard) await this.#discard();
+    } finally {
+      await this.#release();
+    }
   }
 
-  async discard(): Promise<void> {
+  async #discard(): Promise<void> {
     const key = path.basename(this.swarmDir);
     if (path.basename(path.dirname(this.swarmDir)) !== SWARM_DIR) return;
     if (key === "" || key === "." || key === "..") return;
     try {
+      let pending = false;
       for (const member of this.roster.members()) {
         const record = member.workspaceRecord;
         if (record === null) continue;
@@ -616,9 +710,15 @@ export class SwarmSession {
           }
         }
         const cleaned = await this.workspace.cleanup(member.name, record);
-        if (cleaned.status === "cleanup_pending") return;
+        if (cleaned.status !== "cleanup_pending") continue;
+        pending = true;
+        // Persisted so the next open retries the removal.
+        await this.roster.update(member.name, {
+          status: "killed",
+          workspaceRecord: { ...record, cleanupPending: true },
+        });
       }
-      await rm(this.swarmDir, { recursive: true, force: true });
+      if (!pending) await rm(this.swarmDir, { recursive: true, force: true });
     } catch {
       // Teardown is best effort.
     }

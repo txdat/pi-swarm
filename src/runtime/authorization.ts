@@ -28,6 +28,10 @@ const deny = (reason: string): AuthorizationDecision => ({ allowed: false, reaso
 export const authorize = (request: AuthorizationRequest): AuthorizationDecision => {
   const { action, caller, target } = request;
   if (caller.name === "coordinator") return ALLOW;
+  // A tool call still in flight when its caller is killed must not keep changing the swarm.
+  if (caller.status !== "active" && (action === "add" || action === "kill" || action === "model")) {
+    return deny(`member "${caller.name}" is ${caller.status} and may not run "${action}"`);
+  }
 
   switch (action) {
     case "status":

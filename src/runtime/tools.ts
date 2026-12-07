@@ -2,7 +2,9 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import {
   type BoardPost,
+  formatOmittedNotice,
   formatPostLine,
+  MAX_READ_POSTS,
   type MemberTable,
   type PostReceipt,
   type ReadBoardInput,
@@ -67,7 +69,7 @@ export interface SwarmActionHandler {
   read(
     caller: string,
     input: Omit<ReadBoardInput, "member">,
-  ): { kind: "posts"; head: number; cursor: number | null; posts: BoardPost[] };
+  ): { kind: "posts"; head: number; cursor: number | null; posts: BoardPost[]; notice?: string };
   wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult;
 }
 
@@ -104,8 +106,8 @@ const postParameters = Type.Object({
 
 const readParameters = Type.Object({
   since: Type.Optional(Type.Number()),
-  limit: Type.Optional(Type.Number()),
-  seqs: Type.Optional(Type.Array(Type.Number())),
+  limit: Type.Optional(Type.Number({ maximum: MAX_READ_POSTS })),
+  seqs: Type.Optional(Type.Array(Type.Number(), { maxItems: MAX_READ_POSTS })),
   status: Type.Optional(Type.Boolean()),
 });
 
@@ -143,10 +145,21 @@ const formatRow = (m: RosterRow): string => {
   return `${m.name}  ${m.state}  ${from}  ${model}  ${ws}  ${park}  ${m.readSeq}  ${last}`;
 };
 
+export const MAX_STATUS_ROWS = 40;
+
 export const formatStatusTable = (table: SwarmStatus): string => {
   const header = `title: ${table.title ?? "(none)"} | killed: ${table.killedCount}`;
   if (table.members.length === 0) return `${header}\n(no members)`;
-  return `${header}\nname  state  from  model  workspace  park  read  lastPost\n${table.members.map(formatRow).join("\n")}`;
+  // Over the cap, `stopped` rows are the ones dropped: live members are never hidden behind them.
+  const ordered =
+    table.members.length > MAX_STATUS_ROWS
+      ? [...table.members].sort(
+          (left, right) => Number(left.state === "stopped") - Number(right.state === "stopped"),
+        )
+      : table.members;
+  const rows = ordered.slice(0, MAX_STATUS_ROWS).map(formatRow);
+  if (ordered.length > rows.length) rows.push(`… (${ordered.length - rows.length} more)`);
+  return `${header}\nname  state  from  model  workspace  park  read  lastPost\n${rows.join("\n")}`;
 };
 
 const formatWait = (wait: WaitResult): string => {
@@ -157,9 +170,8 @@ const formatWait = (wait: WaitResult): string => {
   }
   const body = formatPosts(wait.head, wait.posts);
   if (wait.omitted === undefined || wait.omitted === 0) return body;
-  const cursor = wait.posts[wait.posts.length - 1]?.seq ?? wait.head;
-  const earliest = wait.posts[0]?.seq ?? cursor;
-  return `${body}\n(${wait.omitted} older matching posts omitted; use read_board with since < ${earliest} for earlier posts or swarm_wait since=${cursor} to continue)`;
+  const earliest = wait.posts[0]?.seq ?? wait.head;
+  return `${body}\n${formatOmittedNotice(wait.omitted, earliest)}`;
 };
 
 const formatAdded = (result: SwarmAddResult): string => {
@@ -176,17 +188,27 @@ const formatAdded = (result: SwarmAddResult): string => {
     }),
     ...(result.failed ?? []).map((f) => `failed ${f.name}: ${f.error}`),
     ...(result.skipped !== undefined && result.skipped.length > 0
-      ? [`skipped ${result.skipped.join(", ")} (batch stopped after failure)`]
+      ? [
+          `skipped ${result.skipped.join(", ")} (batch stopped${result.failed === undefined ? "" : " after failure"})`,
+        ]
       : []),
   ].join("\n");
 };
 
 const formatKilled = (killed: readonly KilledWorker[]): string => {
-  const head = `killed ${killed.map((k) => k.name).join(", ")}`;
-  const pending = killed
-    .filter((k) => k.workspace.status === "cleanup_pending")
-    .map((k) => `warn: ${k.name}: workspace cleanup_pending`);
-  return pending.length === 0 ? head : `${head}\n${pending.join("\n")}`;
+  const names = new Set(killed.map((k) => k.name));
+  const warnings = killed.flatMap((k) => {
+    const orphans = (k.orphans ?? []).filter((name) => !names.has(name));
+    return [
+      ...(k.workspace.status === "cleanup_pending"
+        ? [`warn: ${k.name}: workspace cleanup_pending`]
+        : []),
+      ...(orphans.length > 0
+        ? [`warn: ${k.name} left ${orphans.join(", ")} running (kill them by name)`]
+        : []),
+    ];
+  });
+  return [`killed ${[...names].join(", ")}`, ...warnings].join("\n");
 };
 
 export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] => {
@@ -275,7 +297,8 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
         ...(params.limit === undefined ? {} : { limit: params.limit }),
         ...(params.seqs === undefined ? {} : { seqs: params.seqs }),
       });
-      return textResult(formatPosts(res.head, res.posts));
+      const body = formatPosts(res.head, res.posts);
+      return textResult(res.notice === undefined ? body : `${body}\n${res.notice}`);
     },
   };
 

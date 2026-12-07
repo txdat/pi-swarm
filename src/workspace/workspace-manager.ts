@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
@@ -36,7 +36,6 @@ export class WorkspaceError extends Error {
 
 interface GitResult {
   stdout: string;
-  stderr: string;
 }
 
 const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -71,7 +70,7 @@ const git = (cwd: string, args: readonly string[]): Promise<GitResult> =>
   new Promise((resolve, reject) => {
     execFile("git", args, { cwd, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error === null) {
-        resolve({ stdout, stderr });
+        resolve({ stdout });
         return;
       }
       const detail = stderr.trim() === "" ? error.message : stderr.trim();
@@ -234,6 +233,7 @@ export class WorkspaceManager {
     // Both checks are required: the swarm directory keeps an unexpected path out of the workspace
     // tree, and the mode's container keeps a share path from being deleted by a branch record.
     if (!within(this.swarmDir, target) || !within(container, target)) return { status: "noop" };
+    if (!(await this.resolvesInside(container, target))) return { status: "noop" };
 
     if (record.mode === "share") {
       if (record.repoRoot === null) return { status: "noop" };
@@ -244,6 +244,14 @@ export class WorkspaceManager {
         await git(record.repoRoot, ["worktree", "prune"]);
         return { status: "cleaned" };
       } catch (error) {
+        // With its repository gone there is no registration left to remove, only the directory.
+        const { repoRoot } = record;
+        if (
+          !(await exists(path.join(repoRoot, ".git"))) &&
+          !(await exists(path.join(repoRoot, "HEAD")))
+        ) {
+          return this.remove(workerName, target);
+        }
         if (!(await exists(target))) {
           try {
             await git(record.repoRoot, ["worktree", "prune"]);
@@ -262,12 +270,33 @@ export class WorkspaceManager {
       }
     }
 
+    return this.remove(workerName, target);
+  }
+
+  private async remove(workerName: string, target: string): Promise<CleanupResult> {
     try {
       await rm(target, { recursive: true, force: true });
       return { status: "cleaned" };
     } catch (error) {
       return { status: "cleanup_pending", warning: this.pendingWarning(workerName, target, error) };
     }
+  }
+
+  /**
+   * The lexical checks cannot see a symlinked container, which a recursive delete would follow out
+   * of the swarm directory. A parent that does not resolve holds nothing to delete.
+   */
+  private async resolvesInside(container: string, target: string): Promise<boolean> {
+    let parent: string;
+    let root: string;
+    try {
+      parent = await realpath(path.dirname(target));
+      root = await realpath(this.swarmDir);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+    const expected = path.join(root, path.basename(container));
+    return parent === expected || within(expected, parent);
   }
 
   private pendingWarning(workerName: string, target: string, error: unknown): string {
