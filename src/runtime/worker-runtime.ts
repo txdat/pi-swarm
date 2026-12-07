@@ -130,6 +130,8 @@ interface LiveWorker {
   watching: boolean;
   failure: string | null;
   dispatching: boolean;
+  /** The roster's `unbriefedSeq`, known before the write that records it lands. */
+  unbriefed: boolean;
   failing: boolean;
   disposed: boolean;
 }
@@ -371,6 +373,7 @@ export class WorkerRuntime {
       watching: false,
       failure: null,
       dispatching: false,
+      unbriefed: false,
       failing: false,
       disposed: false,
     };
@@ -461,6 +464,7 @@ export class WorkerRuntime {
         text: briefText,
       });
       if (!briefed) {
+        live.unbriefed = true;
         // Durable, because only this tells a later revival that a missing transcript is expected.
         // Unwritten, the revival is refused, which is the safe direction.
         await this.#roster.update(input.name, { unbriefedSeq: receipt.seq }).catch(() => undefined);
@@ -881,9 +885,18 @@ export class WorkerRuntime {
         onPromptFailure(error);
       }
       await signal.promise;
-      if (accepted && this.#roster.get(name)?.unbriefedSeq !== undefined) {
-        // There is a conversation now, so its transcript is expected from here on.
-        await this.#roster.update(name, { unbriefedSeq: null }).catch(() => undefined);
+      if (accepted && live.unbriefed) {
+        live.unbriefed = false;
+        // There is a conversation now, so its transcript is expected from here on. Not awaited:
+        // the turn may settle first, and a settle seen while `dispatching` is dropped.
+        this.#track(
+          this.#roster.update(name, { unbriefedSeq: null }).then(
+            () => undefined,
+            () => {
+              live.unbriefed = true;
+            },
+          ),
+        );
       }
       return accepted;
     } finally {
@@ -1082,6 +1095,7 @@ export class WorkerRuntime {
           watching: false,
           failure: null,
           dispatching: false,
+          unbriefed: member.unbriefedSeq !== undefined,
           failing: false,
           disposed: false,
         };
