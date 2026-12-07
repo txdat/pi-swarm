@@ -10,6 +10,7 @@ import {
   idle,
   readBoardFile,
   row,
+  type SpawnHarness,
   transcriptText,
   waitFor,
 } from "./spawn-fixture.ts";
@@ -324,4 +325,100 @@ test("a revival handing over the brief counts once against the worker cap", asyn
     release();
     await posted;
   }
+});
+
+/** A harness whose first worker session rejects its first prompt: the spawn brief. */
+const rejectingBrief = (): Promise<SpawnHarness> =>
+  createSpawnHarness({
+    createSession: async ({ options }) => {
+      const result = await createAgentSession(options);
+      const original = result.session.prompt.bind(result.session);
+      let rejected = false;
+      result.session.prompt = (text, promptOptions) => {
+        if (rejected) return original(text, promptOptions);
+        rejected = true;
+        return Promise.reject(new Error("rejected"));
+      };
+      return result;
+    },
+  });
+
+/** Holds the `unbriefedSeq` writes that `matches` picks, keeping their order among themselves. */
+const holdMarkerWrites = (harness: SpawnHarness, matches: (marker: number | null) => boolean) => {
+  const update = harness.roster.update.bind(harness.roster);
+  let release = (): void => {};
+  let chain: Promise<unknown> = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const held: (number | null)[] = [];
+  let queued = false;
+  harness.roster.update = (name, patch) => {
+    const marker = patch.unbriefedSeq;
+    if (marker === undefined || !(queued || matches(marker))) return update(name, patch);
+    queued = true;
+    held.push(marker);
+    const run = chain.then(() => update(name, patch));
+    chain = run;
+    return run;
+  };
+  return { held, release: () => release(), drained: () => chain };
+};
+
+const failureNotice = (harness: SpawnHarness) =>
+  waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.text.includes("undelivered: #1")),
+    "the failure notice",
+  );
+
+test("a turn that settles while the marker is being cleared still parks", async (t) => {
+  const harness = await rejectingBrief();
+  t.after(harness.cleanup);
+  const marker = holdMarkerWrites(harness, (value) => value === null);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await failureNotice(harness);
+
+  try {
+    harness.respond([fauxAssistantMessage("done")]);
+    await harness.runtime.post("coordinator", "@w1 go");
+    await waitFor(
+      () => marker.held.length,
+      (count) => count === 1,
+      "the clearing write",
+    );
+    await awaitRow(harness, "w1", (member) => member.state === "waiting");
+    await waitFor(
+      () => harness.board.isParked("w1"),
+      (parked) => parked,
+      "the auto-park",
+    );
+  } finally {
+    marker.release();
+  }
+  await marker.drained();
+  assert.equal(harness.roster.get("w1")?.unbriefedSeq, undefined);
+});
+
+test("a mention accepted before the marker is written still clears it", async (t) => {
+  const harness = await rejectingBrief();
+  t.after(harness.cleanup);
+  const marker = holdMarkerWrites(harness, (value) => value !== null);
+  harness.respond([fauxAssistantMessage("done")]);
+  const added = addWorker(harness, { name: "w1", brief: "work" });
+
+  try {
+    await failureNotice(harness);
+    await harness.runtime.post("coordinator", "@w1 go");
+    await waitFor(
+      () => harness.faux.state.callCount,
+      (calls) => calls === 1,
+      "the turn the mention started",
+    );
+    await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  } finally {
+    marker.release();
+  }
+  await added;
+  await marker.drained();
+  assert.equal(harness.roster.get("w1")?.unbriefedSeq, undefined);
 });
