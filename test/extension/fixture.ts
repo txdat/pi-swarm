@@ -135,6 +135,7 @@ export interface ExtensionHarness {
     maxLiveWorkers?: number;
     /** Omit `pi.appendUsage` to simulate a minimal host mock. */
     omitAppendUsage?: boolean;
+    failToolRegistration?: boolean;
   }) => Promise<ExtensionInstance>;
   sessionsFor: (name: string) => AgentSession[];
   sessionFor: (name: string) => AgentSession;
@@ -263,6 +264,8 @@ export async function createExtensionHarness(
       watchdog?: { scheduler?: WatchdogScheduler };
       maxLiveWorkers?: number;
       omitAppendUsage?: boolean;
+      /** Makes the host throw from `registerTool`, as a failed `session_start` bind. */
+      failToolRegistration?: boolean;
     } = {},
   ): Promise<ExtensionInstance> => {
     const pi: FakePi = {
@@ -289,6 +292,7 @@ export async function createExtensionHarness(
         };
       },
       registerTool: (tool: ToolDefinition) => {
+        if (startOptions.failToolRegistration) throw new Error("registration refused");
         pi.tools.set(tool.name, tool);
         if (tool.defaultActive !== false) setActive(pi, [...pi.active, tool.name]);
       },

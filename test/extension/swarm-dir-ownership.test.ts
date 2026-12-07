@@ -85,3 +85,20 @@ test("two processes taking over a dead process's claim never both win", async (t
   later.open();
   assert.equal(await later.next(), "won");
 });
+
+test("a session start that fails after the open gives the swarm directory back", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+
+  const failed = await harness.start({ failToolRegistration: true, mode: "tui" });
+  assert.match(JSON.stringify(failed.uiCalls.notify), /registration refused/);
+  assert.deepEqual(
+    (await readdir(harness.swarmDir)).filter((name) => name.startsWith("owner.")),
+    [],
+  );
+
+  const next = await harness.start({ sessionId: harness.sessionId, mode: "tui" });
+  assert.deepEqual(next.uiCalls.notify, []);
+  await next.call("swarm", { action: "title", title: "Demo" });
+  await next.emit("session_shutdown", { reason: "reload" });
+});
