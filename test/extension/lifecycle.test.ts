@@ -3,6 +3,7 @@ import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { COORDINATOR_SWARM_GUARD } from "../../src/extension/index.ts";
 import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 import {
   boardLine,
@@ -28,6 +29,8 @@ const rosterRow = async (instance: ExtensionInstance, name: string): Promise<Par
   if (row === undefined) throw new Error(`no roster row for "${name}"`);
   return row;
 };
+
+const DESCRIPTION_BUDGET = 800;
 
 const spawn = async (
   instance: ExtensionInstance,
@@ -590,7 +593,10 @@ test("a settle never replaces an explicit swarm_wait with mentions_only false", 
   assert.equal((await rosterRow(instance, "coordinator")).parkedOn, 2);
   assert.equal(instance.pi.sent.length, 0);
 
-  harness.respond([fauxAssistantMessage("acknowledged")]);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "unmentioned note" })]),
+    fauxAssistantMessage("acknowledged"),
+  ]);
   await spawn(instance, harness.modelRef, "w2");
   await harness.sessionFor("w2").waitForIdle();
 
@@ -599,7 +605,7 @@ test("a settle never replaces an explicit swarm_wait with mentions_only false", 
     (count) => count === 1,
     "the explicit park's wake",
   );
-  assert.match(String(instance.pi.sent[0].message.content), /#3 coordinator: @w2 work/);
+  assert.equal(String(instance.pi.sent[0].message.content), "#4 w2: unmentioned note");
 });
 
 /** One member's durable `roster.json` row, as the file holds it now. */
@@ -748,4 +754,31 @@ test("worker agent_end is safe when pi.appendUsage is absent", async (t) => {
   assert.deepEqual(instance.pi.usages, []);
   const row = await rosterRow(instance, "w1");
   assert.ok(row.state === "working" || row.state === "waiting");
+});
+
+test("board tools stay inactive on a restart once the last worker is killed", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start();
+  await spawn(instance, harness.modelRef, "w1");
+  await harness.sessionFor("w1").waitForIdle();
+  await instance.call("swarm", { action: "kill", name: "w1" });
+  await instance.emit("session_shutdown", { reason: "reload" });
+
+  const next = await harness.start({ sessionId: harness.sessionId });
+
+  assert.equal(next.activeTools().includes("read_board"), false);
+});
+
+test("only the coordinator's swarm description carries the guard, within a byte budget", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start();
+
+  assert.ok(instance.tools.get("swarm")?.description.startsWith(COORDINATOR_SWARM_GUARD));
+  for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
+    const bytes = Buffer.byteLength(instance.tools.get(name)?.description ?? "");
+    assert.ok(bytes > 0 && bytes <= DESCRIPTION_BUDGET, `${name} is ${bytes} bytes`);
+  }
 });

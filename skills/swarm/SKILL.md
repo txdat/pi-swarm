@@ -16,24 +16,24 @@ Manage parallel workers through `swarm`, `post_message`, `read_board`, and `swar
 
 ## Spawning, workspaces, and reuse
 
-- **`brief` is required on `swarm(add)`** — state what the worker owns, file/symbol scope, checks to run, and what done looks like. Workers default to `workerSkills: "none"` and `workerContextFiles: "none"` (so they do not auto-load project `AGENTS.md` or user skills unless enabled in `pi-swarm.json`); put project conventions/rules directly in `brief` or point to the files to read. `brief` is posted untruncated to the board so every member sees `@<name> <brief>`.
+- **`brief` is required on `swarm(add)`** — state what the worker owns, file/symbol scope, checks to run, and what done looks like. Workers default to `workerSkills: "none"` and `workerContextFiles: "none"` (so they do not auto-load project `AGENTS.md` or user skills unless enabled in `pi-swarm.json`); put project conventions/rules directly in `brief` or point to the files to read. The worker receives the whole `brief`; board reads and wakes show other members its first `2,000` chars.
 - **Workspace mode:**
   - `inherit` (default): coordinator's own cwd, suited for read-only reviewers or non-overlapping work.
   - `share`: isolated `git worktree` (must be in a git repo with a valid commit; submodules are not auto-initialized — run `git submodule update --init` if needed; only `HEAD` is visible, not uncommitted edits). Tell workers to commit before reporting `[done]`.
   - `branch`: isolated `git clone --local` for independent branch work (`origin` is copied from the parent's `origin` when set, or removed otherwise; submodules are not auto-initialized; only `HEAD` is visible, not uncommitted edits); commit before `[done]`.
 - **`fork`:** pass `fork: "<member>"` (or `"coordinator"`) to branch from that session's history instead of starting cold; omit `fork` for independent reviewers.
-- **Reuse warm workers or `killed` names:** a settled worker auto-parks (`mentions_only: true`) with zero idle cost — send `@name <follow-up>` via `post_message` instead of `kill` + `add`. Cleaned `killed` worker names can also be reused via `swarm(add)`.
+- **Reuse warm workers or `killed` names:** a settled worker auto-parks (`mentions_only: true`) with zero idle cost — send `@name <follow-up>` via `post_message` instead of `kill` + `add`. Cleaned `killed` worker names can also be reused via `swarm(add)`, once every helper it spawned is `killed` too (a `stopped` one still blocks).
 - **Switch models dynamically:** `swarm({ action: "models" })` lists available models (`all: true` bypasses session scope). `swarm({ action: "model", name, model })` switches a `waiting` or `stopped` worker while keeping its conversation (`model` defaults to yours; `name` defaults to caller).
 
 ## Board & wakeup discipline
 
 - **Doorbells, never CC:** `@name`, `@<prefix>` (wakes `<prefix>-1..k`), and `@all` wake sleeping or running targets cleanly. Mention only members that need to act now; backticks/fenced code blocks never trigger `@mentions`.
 - **Keep posts terse (`<= ~1,500` chars; `post_message` cap `2,000` chars):** `post_message` truncates beyond `2,000` chars (spawn `brief`s are exempt), so summarize findings/status and cite `#seq`, commit SHAs, and file/log paths instead of pasting large logs or diffs.
-- **Read incrementally:** pass `since: <cursor>` (returned by `read_board`) rather than rereading handled posts. `swarm_wait` caps unread bursts to the latest `25` matching posts and notes any omitted older count.
+- **Read incrementally:** pass `since: <cursor>` (returned by `read_board`) rather than rereading handled posts. `swarm_wait` and wakeups carry at most the latest `25` matching posts and note any omitted older count; one `read_board` returns at most `100`.
 - **Inspect state:** `swarm({ action: "status" })` and `read_board({ status: true })` share one compact table showing `state` (`spawning`, `working`, `waiting`, `stopped`), `from` lineage (`-` or `<spawner>(d<depth>)`), `model`, `workspace` (`mode:path`), `park`, `read` (`readSeq`), and `lastPost`. `killed` workers are omitted and summarized via `killed: N`.
 
 ## Finishing and cleanup
 
-- **Group kill:** `swarm({ action: "kill", name })` kills one worker or all live authorized `<name>-<digits>` copies.
+- **Group kill:** `swarm({ action: "kill", name })` kills one worker or all live authorized `<name>-<digits>` copies. A killed worker's helpers survive it: when the output warns `left helpers <names>`, kill them by name.
 - **Land before killing:** for `share`/`branch` workers, merge/cherry-pick/inspect their committed worktrees **before** calling `kill`, because `kill` prunes the worktree/clone permanently (use `reload`/`new`/`resume` safely—worktrees survive everything except `kill` and `quit`).
 - **End cleanly:** once all work is landed and verified, post `[done] <summary>` via `post_message` starting with `[done]` and **no `@mentions`** so the watchdog clears its timer cleanly.

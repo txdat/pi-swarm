@@ -155,8 +155,8 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
         spawner: member.spawner,
         depth: member.depth,
       })),
-    onWake: (member, posts) => {
-      void runtime?.wake(member, posts);
+    onWake: (member, posts, mentionsOnly, omitted) => {
+      void runtime?.wake(member, posts, omitted, mentionsOnly);
     },
   });
   const workspace = new WorkspaceManager({ swarmDir });

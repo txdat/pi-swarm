@@ -35,6 +35,7 @@ test("swarm(models) follows the session's scope and lists every available model 
     models: [harness.modelRefFor("faux-1"), harness.modelRefFor("faux-2")],
   });
 
+  await scopedSession.emit("session_shutdown", { reason: "reload" });
   const unscopedSession = await harness.start();
   assert.deepEqual(modelsOf(await unscopedSession.call("swarm", { action: "models" })), {
     current: harness.modelRef,

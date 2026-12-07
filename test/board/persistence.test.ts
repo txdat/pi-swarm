@@ -332,7 +332,8 @@ test("a reopened store keeps readSeq at 0 and still delivers the posts it restor
 
   const wait = reopened.wait({ member: "bob", since: 0, mentionsOnly: false });
   assert.equal(wait.status, "unread");
-  assert.deepEqual(wait.status === "unread" ? wait.posts.map((post) => post.seq) : [], [1, 2, 3]);
+  // A member's own posts never count as unread.
+  assert.deepEqual(wait.status === "unread" ? wait.posts.map((post) => post.seq) : [], [3]);
 });
 
 test("torn-tail recovery truncates only a corrupt final line, warns, and keeps #nextSeq", async (t) => {

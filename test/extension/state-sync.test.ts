@@ -431,7 +431,17 @@ test("coordinator parked with mentions_only=false preserves mode across buffered
 
   // An unmentioned post wakes coordinator because mentions_only=false; during debounce window
   // the buffer park must preserve mentions_only=false rather than downgrading to mentions.
-  await instance.call("post_message", { text: "broadcast-like note" });
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "broadcast-like note" })]),
+    fauxAssistantMessage("noted"),
+  ]);
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "report",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
   const beforeFlush = await boardRow(instance, "coordinator");
   assert.equal(beforeFlush.parkedMode, "anything");
 
@@ -465,6 +475,13 @@ test("restore wake with >25 unread posts surfaces omitted-posts hint for worker 
       state: "stopped",
       status: "stopped",
       sessionFile: w1SessionFile,
+      workspaceRecord: {
+        mode: "inherit",
+        path: harness.repo,
+        managed: false,
+        cleanupPending: false,
+        repoRoot: null,
+      },
       parkedOn: 1,
       readSeq: 1,
     }),
@@ -507,4 +524,23 @@ test("restore wake with >25 unread posts surfaces omitted-posts hint for worker 
     coordWake,
     /\(5 older matching posts omitted; use read_board with since < 7 if needed\)/,
   );
+});
+
+test("a status table clamps the title and caps its rows with active members first", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    ...Array.from({ length: 50 }, (_, index) => member(`s${index}`, { state: "stopped" })),
+  ]);
+  const instance = await harness.start();
+  await instance.call("swarm", { action: "title", title: "t".repeat(500) });
+
+  const result = await instance.call("swarm", { action: "status" });
+  const text = result.content[0]?.text ?? "";
+
+  assert.ok(text.includes("t".repeat(120)) && !text.includes("t".repeat(121)));
+  assert.match(text, /… \(11 more\)/);
+  assert.ok(text.split("\n").length <= 44, text);
+  assert.match(text, /coordinator/);
 });

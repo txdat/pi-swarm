@@ -9,12 +9,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getCapabilities } from "@earendil-works/pi-tui";
-import {
-  type BoardPost,
-  detail,
-  formatOmittedNotice,
-  formatPostLine,
-} from "../board/board-store.ts";
+import { type BoardPost, detail, formatWake } from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
@@ -35,6 +30,9 @@ export { DEFAULT_SHUTDOWN_TIMEOUT_MS };
 export const USER_CONFIG_FILE = "pi-swarm.json";
 export const COORDINATOR_WAKE_DEBOUNCE_MS = 150;
 export const BOARD_TOOL_NAMES = ["post_message", "read_board", "swarm_wait"] as const;
+/** Prefixed to the coordinator's `swarm` description only: workers are already in a swarm. */
+export const COORDINATOR_SWARM_GUARD =
+  "Call only when the user ran `/swarm`, asked for a swarm, or one is already active; never start one on your own.";
 
 const COORDINATOR = "coordinator";
 const WIDGET_KEY = "swarm";
@@ -216,6 +214,8 @@ export const createSwarmExtension = (
   let pendingOpenMentionsOnly = true;
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   let bufferParked = false;
+  /** The coordinator's current turns were started by an anything-mode park. */
+  let watching = false;
   const wakeDebounceMs = options.coordinatorWakeMs ?? COORDINATOR_WAKE_DEBOUNCE_MS;
 
   const notifyTui = (
@@ -247,6 +247,7 @@ export const createSwarmExtension = (
     pendingOpenWakes = [];
     pendingOpenOmitted = 0;
     pendingOpenMentionsOnly = true;
+    watching = false;
   };
 
   const flushCoordinatorWake = (): void => {
@@ -264,15 +265,15 @@ export const createSwarmExtension = (
     if (posts.length === 0) return;
     const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
-    const hint = omitted > 0 ? `${formatOmittedNotice(omitted, posts[0].seq)}\n` : "";
+    const wake = formatWake(posts, omitted);
     // Keep the buffer park armed until `agent_start` transitions coordinator to `"working"` so
     // any `@coordinator` post arriving between sendMessage and `agent_start` is never dropped.
     pi.sendMessage(
       {
         customType: "swarm_wake",
-        content: `${hint}${posts.map(formatPostLine).join("\n")}`,
+        content: wake.content,
         display: true,
-        details: { posts },
+        details: { posts: wake.posts },
       },
       { triggerTurn: true, deliverAs: "followUp" },
     );
@@ -287,6 +288,7 @@ export const createSwarmExtension = (
     if (closed || bound === undefined || posts.length === 0) return;
     wakeBuffer.push(...posts);
     if (omitted > 0) pendingOmitted += omitted;
+    if (mentionsOnly === false) watching = true;
     // While coordinator is actively working, hold wakes until `agent_settled` so posts read
     // mid-turn via `read_board`/`swarm_wait` do not replay as redundant follow-up turns.
     if (bound.roster.get(COORDINATOR)?.state === "working") return;
@@ -396,6 +398,7 @@ export const createSwarmExtension = (
     }
     const activateOnAdd: ToolDefinition = {
       ...swarm,
+      description: `${COORDINATOR_SWARM_GUARD} ${swarm.description}`,
       promptGuidelines: COORDINATOR_GUIDELINES,
       execute: async (toolCallId, params, signal, onUpdate, ctx) => {
         const result = await swarm.execute(toolCallId, params, signal, onUpdate, ctx);
@@ -470,19 +473,30 @@ export const createSwarmExtension = (
     bound.parkCoordinator();
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
     const unread = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
-    const omitted = pendingOmitted;
+    let omitted = pendingOmitted;
     pendingOmitted = 0;
+    // The same debt as a worker's: what was posted during an anything-park's turn.
+    if (watching) {
+      const queued = new Set(unread.map((post) => post.seq));
+      unread.push(
+        ...bound.board.fromOthers(COORDINATOR, readSeq).filter((post) => !queued.has(post.seq)),
+      );
+      unread.sort((left, right) => left.seq - right.seq);
+      // As for a worker: the capped-out posts are back in the list, to be counted once.
+      omitted = 0;
+    }
+    watching = watching && unread.length > 0;
     if (unread.length === 0) return;
     const highest = unread.reduce((max, post) => Math.max(max, post.seq), 0);
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
-    const hint = omitted > 0 ? `${formatOmittedNotice(omitted, unread[0].seq)}\n` : "";
+    const wake = formatWake(unread, omitted);
     bufferParked = true;
     pi.sendMessage(
       {
         customType: "swarm_wake",
-        content: `${hint}${unread.map(formatPostLine).join("\n")}`,
+        content: wake.content,
         display: true,
-        details: { posts: unread },
+        details: { posts: wake.posts },
       },
       { triggerTurn: true, deliverAs: "followUp" },
     );
@@ -498,6 +512,7 @@ export const createSwarmExtension = (
     closed = false;
     active = false;
     clearWakeTimer();
+    let opened: SwarmSession | undefined;
     try {
       const agentDir = options.agentDir ?? getAgentDir();
       const user = await loadUserSettings(agentDir);
@@ -553,6 +568,9 @@ export const createSwarmExtension = (
           ? { recordUsage: (record: UsageRecord) => pi.appendUsage(record) }
           : {}),
         notify: (message, type) => notifyTui(ctx, message, type),
+        endCoordinatorCatchUp: () => {
+          watching = false;
+        },
         wakeCoordinator: (posts, omitted = 0, mentionsOnly = true) => {
           if (session === undefined) {
             pendingOpenWakes.push(...posts);
@@ -564,6 +582,7 @@ export const createSwarmExtension = (
         },
       });
       session = bound;
+      opened = bound;
       register(bound);
       await syncCoordinatorModel(ctx, bound, modelRef(ctx.model));
       setActive(ctx, bound.active);
@@ -579,8 +598,11 @@ export const createSwarmExtension = (
         );
       }
     } catch (error) {
+      clearWakeTimer();
       session = undefined;
       active = false;
+      // A half-bound session still holds the swarm directory, which would refuse every later start.
+      await opened?.close().catch(() => undefined);
       notifyTui(ctx, `pi-swarm: the swarm could not be restored: ${detail(error)}`, "error");
     }
   });
@@ -593,8 +615,7 @@ export const createSwarmExtension = (
     const bound = session;
     session = undefined;
     if (bound !== undefined) {
-      await bound.close();
-      if (discard) await bound.discard();
+      await bound.close({ discard });
     }
     clearTui(ctx);
   };

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -241,6 +241,9 @@ test("a failed clone removal returns cleanup_pending with a warning", async (t) 
   t.after(fx.cleanup);
 
   const stuck = await fx.manager.prepare("stuck", "branch", fx.repo);
+  // Node's recursive rm rejects on the first failing entry while its siblings are still being
+  // removed, so a file is only certain to survive when it is the directory's one entry.
+  for (const entry of await listDir(stuck.path)) await removeTree(path.join(stuck.path, entry));
   await writeFile(path.join(stuck.path, "keep.txt"), "keep");
   await chmod(stuck.path, 0o500);
   try {
@@ -263,13 +266,15 @@ test("a failed worktree removal returns cleanup_pending with a warning", async (
   const gone = path.join(swarmDir, "worktrees", "gone");
   await mkdir(gone, { recursive: true });
   await writeFile(path.join(gone, "keep.txt"), "keep");
-  const notRepo = path.join(base, "not-a-repo");
-  await mkdir(notRepo);
+  // A real repository that never registered this directory, so Git refuses the removal.
+  const otherRepo = path.join(base, "other-repo");
+  await mkdir(otherRepo);
+  await git(otherRepo, ["init", "--quiet"]);
   const manager = new WorkspaceManager({ swarmDir });
 
   const result = await manager.cleanup(
     "gone",
-    recordWith({ mode: "share", path: gone, repoRoot: notRepo }),
+    recordWith({ mode: "share", path: gone, repoRoot: otherRepo }),
   );
 
   assert.equal(result.status, "cleanup_pending");
@@ -403,4 +408,40 @@ test("prepareWithWarnings reports dirty parent tree without altering WorkspaceRe
     "path",
     "repoRoot",
   ]);
+});
+
+test("a share helper of a removed clone, and one of a deleted repository, are still cleaned", async (t) => {
+  const fx = await createWorkspaceFixture();
+  t.after(fx.cleanup);
+  const spawner = await fx.manager.prepare("s", "branch", fx.repo);
+  const helper = await fx.manager.prepare("h", "share", spawner.path);
+
+  assert.deepEqual(await fx.manager.cleanup("s", spawner), { status: "cleaned" });
+  assert.deepEqual(await fx.manager.cleanup("h", helper), { status: "cleaned" });
+  assert.equal(await exists(helper.path), false);
+
+  const orphan = await fx.manager.prepare("o", "share", fx.repo);
+  await removeTree(fx.repo);
+  assert.deepEqual(await fx.manager.cleanup("o", orphan), { status: "cleaned" });
+  assert.equal(await exists(orphan.path), false);
+});
+
+test("a container symlinked out of the swarm directory deletes nothing", async (t) => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), "pi-swarm-symlink-")));
+  t.after(() => removeTree(base));
+  const swarmDir = path.join(base, "swarm");
+  const outside = path.join(base, "outside");
+  await mkdir(path.join(outside, "w1"), { recursive: true });
+  await writeFile(path.join(outside, "w1", "keep.txt"), "keep");
+  await mkdir(swarmDir);
+  await symlink(outside, path.join(swarmDir, "clones"));
+  const manager = new WorkspaceManager({ swarmDir });
+
+  const result = await manager.cleanup(
+    "w1",
+    recordWith({ path: path.join(swarmDir, "clones", "w1") }),
+  );
+
+  assert.deepEqual(result, { status: "noop" });
+  assert.equal(await readText(path.join(outside, "w1", "keep.txt")), "keep");
 });

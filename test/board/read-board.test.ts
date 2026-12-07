@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { test } from "node:test";
+import { formatPostLine, MAX_READ_POSTS } from "../../src/board/board-store.ts";
 import {
   coordinator,
   createBoardFixture,
@@ -291,4 +292,42 @@ test("readPosts returns cursor for multi-page iteration without skipping posts",
   assert.equal(page4.head, 7);
   assert.equal(page4.cursor, null);
   assert.deepEqual(postSeqs(page4), []);
+});
+
+test("reads cap the post count and clamp every rendered body", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  await Promise.all(
+    range(1, 150).map((seq) => store.postMessage({ member: "coordinator", text: `m${seq}` })),
+  );
+
+  const tail = store.readPosts({ member: "coordinator", limit: 1_000_000 });
+  assert.deepEqual(postSeqs(tail), range(51, 150));
+  assert.ok(tail.notice !== undefined);
+  const exact = store.readPosts({ member: "coordinator", seqs: range(1, 5000) });
+  assert.ok(exact.posts.length <= MAX_READ_POSTS);
+  assert.ok(exact.notice !== undefined);
+
+  await store.postMessage({ member: "coordinator", text: "x".repeat(200_000), truncate: false });
+  const [brief] = store.readPosts({ member: "coordinator", seqs: [151] }).posts;
+  assert.ok(brief !== undefined);
+  assert.ok(formatPostLine(brief).length < 2_100);
+});
+
+test("a capped tail read points at a page that returns the older posts", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= MAX_READ_POSTS + 5; seq++) {
+    await store.postMessage({ member: "coordinator", text: `m${seq}` });
+  }
+
+  const tail = store.readPosts({ member: "coordinator", limit: MAX_READ_POSTS + 1 });
+  assert.ok(tail.kind === "posts");
+  const since = Number(/since=(\d+)/.exec(tail.notice ?? "")?.[1]);
+  assert.deepEqual(
+    postSeqs(store.readPosts({ member: "coordinator", since, limit: 5 })),
+    range(1, 5),
+  );
 });

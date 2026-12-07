@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { createAgentSession } from "@earendil-works/pi-coding-agent";
 import {
   addWorker,
   awaitRow,
@@ -8,6 +10,7 @@ import {
   idle,
   readBoardFile,
   row,
+  type SpawnHarness,
   transcriptText,
   waitFor,
 } from "./spawn-fixture.ts";
@@ -190,7 +193,235 @@ test("two mentions sharing one free slot open one revival and refuse the other",
   );
   assert.ok(notice !== undefined);
   assert.match(notice.text, /1 live \(maxLiveWorkers 1\)/);
-  assert.deepEqual(harness.sessionCreations, ["w1", "w2", "w1"]);
-  await awaitRow(harness, "w1", (member) => member.state === "waiting");
-  assert.equal((await row(harness, "w2")).state, "stopped");
+  // Each revival checks its files before it takes the slot, so either mention may get there first.
+  assert.equal(harness.sessionCreations.length, 3);
+  const revived = harness.sessionCreations[2] ?? "";
+  assert.match(revived, /^w[12]$/);
+  await awaitRow(harness, revived, (member) => member.state === "waiting");
+  assert.equal((await row(harness, revived === "w1" ? "w2" : "w1")).state, "stopped");
+});
+
+for (const [label, damage] of [
+  ["a deleted session file", "session"],
+  ["a deleted workspace", "workspace"],
+  ["no workspace record", "record"],
+] as const) {
+  test(`revival with ${label} leaves the member stopped with a notice`, async (t) => {
+    const harness = await createSpawnHarness();
+    t.after(harness.cleanup);
+    harness.respond([fauxAssistantMessage("done")]);
+    await addWorker(harness, { name: "w1", brief: "work", workspace: "share" });
+    await idle(harness, "w1");
+    await reload(harness, ["w1"]);
+    const saved = harness.roster.get("w1");
+    assert.ok(saved?.sessionFile && saved.workspaceRecord);
+    if (damage === "session") await rm(saved.sessionFile);
+    if (damage === "workspace") {
+      await rm(saved.workspaceRecord.path, { recursive: true, force: true });
+    }
+    if (damage === "record") await harness.roster.update("w1", { workspaceRecord: null });
+    const first = harness.sessions.get("w1");
+
+    await harness.runtime.post("coordinator", "@w1 resume");
+
+    await waitFor(
+      () => readBoardFile(harness.swarmDir),
+      (posts) => posts.some((post) => post.text.includes("could not be revived")),
+      "the failed-revival notice",
+    );
+    assert.equal(harness.roster.get("w1")?.status, "stopped");
+    assert.equal(harness.sessions.get("w1"), first);
+  });
+}
+
+test("a worker whose brief was rejected revives with a fresh session and gets the brief", async (t) => {
+  let rejecting = true;
+  const opened: Awaited<ReturnType<typeof createAgentSession>>["session"][] = [];
+  const harness = await createSpawnHarness({
+    createSession: async ({ options }) => {
+      const result = await createAgentSession(options);
+      opened.push(result.session);
+      if (rejecting) {
+        result.session.prompt = async () => {
+          throw new Error("rejected");
+        };
+      }
+      return result;
+    },
+  });
+  t.after(harness.cleanup);
+  const brief = `work ${"x".repeat(2500)}`;
+  await addWorker(harness, { name: "w1", brief });
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.text.includes("undelivered: #1")),
+    "the failure notice",
+  );
+  await reload(harness, ["w1"]);
+  rejecting = false;
+
+  harness.respond([fauxAssistantMessage("on it"), fauxAssistantMessage("and resumed")]);
+  await harness.runtime.post("coordinator", "@w1 try again");
+
+  const prompts = await waitFor(
+    () => {
+      const revived = opened[1];
+      return revived === undefined ? [] : transcriptText(revived, "user");
+    },
+    (texts) => texts.length === 2,
+    "the brief and the wake",
+  );
+  assert.equal(
+    prompts[0],
+    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: ${brief}`,
+  );
+  assert.match(prompts[1] ?? "", /@w1 try again/);
+});
+
+test("a revival handing over the brief counts once against the worker cap", async (t) => {
+  let opened = 0;
+  let sending = false;
+  let release = (): void => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const harness = await createSpawnHarness({
+    maxLiveWorkers: 2,
+    createSession: async ({ options }) => {
+      const result = await createAgentSession(options);
+      opened += 1;
+      const original = result.session.prompt.bind(result.session);
+      if (opened === 1) {
+        result.session.prompt = async () => {
+          throw new Error("rejected");
+        };
+      } else if (opened === 2) {
+        result.session.prompt = async (text, promptOptions) => {
+          sending = true;
+          await held;
+          return original(text, promptOptions);
+        };
+      }
+      return result;
+    },
+  });
+  t.after(harness.cleanup);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.text.includes("undelivered: #1")),
+    "the failure notice",
+  );
+  await reload(harness, ["w1"]);
+  harness.respond(Array.from({ length: 3 }, () => fauxAssistantMessage("ok")));
+  const posted = harness.runtime.post("coordinator", "@w1 try again");
+
+  try {
+    await waitFor(
+      () => sending,
+      (reached) => reached,
+      "the brief on its way",
+    );
+    await addWorker(harness, { name: "w2", brief: "second" });
+    assert.equal(harness.roster.get("w2")?.status, "active");
+  } finally {
+    release();
+    await posted;
+  }
+});
+
+/** A harness whose first worker session rejects its first prompt: the spawn brief. */
+const rejectingBrief = (): Promise<SpawnHarness> =>
+  createSpawnHarness({
+    createSession: async ({ options }) => {
+      const result = await createAgentSession(options);
+      const original = result.session.prompt.bind(result.session);
+      let rejected = false;
+      result.session.prompt = (text, promptOptions) => {
+        if (rejected) return original(text, promptOptions);
+        rejected = true;
+        return Promise.reject(new Error("rejected"));
+      };
+      return result;
+    },
+  });
+
+/** Holds the `unbriefedSeq` writes that `matches` picks, keeping their order among themselves. */
+const holdMarkerWrites = (harness: SpawnHarness, matches: (marker: number | null) => boolean) => {
+  const update = harness.roster.update.bind(harness.roster);
+  let release = (): void => {};
+  let chain: Promise<unknown> = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const held: (number | null)[] = [];
+  let queued = false;
+  harness.roster.update = (name, patch) => {
+    const marker = patch.unbriefedSeq;
+    if (marker === undefined || !(queued || matches(marker))) return update(name, patch);
+    queued = true;
+    held.push(marker);
+    const run = chain.then(() => update(name, patch));
+    chain = run;
+    return run;
+  };
+  return { held, release: () => release(), drained: () => chain };
+};
+
+const failureNotice = (harness: SpawnHarness) =>
+  waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.text.includes("undelivered: #1")),
+    "the failure notice",
+  );
+
+test("a turn that settles while the marker is being cleared still parks", async (t) => {
+  const harness = await rejectingBrief();
+  t.after(harness.cleanup);
+  const marker = holdMarkerWrites(harness, (value) => value === null);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await failureNotice(harness);
+
+  try {
+    harness.respond([fauxAssistantMessage("done")]);
+    await harness.runtime.post("coordinator", "@w1 go");
+    await waitFor(
+      () => marker.held.length,
+      (count) => count === 1,
+      "the clearing write",
+    );
+    await awaitRow(harness, "w1", (member) => member.state === "waiting");
+    await waitFor(
+      () => harness.board.isParked("w1"),
+      (parked) => parked,
+      "the auto-park",
+    );
+  } finally {
+    marker.release();
+  }
+  await marker.drained();
+  assert.equal(harness.roster.get("w1")?.unbriefedSeq, undefined);
+});
+
+test("a mention accepted before the marker is written still clears it", async (t) => {
+  const harness = await rejectingBrief();
+  t.after(harness.cleanup);
+  const marker = holdMarkerWrites(harness, (value) => value !== null);
+  harness.respond([fauxAssistantMessage("done")]);
+  const added = addWorker(harness, { name: "w1", brief: "work" });
+
+  try {
+    await failureNotice(harness);
+    await harness.runtime.post("coordinator", "@w1 go");
+    await waitFor(
+      () => harness.faux.state.callCount,
+      (calls) => calls === 1,
+      "the turn the mention started",
+    );
+    await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  } finally {
+    marker.release();
+  }
+  await added;
+  await marker.drained();
+  assert.equal(harness.roster.get("w1")?.unbriefedSeq, undefined);
 });

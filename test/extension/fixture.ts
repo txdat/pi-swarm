@@ -133,10 +133,9 @@ export interface ExtensionHarness {
     watchdog?: { scheduler?: WatchdogScheduler };
     /** The live-worker cap the host configures; omitted keeps the extension's default. */
     maxLiveWorkers?: number;
-    /** How long a worker may stay `waiting` before it is suspended; omitted never suspends. */
-    idleTimeoutMs?: number;
     /** Omit `pi.appendUsage` to simulate a minimal host mock. */
     omitAppendUsage?: boolean;
+    failToolRegistration?: boolean;
   }) => Promise<ExtensionInstance>;
   sessionsFor: (name: string) => AgentSession[];
   sessionFor: (name: string) => AgentSession;
@@ -264,8 +263,9 @@ export async function createExtensionHarness(
       scopedModels?: readonly Model<string>[];
       watchdog?: { scheduler?: WatchdogScheduler };
       maxLiveWorkers?: number;
-      idleTimeoutMs?: number;
       omitAppendUsage?: boolean;
+      /** Makes the host throw from `registerTool`, as a failed `session_start` bind. */
+      failToolRegistration?: boolean;
     } = {},
   ): Promise<ExtensionInstance> => {
     const pi: FakePi = {
@@ -292,6 +292,7 @@ export async function createExtensionHarness(
         };
       },
       registerTool: (tool: ToolDefinition) => {
+        if (startOptions.failToolRegistration) throw new Error("registration refused");
         pi.tools.set(tool.name, tool);
         if (tool.defaultActive !== false) setActive(pi, [...pi.active, tool.name]);
       },
@@ -350,9 +351,6 @@ export async function createExtensionHarness(
       ...(startOptions.maxLiveWorkers === undefined
         ? {}
         : { maxLiveWorkers: startOptions.maxLiveWorkers }),
-      ...(startOptions.idleTimeoutMs === undefined
-        ? {}
-        : { idleTimeoutMs: startOptions.idleTimeoutMs }),
     });
 
     const emit = async (

@@ -10,6 +10,25 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-07
+
+Audit backlog pass 1 (#132).
+
+### Fixed
+
+- **Wake delivery:** a park delivers every matching post since its park point, and posts made during a `mentions_only: false` wake turn follow in another turn instead of being skipped (F1); a member's own post no longer wakes it (F3); wakes are capped at 25 posts with an omission notice (F8); the `swarm_wait` omission hint names only a reachable path (F21).
+- **Token caps:** `read_board` returns at most 100 posts and clamps every rendered body (F7); the status title is capped at 120 chars and the table at 40 rows (F20).
+- **Authorization and roster:** inactive callers cannot `add`/`kill`/`model` (F4); a killed name is not reused until its helpers are killed too, stopped ones included (F5); `kill` names every helper it leaves behind, running or stopped (F9); a killed row no longer shadows a group kill (F10).
+- **Runtime:** one process owns a swarm directory (F2); a rejected spawn brief stays unread (F11), and a worker marked as never having accepted it revives with a fresh session and the brief, while a crash before the mark is written makes revival refuse instead (F11, F12); revival requires the session file, workspace record, and workspace directory (F12, F13, F18); `shutdown` fences spawns (F14) and drains wakes (F28); a model switch no longer aborts a racing wake (F15); board tools stay off when only killed members remain (F29).
+- **Workspaces:** records are persisted before the workspace is created (after it when the target directory already existed) and interrupted spawns are reclaimed (F6), and a name stays taken until its spawn settles, so a re-add cannot lose its workspace to the spawn it replaced; `share` cleanup works after its repository is gone (F16); containment follows symlinks (F17); `kill` persists the removal intent before removing, and `quit` persists a removal that failed (F19).
+
+### Changed
+
+- The coordinator's `swarm` description says to call it only for a requested or active swarm (F22).
+- `ModelRuntime` is created on first use (F23); workers load no prompt templates or themes (F26); dead code removed (F27).
+- `read_board` now rejects a `limit` above 100 or more than 100 `seqs` instead of accepting them.
+- When two mentions compete for the last free worker slot, either worker may be revived; mention order no longer decides.
+
 ## [0.3.3] - 2026-12-07
 
 ### Added

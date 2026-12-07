@@ -176,3 +176,38 @@ test("a switch outside the caller's own helpers or a waiting target is refused",
   assert.equal((await row(harness, "w2")).model, MODEL);
   assert.equal((harness.prompts.get("w1") ?? []).length, 1);
 });
+
+test("a mention that lands during a switch is delivered, not aborted", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  harness.respond([
+    fauxAssistantMessage("standing by"),
+    async () => {
+      await held;
+      return fauxAssistantMessage("handled the mention");
+    },
+  ]);
+  await addWorker(harness, { name: "w1", brief: "stand by" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  const setModel = session.setModel.bind(session);
+  session.setModel = async (model) => {
+    await setModel(model);
+    await harness.runtime.post("coordinator", "@w1 urgent");
+  };
+
+  await harness.actions.model("coordinator", { name: "w1", model: ALT });
+  release();
+  await idle(harness, "w1");
+
+  const prompts = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1] ?? "", /@w1 urgent/);
+  assert.equal(harness.roster.get("w1")?.status, "active");
+});

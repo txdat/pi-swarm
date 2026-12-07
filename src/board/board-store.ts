@@ -121,13 +121,14 @@ interface WaitInput {
 export interface BoardStoreOptions {
   swarmDir: string;
   members: () => readonly BoardMember[];
-  onWake?: (member: string, posts: BoardPost[], mentionsOnly?: boolean) => void;
+  onWake?: (member: string, posts: BoardPost[], mentionsOnly?: boolean, omitted?: number) => void;
   onCommit?: (post: BoardPost) => void;
   onWarn?: (warning: string) => void;
 }
 
 export const MAX_POST_CHARS = 2000;
 export const MAX_WAIT_POSTS = 25;
+export const MAX_READ_POSTS = 100;
 const TRUNCATED_MARKER = "...[truncated]";
 const DEFAULT_SINCE_LIMIT = 50;
 const DEFAULT_TAIL_LIMIT = 20;
@@ -200,11 +201,29 @@ interface PendingPost {
 export const detail = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+const clampText = (text: string): string =>
+  text.length > MAX_POST_CHARS
+    ? `${text.slice(0, MAX_POST_CHARS - TRUNCATED_MARKER.length)}${TRUNCATED_MARKER}`
+    : text;
+
+/** One rendered post. The body is clamped here so an untruncated brief cannot re-expand. */
 export const formatPostLine = (post: Pick<BoardPost, "seq" | "member" | "text">): string =>
-  `#${post.seq} ${post.member}: ${post.text}`;
+  `#${post.seq} ${post.member}: ${clampText(post.text)}`;
 
 export const formatOmittedNotice = (omitted: number, earliestSeq: number): string =>
   `(${omitted} older matching posts omitted; use read_board with since < ${earliestSeq} if needed)`;
+
+/** A wake message: the newest `MAX_WAIT_POSTS` posts, with a notice counting the rest. */
+export const formatWake = (
+  posts: readonly BoardPost[],
+  omitted = 0,
+): { content: string; posts: BoardPost[] } => {
+  const kept = posts.slice(-MAX_WAIT_POSTS);
+  const dropped = omitted + posts.length - kept.length;
+  const hint =
+    dropped > 0 && kept.length > 0 ? `${formatOmittedNotice(dropped, kept[0].seq)}\n` : "";
+  return { content: `${hint}${kept.map(formatPostLine).join("\n")}`, posts: kept };
+};
 
 const leadingJsonObject = (line: string): { json: string; hasTail: boolean } | undefined => {
   const start = line.search(/\S/);
@@ -246,9 +265,7 @@ const toBoardPost = (raw: Partial<BoardPost> & { seq: number }): BoardPost => ({
 export class BoardStore {
   private readonly boardFile: string;
   private readonly members: () => readonly BoardMember[];
-  private readonly onWake:
-    | ((member: string, posts: BoardPost[], mentionsOnly?: boolean) => void)
-    | undefined;
+  private readonly onWake: BoardStoreOptions["onWake"];
   private readonly onCommit: ((post: BoardPost) => void) | undefined;
   private readonly onWarn: ((warning: string) => void) | undefined;
 
@@ -284,9 +301,7 @@ export class BoardStore {
   postMessage(input: PostInput): Promise<PostReceipt> {
     const shouldTruncate = input.truncate !== false;
     const truncated = shouldTruncate && input.text.length > MAX_POST_CHARS;
-    const text = truncated
-      ? `${input.text.slice(0, MAX_POST_CHARS - TRUNCATED_MARKER.length)}${TRUNCATED_MARKER}`
-      : input.text;
+    const text = truncated ? clampText(input.text) : input.text;
     const mentions = addressedNames(text).filter((name) => name !== input.member);
     return new Promise<PostReceipt>((resolve, reject) => {
       this.#pendingWrites.push({
@@ -309,36 +324,69 @@ export class BoardStore {
     head: number;
     cursor: number | null;
     posts: BoardPost[];
+    notice?: string;
   } {
     let posts: BoardPost[];
+    let notice: string | undefined;
+    const capped = `capped at ${MAX_READ_POSTS} posts`;
     if (input.seqs !== undefined) {
       const wanted = [...new Set(input.seqs)].sort((left, right) => left - right);
       posts = [];
+      let omitted = 0;
       for (const seq of wanted) {
         const index = this.#firstIndexAfter(seq - 1);
         if (index >= this.#posts.length) break;
         const post = this.#posts[index];
-        if (post.seq === seq) posts.push(post);
+        if (post.seq !== seq) continue;
+        if (posts.length < MAX_READ_POSTS) posts.push(post);
+        else omitted += 1;
       }
+      if (omitted > 0) notice = `(${capped}; ${omitted} requested posts omitted)`;
     } else if (input.since !== undefined) {
-      const limit = windowCount(input.limit ?? DEFAULT_SINCE_LIMIT);
+      const requested = windowCount(input.limit ?? DEFAULT_SINCE_LIMIT);
+      const limit = Math.min(requested, MAX_READ_POSTS);
       const start = this.#firstIndexAfter(input.since);
       posts = limit === 0 ? [] : this.#posts.slice(start, start + limit);
+      const more = this.#posts.length - start - posts.length;
+      if (requested > MAX_READ_POSTS && more > 0) {
+        notice = `(${capped}; ${more} more, page with since=${posts.at(-1)?.seq})`;
+      }
     } else {
       const limit = input.limit ?? DEFAULT_TAIL_LIMIT;
       if (limit <= 0) posts = [];
       else {
-        const count = tailCount(limit);
-        posts =
-          count === Number.POSITIVE_INFINITY
-            ? [...this.#posts]
-            : this.#posts.slice(Math.max(0, this.#posts.length - count));
+        const requested = tailCount(limit);
+        const count = Math.min(requested, MAX_READ_POSTS);
+        posts = this.#posts.slice(Math.max(0, this.#posts.length - count));
+        const older = this.#posts.length - posts.length;
+        if (requested > MAX_READ_POSTS && older > 0) {
+          notice = `(${capped}; ${older} older, page forward from since=0)`;
+        }
       }
     }
 
     const highest = posts.at(-1)?.seq;
     if (highest !== undefined) this.advanceReadSeq(input.member, highest);
-    return { kind: "posts", head: this.head(), cursor: highest ?? null, posts };
+    return {
+      kind: "posts",
+      head: this.head(),
+      cursor: highest ?? null,
+      posts,
+      ...(notice === undefined ? {} : { notice }),
+    };
+  }
+
+  /** What an anything-mode park at `since` would deliver, without parking or marking it read. */
+  fromOthers(member: string, since: number): BoardPost[] {
+    return this.#posts
+      .slice(this.#firstIndexAfter(since))
+      .filter((post) => this.#wakes(member, false, post));
+  }
+
+  /** One post by seq, without marking it read for anyone. */
+  post(seq: number): BoardPost | undefined {
+    const post = this.#posts[this.#firstIndexAfter(seq - 1)];
+    return post?.seq === seq ? post : undefined;
   }
 
   counters(name: string): MemberCounters {
@@ -385,7 +433,7 @@ export class BoardStore {
     const unread: BoardPost[] = [];
     for (let index = this.#firstIndexAfter(since); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
-      if (mentionsOnly && !this.#mentions(input.member, post)) continue;
+      if (!this.#wakes(input.member, mentionsOnly, post)) continue;
       unread.push(post);
     }
     if (unread.length > 0) {
@@ -591,20 +639,22 @@ export class BoardStore {
     }
 
     const members = this.members();
-    for (let index = 0; index < batch.length; index += 1) {
-      const entry = batch[index];
-      const post = posts[index];
-      const warnings = this.#unresolvedMentions(post.mentions, members);
+    const warnings = batch.map((entry, index) => {
+      const own = this.#unresolvedMentions(posts[index].mentions, members);
       if (entry.truncatedFrom !== undefined) {
-        warnings.push(`post truncated from ${entry.truncatedFrom} to ${MAX_POST_CHARS} chars`);
+        own.push(`post truncated from ${entry.truncatedFrom} to ${MAX_POST_CHARS} chars`);
       }
-      this.#dispatch(post, members, warnings);
+      return own;
+    });
+    this.#dispatch(posts, members, warnings);
+    for (let index = 0; index < batch.length; index += 1) {
+      const post = posts[index];
       try {
         this.onCommit?.(post);
       } catch {
         // Committed posts cannot fail because of UI or watchdog listeners.
       }
-      entry.resolve({ seq: post.seq, mentions: post.mentions, warnings });
+      batch[index].resolve({ seq: post.seq, mentions: post.mentions, warnings: warnings[index] });
     }
   }
 
@@ -635,28 +685,59 @@ export class BoardStore {
     return warnings;
   }
 
-  #dispatch(post: BoardPost, members: readonly BoardMember[], warnings: string[]): void {
+  /**
+   * Routes one committed batch. A park is consumed once, with every post of the batch it matches;
+   * posts before the batch cannot match, or `wait` would have returned them instead of parking.
+   */
+  #dispatch(
+    posts: readonly BoardPost[],
+    members: readonly BoardMember[],
+    warnings: string[][],
+  ): void {
     const woken = new Set<string>();
-    const wake = (name: string, mentionsOnly?: boolean): void => {
-      woken.add(name);
+    const wake = (
+      name: string,
+      delivered: BoardPost[],
+      index: number,
+      mentionsOnly?: boolean,
+      omitted = 0,
+    ): void => {
       try {
-        this.onWake?.(name, [post], mentionsOnly);
+        this.onWake?.(name, delivered, mentionsOnly, omitted);
       } catch (error) {
-        warnings.push(`wake failed for @${name}: ${detail(error)}`);
+        warnings[index].push(`wake failed for @${name}: ${detail(error)}`);
       }
     };
     for (const [name, subscription] of [...this.#waits]) {
-      if (post.seq <= subscription.since) continue;
-      if (subscription.mentionsOnly && !this.#mentions(name, post)) continue;
+      const matches = posts.filter(
+        (post) =>
+          post.seq > subscription.since && this.#wakes(name, subscription.mentionsOnly, post),
+      );
+      if (matches.length === 0) continue;
       this.#waits.delete(name);
-      wake(name, subscription.mentionsOnly);
+      woken.add(name);
+      const kept = matches.slice(-MAX_WAIT_POSTS);
+      wake(
+        name,
+        kept,
+        posts.indexOf(matches[0]),
+        subscription.mentionsOnly,
+        matches.length - kept.length,
+      );
     }
-    for (const member of members) {
-      if ((member.state !== "working" && member.state !== "waiting") || woken.has(member.name)) {
-        continue;
+    for (let index = 0; index < posts.length; index += 1) {
+      for (const member of members) {
+        if ((member.state !== "working" && member.state !== "waiting") || woken.has(member.name)) {
+          continue;
+        }
+        if (this.#mentions(member.name, posts[index])) wake(member.name, [posts[index]], index);
       }
-      if (this.#mentions(member.name, post)) wake(member.name);
     }
+  }
+
+  /** Whether `post` ends `name`'s park or wait. A member's own post never does. */
+  #wakes(name: string, mentionsOnly: boolean, post: BoardPost): boolean {
+    return mentionsOnly ? this.#mentions(name, post) : name !== post.member;
   }
 
   #firstIndexAfter(since: number): number {

@@ -77,3 +77,17 @@ test("postMessage truncates oversized posts to MAX_POST_CHARS and emits a warnin
   assert.equal(saved.text.length, MAX_POST_CHARS);
   assert.ok(saved.text.endsWith("...[truncated]"));
 });
+
+test("a member's own post never wakes it", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  store.wait({ member: "bob", since: 0, mentionsOnly: false });
+
+  await store.postMessage({ member: "bob", text: "@all my own note" });
+  assert.equal(fx.wakes.filter((wake) => wake.member === "bob").length, 0);
+  assert.equal(store.isParked("bob"), true);
+
+  await store.postMessage({ member: "coordinator", text: "plain" });
+  assert.equal(fx.wakes.filter((wake) => wake.member === "bob").length, 1);
+});

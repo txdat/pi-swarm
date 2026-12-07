@@ -127,8 +127,6 @@ export type StaticResourceLoaderOptions = Pick<
   | "noThemes"
   | "noContextFiles"
   | "skillsOverride"
-  | "promptsOverride"
-  | "themesOverride"
   | "agentsFilesOverride"
   | "systemPromptOverride"
   | "appendSystemPromptOverride"
@@ -189,8 +187,6 @@ const mergeBy = <T>(base: T[], own: T[], key: (item: T) => string | undefined): 
 interface StaticResources {
   regularSkills: ReturnType<ResourceLoader["getSkills"]>;
   monitorSkills: ReturnType<ResourceLoader["getSkills"]>;
-  prompts: ReturnType<ResourceLoader["getPrompts"]>;
-  themes: ReturnType<ResourceLoader["getThemes"]>;
   agentsFiles: ReturnType<ResourceLoader["getAgentsFiles"]>;
   systemPrompt: string | undefined;
   appendSystemPrompt: string[];
@@ -220,15 +216,9 @@ const snapshotStatic = (base: ResourceLoader, workerSkills: WorkerSkills): Stati
       monitorSkills = { skills: monitorList, diagnostics: rawSkills.diagnostics };
     }
   }
-  const prompts = base.getPrompts();
   return {
     regularSkills,
     monitorSkills,
-    prompts: {
-      prompts: [...prompts.prompts].sort(byNameAndPath),
-      diagnostics: prompts.diagnostics,
-    },
-    themes: base.getThemes(),
     agentsFiles: {
       agentsFiles: [...base.getAgentsFiles().agentsFiles].sort((left, right) =>
         compareStrings(left.path, right.path),
@@ -256,14 +246,6 @@ const workerOverrides = (
         (skill) => skill.filePath,
       ),
       diagnostics: [...staticSkills.diagnostics, ...own.diagnostics],
-    }),
-    promptsOverride: (own) => ({
-      prompts: mergeBy(shared.prompts.prompts, own.prompts, (prompt) => prompt.filePath),
-      diagnostics: [...shared.prompts.diagnostics, ...own.diagnostics],
-    }),
-    themesOverride: (own) => ({
-      themes: mergeBy(shared.themes.themes, own.themes, (theme) => theme.name ?? theme.sourcePath),
-      diagnostics: [...shared.themes.diagnostics, ...own.diagnostics],
     }),
     agentsFilesOverride: () => shared.agentsFiles,
     systemPromptOverride: () => shared.systemPrompt,
@@ -343,6 +325,9 @@ const resourceLoaderFor = async (
   const workerSkills = config.workerSkills ?? "none";
   const workerContextFiles = config.workerContextFiles ?? "none";
   const staticOptions: StaticResourceLoaderOptions = {
+    // Headless workers prompt with `expandPromptTemplates: false`: neither is ever read.
+    noPromptTemplates: true,
+    noThemes: true,
     ...(workerSkills === "none" ? { noSkills: true } : {}),
     ...(workerContextFiles === "none" ? { noContextFiles: true } : {}),
   };

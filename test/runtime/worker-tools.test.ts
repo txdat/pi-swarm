@@ -341,17 +341,17 @@ test("swarm_wait formats omission notice and post_message enforces length cap", 
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
   for (let seq = 1; seq <= 30; seq += 1) {
-    await harness.board.postMessage({ member: "coordinator", text: `m${seq}` });
+    await harness.board.postMessage({ member: "w1", text: `m${seq}` });
   }
 
   const waited = await callTool(harness, "coordinator", "swarm_wait", {
     since: 0,
     mentions_only: false,
   });
-  assert.match(waited, /^head: 30 \| cursor: 30\n#6 coordinator: m6/);
+  assert.match(waited, /^head: 30 \| cursor: 30\n#6 w1: m6/);
   assert.match(
     waited,
-    /\(5 older matching posts omitted; use read_board with since < 6 for earlier posts or swarm_wait since=30 to continue\)$/,
+    /\(5 older matching posts omitted; use read_board with since < 6 if needed\)$/,
   );
 
   const longOut = await callTool(harness, "coordinator", "post_message", {
@@ -403,4 +403,45 @@ test("worker session options pin tools when workerExtensions is none and pass th
   });
   await idle(loadHarness, "w1");
   assert.equal(loadHarness.options.get("w1")?.tools, undefined);
+});
+
+test("swarm(kill) warns about the helpers the killed member leaves running", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ok"), fauxAssistantMessage("ok")]);
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "lead",
+    model: harness.models[0],
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await harness.actions.add("w1", { name: "h1", brief: "help" });
+  await harness.sessions.get("h1")?.waitForIdle();
+
+  const out = await callTool(harness, "coordinator", "swarm", { action: "kill", name: "w1" });
+  assert.match(out, /warn: w1 left helpers h1 \(kill them by name\)/);
+});
+
+test("swarm(kill) names a stopped helper too, since it still blocks the name", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage("ok"),
+    fauxAssistantMessage("ok"),
+    fauxAssistantMessage("ok"),
+  ]);
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "lead",
+    model: harness.models[0],
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await harness.actions.add("w1", { name: "h1", brief: "help" });
+  await harness.actions.add("w1", { name: "h2", brief: "help" });
+  await harness.sessions.get("h1")?.waitForIdle();
+  await harness.sessions.get("h2")?.waitForIdle();
+  await harness.roster.update("h2", { status: "stopped" });
+
+  const out = await callTool(harness, "coordinator", "swarm", { action: "kill", name: "w1" });
+  assert.match(out, /warn: w1 left helpers h1, h2 \(kill them by name\)/);
 });
