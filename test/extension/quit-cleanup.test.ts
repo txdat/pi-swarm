@@ -291,9 +291,10 @@ test("a failing workspace removal keeps the directory without failing the quit, 
   assert.deepEqual(instance.uiCalls.notify, []);
   assert.deepEqual(instance.uiCalls.setWidget.at(-1), ["swarm", undefined]);
 
-  // The obstacle is gone, so the row's path is now absent: the next quit skips it instead of
+  // The obstacle is gone and the repo is now valid: the next quit prunes it instead of
   // reporting it pending, and a swallowed failure is never permanent.
   await rm(orphan, { recursive: true, force: true });
+  await initRepo(notARepo);
   const second = await harness.start({ sessionId: harness.sessionId });
   await second.emit("session_shutdown", { reason: "quit" });
 
@@ -446,6 +447,28 @@ test("a quit removes a branch clone with the directory", async (t) => {
   await instance.emit("session_shutdown", { reason: "quit" });
 
   await assertGone(clone.path);
+  assert.deepEqual(await worktrees(harness.repo), []);
+  await assertGone(harness.swarmDir);
+});
+
+test("a quit still prunes a share worktree registration when the worktree folder is already absent", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await initRepo(harness.repo);
+  const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
+  const share = await manager.prepare("w1", "share", harness.repo);
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    member("w1", { state: "stopped", workspaceRecord: share }),
+  ]);
+
+  // Simulate external deletion of the worktree directory before quit.
+  await rm(share.path, { recursive: true, force: true });
+  assert.deepEqual(await worktrees(harness.repo), [share.path]);
+
+  const instance = await harness.start();
+  await instance.emit("session_shutdown", { reason: "quit" });
+
   assert.deepEqual(await worktrees(harness.repo), []);
   await assertGone(harness.swarmDir);
 });

@@ -118,6 +118,7 @@ export class StallWatchdog {
       return;
     }
     if (this.#state !== "dormant") return;
+    if (isMonitorName(post.member)) return;
     const wakeMonitors = this.#reason !== "no-members" || this.#hasLiveWorker(this.#members());
     this.#activate();
     if (wakeMonitors) void this.#wakeMonitors(RESUME_PROMPT);
@@ -128,9 +129,7 @@ export class StallWatchdog {
     const members = this.#members();
     if (!this.#hasLiveWorker(members)) return this.#dormant("no-members");
 
-    const working = members.some(
-      (member) => !isMonitorName(member.name) && member.state === "working",
-    );
+    const working = members.some((member) => member.state === "working");
     const signature = this.#signatureOf(members);
     if (working) this.#idleTicks = 0;
     else if (signature === this.#signature) this.#idleTicks += 1;
@@ -161,7 +160,13 @@ export class StallWatchdog {
   async #wakeMonitors(text: string): Promise<string[]> {
     const woken: string[] = [];
     for (const member of this.#members()) {
-      if (!isMonitorName(member.name) || member.state !== "waiting") continue;
+      if (this.#disposed || this.#state !== "active") break;
+      if (
+        !isMonitorName(member.name) ||
+        (member.state !== "waiting" && member.state !== "stopped")
+      ) {
+        continue;
+      }
       const taken = await this.#wake(member.name, text).catch(() => false);
       if (taken) woken.push(member.name);
     }
