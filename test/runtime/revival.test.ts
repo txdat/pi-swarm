@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { createAgentSession } from "@earendil-works/pi-coding-agent";
 import {
   addWorker,
   awaitRow,
@@ -228,3 +229,47 @@ for (const [label, damage] of [
     assert.equal(harness.sessions.get("w1"), first);
   });
 }
+
+test("a worker whose brief was rejected revives with a fresh session and gets the brief", async (t) => {
+  let rejecting = true;
+  const opened: Awaited<ReturnType<typeof createAgentSession>>["session"][] = [];
+  const harness = await createSpawnHarness({
+    createSession: async ({ options }) => {
+      const result = await createAgentSession(options);
+      opened.push(result.session);
+      if (rejecting) {
+        result.session.prompt = async () => {
+          throw new Error("rejected");
+        };
+      }
+      return result;
+    },
+  });
+  t.after(harness.cleanup);
+  const brief = `work ${"x".repeat(2500)}`;
+  await addWorker(harness, { name: "w1", brief });
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.text.includes("undelivered: #1")),
+    "the failure notice",
+  );
+  await reload(harness, ["w1"]);
+  rejecting = false;
+
+  harness.respond([fauxAssistantMessage("on it"), fauxAssistantMessage("and resumed")]);
+  await harness.runtime.post("coordinator", "@w1 try again");
+
+  const prompts = await waitFor(
+    () => {
+      const revived = opened[1];
+      return revived === undefined ? [] : transcriptText(revived, "user");
+    },
+    (texts) => texts.length === 2,
+    "the brief and the wake",
+  );
+  assert.equal(
+    prompts[0],
+    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: ${brief}`,
+  );
+  assert.match(prompts[1] ?? "", /@w1 try again/);
+});
