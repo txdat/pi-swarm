@@ -78,7 +78,7 @@ const assertGone = async (target: string): Promise<void> => {
 
 /** A directory's entries, without the owner claim that exists only while a session holds it. */
 const listing = async (directory: string): Promise<string[]> =>
-  (await readdir(directory)).filter((name) => name !== "owner.json").sort();
+  (await readdir(directory)).filter((name) => !name.startsWith("owner.")).sort();
 
 const status = async (instance: ExtensionInstance): Promise<ParsedStatus> =>
   parseStatus(await instance.call("swarm", { action: "status" }));
