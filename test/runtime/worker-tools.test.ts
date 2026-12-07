@@ -419,5 +419,29 @@ test("swarm(kill) warns about the helpers the killed member leaves running", asy
   await harness.sessions.get("h1")?.waitForIdle();
 
   const out = await callTool(harness, "coordinator", "swarm", { action: "kill", name: "w1" });
-  assert.match(out, /warn: w1 left h1 running \(kill them by name\)/);
+  assert.match(out, /warn: w1 left helpers h1 \(kill them by name\)/);
+});
+
+test("swarm(kill) names a stopped helper too, since it still blocks the name", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage("ok"),
+    fauxAssistantMessage("ok"),
+    fauxAssistantMessage("ok"),
+  ]);
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "lead",
+    model: harness.models[0],
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await harness.actions.add("w1", { name: "h1", brief: "help" });
+  await harness.actions.add("w1", { name: "h2", brief: "help" });
+  await harness.sessions.get("h1")?.waitForIdle();
+  await harness.sessions.get("h2")?.waitForIdle();
+  await harness.roster.update("h2", { status: "stopped" });
+
+  const out = await callTool(harness, "coordinator", "swarm", { action: "kill", name: "w1" });
+  assert.match(out, /warn: w1 left helpers h1, h2 \(kill them by name\)/);
 });
