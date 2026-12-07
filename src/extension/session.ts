@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore, detail } from "../board/board-store.ts";
@@ -40,7 +40,7 @@ export const SPAWN_CONCURRENCY = 4;
 const COORDINATOR = "coordinator";
 const SWARM_DIR = "swarm";
 const SAFE_ID = /[^A-Za-z0-9_-]/g;
-const OWNER_FILE = "owner.json";
+const OWNER_FILE = /^owner\.(\d+)\.json$/;
 const HELD_SYMBOL = Symbol.for("pi-swarm.heldSwarmDirs");
 
 export interface ModelRef {
@@ -88,54 +88,44 @@ const boardMember = (member: RosterMember, coordinatorCwd: string) => ({
   depth: member.depth,
 });
 
-/** The pid recorded in another claim, when that process is still running. */
-const runningOwner = async (file: string): Promise<number | undefined> => {
-  let pid: unknown;
-  try {
-    pid = (JSON.parse(await readFile(file, "utf8")) as { pid?: unknown } | null)?.pid;
-  } catch {
-    return undefined;
-  }
-  // This process does not hold the claim, so our own pid is a dead process's reused one.
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
-    return undefined;
-  }
+const isRunning = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
+    return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EPERM") return undefined;
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
-  return pid;
 };
 
 /**
  * Takes the single-owner claim on a swarm directory: two writers would append duplicate board
  * `seq`s and overwrite each other's roster. Returns the release.
+ *
+ * Each process writes its own `owner.<pid>.json` and only then looks for others, so of two
+ * claimants the later one to look always sees the other and both can never win (simultaneous
+ * opens may both be refused). A live process's claim is never removed by anyone else.
  */
 async function claimSwarmDir(swarmDir: string): Promise<() => Promise<void>> {
   // On `globalThis` so it survives Pi re-evaluating this module.
   const scope = globalThis as unknown as Record<symbol, Set<string> | undefined>;
   scope[HELD_SYMBOL] ??= new Set();
   const held = scope[HELD_SYMBOL];
-  const file = path.join(swarmDir, OWNER_FILE);
+  const file = path.join(swarmDir, `owner.${process.pid}.json`);
   const taken = (pid: number): Error =>
-    new Error(`this session's swarm is already open in process ${pid} (${file})`);
+    new Error(`this session's swarm is already open in process ${pid} (${swarmDir})`);
   if (held.has(file)) throw taken(process.pid);
   held.add(file);
   try {
     await mkdir(swarmDir, { recursive: true });
-    const claim = () =>
-      writeFile(file, `${JSON.stringify({ pid: process.pid })}\n`, { flag: "wx" });
-    try {
-      await claim();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const owner = await runningOwner(file);
-      if (owner !== undefined) throw taken(owner);
-      await rm(file, { force: true });
-      await claim();
+    await writeFile(file, "");
+    for (const name of await readdir(swarmDir)) {
+      const pid = Number(OWNER_FILE.exec(name)?.[1] ?? 0);
+      if (pid === 0 || pid === process.pid) continue;
+      if (isRunning(pid)) throw taken(pid);
+      await rm(path.join(swarmDir, name), { force: true });
     }
   } catch (error) {
+    await rm(file, { force: true }).catch(() => undefined);
     held.delete(file);
     throw error;
   }
