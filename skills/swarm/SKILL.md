@@ -19,8 +19,8 @@ Manage parallel workers through `swarm`, `post_message`, `read_board`, and `swar
 - **`brief` is required on `swarm(add)`** — state what the worker owns, file/symbol scope, checks to run, and what done looks like. Workers default to `workerSkills: "none"` and `workerContextFiles: "none"` (so they do not auto-load project `AGENTS.md` or user skills unless enabled in `pi-swarm.json`); put project conventions/rules directly in `brief` or point to the files to read. `brief` is posted untruncated to the board so every member sees `@<name> <brief>`.
 - **Workspace mode:**
   - `inherit` (default): coordinator's own cwd, suited for read-only reviewers or non-overlapping work.
-  - `share`: isolated `git worktree` (must be in a git repo with a valid commit). Tell workers to commit before reporting `[done]`.
-  - `branch`: isolated `git clone --local` for independent branch work; commit before `[done]`.
+  - `share`: isolated `git worktree` (must be in a git repo with a valid commit; submodules are not auto-initialized — run `git submodule update --init` if needed; only `HEAD` is visible, not uncommitted edits). Tell workers to commit before reporting `[done]`.
+  - `branch`: isolated `git clone --local` for independent branch work (`origin` is copied from the parent's `origin` when set, or removed otherwise; submodules are not auto-initialized; only `HEAD` is visible, not uncommitted edits); commit before `[done]`.
 - **`fork`:** pass `fork: "<member>"` (or `"coordinator"`) to branch from that session's history instead of starting cold; omit `fork` for independent reviewers.
 - **Reuse warm workers or `killed` names:** a settled worker auto-parks (`mentions_only: true`) with zero idle cost — send `@name <follow-up>` via `post_message` instead of `kill` + `add`. Cleaned `killed` worker names can also be reused via `swarm(add)`.
 - **Switch models dynamically:** `swarm({ action: "models" })` lists available models (`all: true` bypasses session scope). `swarm({ action: "model", name, model })` switches a `waiting` or `stopped` worker while keeping its conversation (`model` defaults to yours; `name` defaults to caller).

@@ -608,10 +608,12 @@ export class SwarmSession {
       for (const member of this.roster.members()) {
         const record = member.workspaceRecord;
         if (record === null) continue;
-        try {
-          await stat(record.path);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        if (!(record.managed && record.mode === "share")) {
+          try {
+            await stat(record.path);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          }
         }
         const cleaned = await this.workspace.cleanup(member.name, record);
         if (cleaned.status === "cleanup_pending") return;

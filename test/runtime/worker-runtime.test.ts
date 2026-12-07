@@ -635,7 +635,11 @@ test("a failed turn returns the worker to waiting, auto-parks, and notifies its 
   await add(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
 
-  const w1Row = await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  const w1Row = await awaitRow(
+    harness,
+    "w1",
+    (member) => member.state === "waiting" && member.parkedOn !== null,
+  );
   assert.equal(w1Row.parkedOn, 2);
   const post = await waitFor(
     () => lastPost(harness),
@@ -1306,4 +1310,31 @@ test("shutdown(timeoutMs) returns within deadline even when a tracked handler ha
   await harness.runtime.shutdown(60);
   const elapsed = performance.now() - startedAt;
   assert.ok(elapsed < 1000, `shutdown hung for ${elapsed} ms`);
+});
+
+test("swarm(add) surfaces dirty parent warning in briefWarnings without mutating WorkspaceRecord", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(path.join(harness.repo, "dirty.txt"), "uncommitted");
+
+  harness.respond([fauxAssistantMessage("working")]);
+  const spawned = await harness.actions.add("coordinator", {
+    name: "w1",
+    workspace: "share",
+    brief: "work on HEAD",
+    model: MODEL,
+  });
+  await idle(harness, "w1");
+
+  const warnings = spawned.members[0]?.briefWarnings ?? [];
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /1 uncommitted change\(s\); worker sees HEAD only/);
+  assert.deepEqual(Object.keys(harness.roster.get("w1")?.workspaceRecord ?? {}).sort(), [
+    "cleanupPending",
+    "managed",
+    "mode",
+    "path",
+    "repoRoot",
+  ]);
 });

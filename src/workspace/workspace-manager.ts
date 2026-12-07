@@ -13,6 +13,11 @@ export interface WorkspaceRecord {
   repoRoot: string | null;
 }
 
+export interface PreparedWorkspace {
+  record: WorkspaceRecord;
+  warnings: string[];
+}
+
 export type CleanupResult =
   | { status: "noop" }
   | { status: "cleaned" }
@@ -74,29 +79,43 @@ const git = (cwd: string, args: readonly string[]): Promise<GitResult> =>
     });
   });
 
+interface RepoHead {
+  parentTopLevel: string;
+  mainRepoRoot: string;
+  headSha: string;
+}
+
 /**
- * The Git repository around parentCwd and the commit HEAD names, both checked before anything is
- * created so a managed mode either gets a usable repository or leaves no partial directory behind.
+ * Resolves the owning repository around parentCwd, its exact HEAD commit, and (when inside a
+ * linked worktree) the main repository root that owns `.git/worktrees/`.
  */
-const repositoryWithHead = async (parentCwd: string, mode: WorkspaceMode): Promise<string> => {
-  let repoRoot: string;
+const repositoryWithHead = async (parentCwd: string, mode: WorkspaceMode): Promise<RepoHead> => {
+  let parentTopLevel: string;
   try {
-    repoRoot = (await git(parentCwd, ["rev-parse", "--show-toplevel"])).stdout.trim();
+    parentTopLevel = (await git(parentCwd, ["rev-parse", "--show-toplevel"])).stdout.trim();
   } catch (error) {
     throw new WorkspaceError(
       `workspace "${mode}" requires a Git repository: ${parentCwd} is not inside one; make it a Git repository or use workspace "inherit"`,
       error,
     );
   }
+  let headSha: string;
   try {
-    await git(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+    headSha = (await git(parentTopLevel, ["rev-parse", "--verify", "HEAD"])).stdout.trim();
   } catch (error) {
     throw new WorkspaceError(
-      `workspace "${mode}" requires a commit: the Git repository at ${repoRoot} has no HEAD commit yet; commit first or use workspace "inherit"`,
+      `workspace "${mode}" requires a commit: the Git repository at ${parentTopLevel} has no HEAD commit yet; commit first or use workspace "inherit"`,
       error,
     );
   }
-  return repoRoot;
+  const commonDirRaw = (
+    await git(parentTopLevel, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+  ).stdout.trim();
+  const commonDir = path.isAbsolute(commonDirRaw)
+    ? commonDirRaw
+    : path.resolve(parentTopLevel, commonDirRaw);
+  const mainRepoRoot = path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir;
+  return { parentTopLevel, mainRepoRoot, headSha };
 };
 
 /**
@@ -120,10 +139,22 @@ export class WorkspaceManager {
     mode: WorkspaceMode,
     parentCwd: string,
   ): Promise<WorkspaceRecord> {
+    const { record } = await this.prepareWithWarnings(workerName, mode, parentCwd);
+    return record;
+  }
+
+  async prepareWithWarnings(
+    workerName: string,
+    mode: WorkspaceMode,
+    parentCwd: string,
+  ): Promise<PreparedWorkspace> {
     // The parent's own directory is the workspace: no copy, no cleanup, and the path is returned
     // exactly as given so a caller's relative or symlinked form keeps working.
     if (mode === "inherit") {
-      return { mode, path: parentCwd, managed: false, cleanupPending: false, repoRoot: null };
+      return {
+        record: { mode, path: parentCwd, managed: false, cleanupPending: false, repoRoot: null },
+        warnings: [],
+      };
     }
 
     const container = mode === "share" ? this.worktreesDir : this.clonesDir;
@@ -134,7 +165,8 @@ export class WorkspaceManager {
       );
     }
 
-    const repoRoot = await repositoryWithHead(parentCwd, mode);
+    const { parentTopLevel, mainRepoRoot, headSha } = await repositoryWithHead(parentCwd, mode);
+    const repoRoot = mode === "share" ? mainRepoRoot : parentTopLevel;
     // A retried name finds the workspace of an earlier call here. That workspace is not this
     // call's to delete when the Git command below fails, so only a target this call creates is
     // ever removed.
@@ -142,9 +174,23 @@ export class WorkspaceManager {
     await mkdir(container, { recursive: true });
     try {
       if (mode === "share") {
-        await git(repoRoot, ["worktree", "add", "--detach", target, "HEAD"]);
+        await git(mainRepoRoot, ["worktree", "add", "--detach", target, headSha]);
       } else {
-        await git(repoRoot, ["clone", "--local", repoRoot, target]);
+        await git(parentTopLevel, ["clone", "--local", parentTopLevel, target]);
+        let originUrl: string | null = null;
+        try {
+          const upstream = (
+            await git(parentTopLevel, ["remote", "get-url", "origin"])
+          ).stdout.trim();
+          if (upstream.length > 0) originUrl = upstream;
+        } catch {
+          // No upstream origin on parent repo.
+        }
+        if (originUrl !== null) {
+          await git(target, ["remote", "set-url", "origin", originUrl]);
+        } else {
+          await git(target, ["remote", "remove", "origin"]).catch(() => undefined);
+        }
       }
     } catch (error) {
       // Nothing else will clean this up: the caller creates its roster entry only after prepare
@@ -156,7 +202,24 @@ export class WorkspaceManager {
       );
     }
 
-    return { mode, path: target, managed: true, cleanupPending: false, repoRoot };
+    const warnings: string[] = [];
+    try {
+      const dirtyLines = (await git(parentTopLevel, ["status", "--porcelain"])).stdout
+        .split(/\r?\n/)
+        .filter((line) => line.length > 0);
+      if (dirtyLines.length > 0) {
+        warnings.push(
+          `workspace "${workerName}" (${mode}): parent tree has ${dirtyLines.length} uncommitted change(s); worker sees HEAD only`,
+        );
+      }
+    } catch {
+      // Non-fatal: failing to inspect parent status must not abort a healthy workspace prepare.
+    }
+
+    return {
+      record: { mode, path: target, managed: true, cleanupPending: false, repoRoot },
+      warnings,
+    };
   }
 
   /**
@@ -181,6 +244,17 @@ export class WorkspaceManager {
         await git(record.repoRoot, ["worktree", "prune"]);
         return { status: "cleaned" };
       } catch (error) {
+        if (!(await exists(target))) {
+          try {
+            await git(record.repoRoot, ["worktree", "prune"]);
+            return { status: "cleaned" };
+          } catch (pruneError) {
+            return {
+              status: "cleanup_pending",
+              warning: this.pendingWarning(workerName, target, pruneError),
+            };
+          }
+        }
         return {
           status: "cleanup_pending",
           warning: this.pendingWarning(workerName, target, error),

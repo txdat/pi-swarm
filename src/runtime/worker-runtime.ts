@@ -212,6 +212,16 @@ export class WorkerRuntime {
 
   async tickMonitor(name: string, text: string): Promise<boolean> {
     if (this.#closed || !isMonitorName(name)) return false;
+    const member = this.#roster.get(name);
+    if (member === undefined) return false;
+    if (member.status === "stopped") {
+      const warning = await this.#revive(name, []);
+      if (warning !== null || this.#closed || this.#roster.get(name)?.status !== "active") {
+        return false;
+      }
+    } else if (member.state !== "waiting") {
+      return false;
+    }
     const entry = this.#live.get(name);
     if (entry === undefined || entry.disposed) return false;
     if (
@@ -222,10 +232,7 @@ export class WorkerRuntime {
     ) {
       return false;
     }
-    const member = this.#roster.get(name);
-    if (member?.state !== "waiting") return false;
-    await this.#dispatch(name, text);
-    return true;
+    return await this.#dispatch(name, text);
   }
 
   async post(
@@ -287,8 +294,15 @@ export class WorkerRuntime {
     }
 
     let workspaceRecord: WorkspaceRecord;
+    let workspaceWarnings: string[];
     try {
-      workspaceRecord = await this.#workspace.prepare(input.name, input.workspace, parentCwd);
+      const prepared = await this.#workspace.prepareWithWarnings(
+        input.name,
+        input.workspace,
+        parentCwd,
+      );
+      workspaceRecord = prepared.record;
+      workspaceWarnings = prepared.warnings;
     } catch (error) {
       await this.#roster.remove(input.name).catch(() => undefined);
       throw error;
@@ -413,7 +427,7 @@ export class WorkerRuntime {
         sessionFile: session.sessionFile ?? null,
         workspaceRecord,
         briefSeq: receipt.seq,
-        briefWarnings: [...receipt.warnings],
+        briefWarnings: [...workspaceWarnings, ...receipt.warnings],
       };
     } catch (error) {
       if (!abandoned) {
