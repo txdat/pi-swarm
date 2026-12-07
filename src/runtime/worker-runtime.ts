@@ -434,7 +434,6 @@ export class WorkerRuntime {
 
       await this.#roster.update(input.name, {
         sessionFile: session.sessionFile ?? null,
-        briefSeq: receipt.seq,
         ...(workspaceRecord.managed ? {} : { workspaceRecord }),
       });
 
@@ -456,11 +455,16 @@ export class WorkerRuntime {
       }
 
       this.#roster.setLiveState(input.name, "working");
-      await this.#dispatchBrief(input.name, workspaceRecord, {
+      const briefed = await this.#dispatchBrief(input.name, workspaceRecord, {
         seq: receipt.seq,
         member: input.caller,
         text: briefText,
       });
+      if (!briefed) {
+        // Durable, because only this tells a later revival that a missing transcript is expected.
+        // Unwritten, the revival is refused, which is the safe direction.
+        await this.#roster.update(input.name, { unbriefedSeq: receipt.seq }).catch(() => undefined);
+      }
 
       return {
         name: input.name,
@@ -874,6 +878,10 @@ export class WorkerRuntime {
         onPromptFailure(error);
       }
       await signal.promise;
+      if (accepted && this.#roster.get(name)?.unbriefedSeq !== undefined) {
+        // There is a conversation now, so its transcript is expected from here on.
+        await this.#roster.update(name, { unbriefedSeq: null }).catch(() => undefined);
+      }
       return accepted;
     } finally {
       live.dispatching = false;
@@ -885,7 +893,7 @@ export class WorkerRuntime {
     name: string,
     workspace: WorkspaceRecord,
     brief: Pick<BoardPost, "seq" | "member" | "text">,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const identity = `You are "${name}" (spawner: ${brief.member}, workspace: ${workspace.mode} ${workspace.path}).`;
     const accepted = await this.#dispatch(
       name,
@@ -893,6 +901,7 @@ export class WorkerRuntime {
       [brief.seq],
     );
     if (accepted) this.#board.advanceReadSeq(name, brief.seq);
+    return accepted;
   }
 
   async #flushWakes(name: string): Promise<void> {
@@ -1019,11 +1028,10 @@ export class WorkerRuntime {
       const missing = !(await exists(member.sessionFile));
       // Pi writes the file only once there is a conversation, so a worker whose brief was never
       // accepted has none: it alone may start over, and is handed the brief again.
-      const post = member.briefSeq === undefined ? undefined : this.#board.post(member.briefSeq);
+      const post =
+        member.unbriefedSeq === undefined ? undefined : this.#board.post(member.unbriefedSeq);
       const unread =
-        missing &&
-        post?.text.startsWith(`@${name} `) === true &&
-        this.#board.counters(name).readSeq < post.seq
+        missing && post?.text.startsWith(`@${name} `) === true
           ? { ...post, text: post.text.slice(name.length + 2) }
           : undefined;
       if (missing && unread === undefined) {
