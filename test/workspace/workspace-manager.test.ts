@@ -241,6 +241,9 @@ test("a failed clone removal returns cleanup_pending with a warning", async (t) 
   t.after(fx.cleanup);
 
   const stuck = await fx.manager.prepare("stuck", "branch", fx.repo);
+  // Node's recursive rm rejects on the first failing entry while its siblings are still being
+  // removed, so a file is only certain to survive when it is the directory's one entry.
+  for (const entry of await listDir(stuck.path)) await removeTree(path.join(stuck.path, entry));
   await writeFile(path.join(stuck.path, "keep.txt"), "keep");
   await chmod(stuck.path, 0o500);
   try {
