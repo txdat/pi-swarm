@@ -777,3 +777,115 @@ test("a 60-post blast reaches the coordinator as at most 25 posts plus an omissi
   }
   assert.match(String(instance.pi.sent[0]?.message.content), /older matching posts omitted/);
 });
+
+test("posts made during an anything-park wake turn reach the worker when it ends", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
+    fauxAssistantMessage("parked"),
+  ]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "watch",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await idleRow(instance, "w1");
+
+  let release = (): void => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  harness.respond([
+    async () => {
+      await held;
+      return fauxAssistantMessage("alpha read");
+    },
+    fauxAssistantMessage("the rest read"),
+  ]);
+  await post(instance, "alpha");
+  await waitFor(
+    () => promptsFor(harness, "w1").length,
+    (count) => count === 2,
+    "the alpha wake",
+  );
+  // The unaddressed post precedes the mention, so delivering the mention alone would skip it.
+  await post(instance, "beta");
+  await post(instance, "@w1 gamma");
+  release();
+
+  await waitFor(
+    () => promptsFor(harness, "w1").length,
+    (count) => count === 3,
+    "the catch-up",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+  await idleRow(instance, "w1");
+  assert.equal(promptsFor(harness, "w1")[2], "#3 coordinator: beta\n#4 coordinator: @w1 gamma");
+
+  // The catch-up turn saw nothing new, so the member is back to a mentions-only park.
+  await waitFor(
+    () => boardRow(instance, "w1"),
+    (row) => row.parkedMode === "mentions",
+    "the mentions park",
+  );
+  await post(instance, "delta");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(promptsFor(harness, "w1").length, 3);
+});
+
+test("posts made during an anything-park wake turn reach the coordinator when it ends", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("standing by")]);
+  const instance = await harness.start();
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "stand by",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await idleRow(instance, "w1");
+  const relay = async (word: string): Promise<void> => {
+    harness.respond([
+      fauxAssistantMessage([fauxToolCall("post_message", { text: word })]),
+      fauxAssistantMessage("sent"),
+    ]);
+    await post(instance, `@w1 say ${word}`);
+    await waitFor(
+      () => readBoardFile(harness.swarmDir),
+      (posts) => posts.some((entry) => entry.member === "w1" && entry.text === word),
+      `the "${word}" post`,
+    );
+    await harness.sessionFor("w1").waitForIdle();
+    await idleRow(instance, "w1");
+  };
+  await instance.call("swarm_wait", { since: 1, mentions_only: false });
+
+  await relay("alpha");
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the alpha wake",
+  );
+  await instance.emit("agent_start", {});
+  await relay("beta");
+  await instance.emit("agent_settled", {});
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 2,
+    "the catch-up",
+  );
+  assert.match(String(instance.pi.sent[1]?.message.content), /^#\d+ w1: beta$/);
+
+  await instance.emit("agent_start", {});
+  await instance.emit("agent_settled", {});
+  await relay("gamma");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(instance.pi.sent.length, 2);
+});
