@@ -305,7 +305,9 @@ export class WorkerRuntime {
 
       // Recorded before it exists, so a quit or crash mid-spawn leaves nothing untracked. A kill
       // that already landed keeps the removal pending.
+      let recorded = false;
       const recordWorkspace = (record: WorkspaceRecord) => {
+        recorded = true;
         const killed = this.#roster.get(input.name)?.status === "killed";
         return this.#roster.update(input.name, {
           workspaceRecord: { ...record, cleanupPending: killed },
@@ -327,8 +329,10 @@ export class WorkerRuntime {
       }
 
       try {
-        // A kill that landed while the workspace was being created marks it for removal.
-        if (workspaceRecord.managed && this.#roster.get(input.name)?.status === "killed") {
+        // Written now if the directory already existed, which `prepare` does not announce in advance,
+        // or if a kill landed while it was being created and so marks it for removal.
+        const killed = this.#roster.get(input.name)?.status === "killed";
+        if (workspaceRecord.managed && (!recorded || killed)) {
           await recordWorkspace(workspaceRecord);
         }
         session = await startWorkerSession(sessions, {
