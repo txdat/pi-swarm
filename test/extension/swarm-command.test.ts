@@ -107,6 +107,8 @@ test("coordinator swarm tool carries promptGuidelines and injects no before_agen
   for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
     assert.ok(combined.includes(name), `${name} missing from ${combined}`);
   }
+  assert.match(combined, /To wait for workers, end your turn/);
+  assert.match(combined, /Never poll with `sleep`/);
 
   await instance.command("swarm");
   assert.equal(

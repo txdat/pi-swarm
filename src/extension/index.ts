@@ -41,6 +41,7 @@ const STATUS_KEY = "swarm";
 const COORDINATOR_GUIDELINES = [
   "Use `swarm` (`add`, `fork`, `tasks`, `models`, `model`, `kill`, `title`, `status`) to spawn and manage named workers.",
   "Coordinate through the shared board (`post_message`, `read_board`, `swarm_wait`) and mention `@name` or `@<prefix>` to wake workers.",
+  "To wait for workers, end your turn: you are parked and a new turn starts when a post mentions you (`swarm_wait({ mentions_only: false })` wakes on any post). Never poll with `sleep` or repeated `read_board`; wakes are held while your turn runs.",
   "Load the `swarm` skill (and `swarm-pane` for `<swarmDir>/plan.json`) when orchestrating multiple slices.",
 ];
 

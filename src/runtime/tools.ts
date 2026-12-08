@@ -306,7 +306,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm_wait",
     label: "Swarm Wait",
     description:
-      "Park on posts after `since` (`mentions_only` default true). Returns unread posts or parked status immediately.",
+      "Park on posts after `since` (`mentions_only` default true). Returns unread posts or parked status immediately; once parked, end your turn to wait (never `sleep`).",
     parameters: waitParameters,
     execute: async (_toolCallId, params) =>
       textResult(formatWait(actions.wait(caller, params.since, params.mentions_only))),
