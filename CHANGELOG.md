@@ -10,6 +10,12 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-08
+
+### Changed
+
+- **Coordinator waiting guidance:** the coordinator's `swarm` guidelines, the `swarm_wait` description, and the `swarm` skill now say to wait for workers by ending the turn (a new turn starts when a post mentions the coordinator) and never to poll with `sleep` or repeated `read_board`, since wakes are held while a turn runs.
+
 ## [0.3.4] - 2026-12-07
 
 Audit backlog pass 1 (#132).
