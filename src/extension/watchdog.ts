@@ -8,10 +8,10 @@ export const DEFAULT_WATCHDOG_INTERVAL_MS = 180_000;
 /** How many unchanged ticks in a row make a quiet swarm dormant. */
 export const WATCHDOG_IDLE_TICKS = 5;
 
-const PARK = "swarm_wait({ since: <head seq>, mentions_only: false })";
+const PARK = "swarm_wait({ mentions_only: false })";
 
-export const TICK_PROMPT = `[tick] Watchdog tick: read the board and check the workers, then post the coordinator only what a stall needs. Do not do a worker's task. If nothing needs the coordinator, park again with ${PARK}.`;
-export const RESUME_PROMPT = `[tick] The swarm is active again after dormancy: read the board since your park point, alert the coordinator only if something is stalled, then park with ${PARK}.`;
+export const TICK_PROMPT = `[tick] Watchdog tick: read the board and check the workers, then post the coordinator only what a stall needs. Do not do a worker's task or open "read <path>" notes that do not mention you. If nothing needs the coordinator, park again with ${PARK}.`;
+export const RESUME_PROMPT = `[tick] The swarm is active again after dormancy: read the board since your park point, alert the coordinator only if something is stalled (skip "read <path>" notes that do not mention you), then park with ${PARK}.`;
 
 export type WatchdogTick = () => void;
 

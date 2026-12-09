@@ -16,6 +16,7 @@ import {
   parseModel,
   parsePosts,
   parseStatus,
+  toolText,
   writeRoster,
 } from "./fixture.ts";
 
@@ -125,6 +126,36 @@ test("legacy roster without readSeq and parkedOn=null resumes at board.head() wi
   assert.equal(workerRow.readSeq, 0);
   assert.equal(instance.pi.sent.length, 0);
   assert.equal(harness.sessionsFor("w1").length, 0);
+});
+
+test("a persisted readSeq above a reset board's head is capped, so new posts still wake", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  // The roster remembers seq 7, but the board was reset to empty.
+  await writeRoster(harness.swarmDir, null, [
+    { ...coordinator({ model: harness.modelRef, parkedOn: 7 }), readSeq: 7 },
+  ]);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator hi" })]),
+    fauxAssistantMessage("done"),
+  ]);
+  const instance = await harness.start();
+  assert.equal((await boardRow(instance, "coordinator")).readSeq, 0);
+
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "say hi",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count >= 1,
+    "coordinator woken by #2",
+  );
+  assert.match(String(instance.pi.sent[0]?.message.content ?? ""), /#2 w1: @coordinator hi/);
 });
 
 test("after a restart readSeq restores from roster while lastPostSeq comes from the board", async (t) => {
@@ -341,6 +372,62 @@ test("reload persists readSeq for worker and coordinator and resumes unread ment
   assert.match(
     String(second.pi.sent.at(-1)?.message.content ?? ""),
     /#3 w1: @coordinator unread report/,
+  );
+});
+
+test("after reload and revival the cursor holds, a later mention wakes once, and old note paths resolve", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const report = `@coordinator ${"n".repeat(2100)}`;
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: report })]),
+    fauxAssistantMessage("w1 settled"),
+  ]);
+  const first = await harness.start();
+  await first.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "report",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+
+  const note = path.join(harness.swarmDir, "notes", "2.md");
+  await waitFor(
+    () => first.pi.sent.length,
+    (count) => count >= 1,
+    "coordinator woken by the stub",
+  );
+  assert.match(String(first.pi.sent[0]?.message.content ?? ""), /#2 w1: @coordinator read /);
+  assert.equal(
+    toolText(await first.call("swarm_wait", { since: 0 })),
+    "parked (since=2, mentions_only=true)",
+  );
+  await first.emit("agent_settled", {});
+  await first.emit("session_shutdown", { reason: "reload" });
+
+  const second = await harness.start({ sessionId: harness.sessionId });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(second.pi.sent.length, 0);
+  assert.equal(await readFile(note, "utf8"), report);
+  assert.equal(
+    toolText(await second.call("swarm_wait", { since: 0 })),
+    "parked (since=2, mentions_only=true)",
+  );
+
+  // w1 is stopped after the reload; a new mention revives it with that one post only.
+  harness.respond([fauxAssistantMessage("revived")]);
+  await second.call("post_message", { text: "@w1 next" });
+  await waitFor(
+    () => (harness.prompts.get("w1") ?? []).length,
+    (count) => count === 2,
+    "w1 revived for the new mention",
+  );
+  await harness.sessionFor("w1").waitForIdle();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(
+    (harness.prompts.get("w1") ?? []).slice(1).map((entry) => entry.text),
+    ["#3 coordinator: @w1 next"],
   );
 });
 

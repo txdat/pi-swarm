@@ -102,7 +102,8 @@ export type WaitResult =
 export interface PostInput {
   member: string;
   text: string;
-  truncate?: boolean;
+  /** `false` keeps over-limit text on the board itself (spawn briefs); otherwise it moves to a note. */
+  offload?: boolean;
 }
 
 export interface ReadBoardInput {
@@ -114,7 +115,8 @@ export interface ReadBoardInput {
 
 interface WaitInput {
   member: string;
-  since: number;
+  /** Floored at the member's read cursor, which is also the default. */
+  since?: number;
   mentionsOnly?: boolean;
 }
 
@@ -132,6 +134,7 @@ export const MAX_READ_POSTS = 100;
 const TRUNCATED_MARKER = "...[truncated]";
 const DEFAULT_SINCE_LIMIT = 50;
 const DEFAULT_TAIL_LIMIT = 20;
+const DONE_PREFIX = /^\[done\](?:\s|$)/;
 const MENTION = /(?<![A-Za-z0-9_.%+\\/@-])@([a-z0-9][a-z0-9_-]*)/g;
 const FENCE = /^[ \t]*(`{3,}|~{3,})/;
 
@@ -193,7 +196,8 @@ interface PendingPost {
   member: string;
   text: string;
   mentions: string[];
-  truncatedFrom?: number;
+  /** Over the cap: the text goes to `notes/<seq>.md` and the board keeps a `read <path>` stub. */
+  offload: boolean;
   resolve: (receipt: PostReceipt) => void;
   reject: (error: unknown) => void;
 }
@@ -205,6 +209,21 @@ const clampText = (text: string): string =>
   text.length > MAX_POST_CHARS
     ? `${text.slice(0, MAX_POST_CHARS - TRUNCATED_MARKER.length)}${TRUNCATED_MARKER}`
     : text;
+
+/**
+ * The board text standing in for a post moved to a note: who should read it, then the path. Keeps a
+ * leading `[done]` so the watchdog still sees the coordinator's done post.
+ */
+const noteStub = (text: string, mentions: readonly string[], file: string): string => {
+  const done = DONE_PREFIX.test(text.trim());
+  const to =
+    mentions.length > 0
+      ? mentions.map((name) => `@${name}`).join(" ")
+      : done
+        ? ""
+        : "(no addressee)";
+  return [done ? "[done]" : "", to, `read ${file}`].filter((part) => part !== "").join(" ");
+};
 
 /** One rendered post. The body is clamped here so an untruncated brief cannot re-expand. */
 export const formatPostLine = (post: Pick<BoardPost, "seq" | "member" | "text">): string =>
@@ -264,6 +283,7 @@ const toBoardPost = (raw: Partial<BoardPost> & { seq: number }): BoardPost => ({
  */
 export class BoardStore {
   private readonly boardFile: string;
+  private readonly notesDir: string;
   private readonly members: () => readonly BoardMember[];
   private readonly onWake: BoardStoreOptions["onWake"];
   private readonly onCommit: ((post: BoardPost) => void) | undefined;
@@ -282,6 +302,7 @@ export class BoardStore {
 
   private constructor(options: BoardStoreOptions) {
     this.boardFile = path.join(options.swarmDir, "board.jsonl");
+    this.notesDir = path.resolve(options.swarmDir, "notes");
     this.members = options.members;
     this.onWake = options.onWake;
     this.onCommit = options.onCommit;
@@ -299,16 +320,14 @@ export class BoardStore {
   }
 
   postMessage(input: PostInput): Promise<PostReceipt> {
-    const shouldTruncate = input.truncate !== false;
-    const truncated = shouldTruncate && input.text.length > MAX_POST_CHARS;
-    const text = truncated ? clampText(input.text) : input.text;
-    const mentions = addressedNames(text).filter((name) => name !== input.member);
+    const offload = input.offload !== false && input.text.length > MAX_POST_CHARS;
+    const mentions = addressedNames(input.text).filter((name) => name !== input.member);
     return new Promise<PostReceipt>((resolve, reject) => {
       this.#pendingWrites.push({
         member: input.member,
-        text,
+        text: input.text,
         mentions,
-        ...(truncated ? { truncatedFrom: input.text.length } : {}),
+        offload,
         resolve,
         reject,
       });
@@ -366,7 +385,9 @@ export class BoardStore {
     }
 
     const highest = posts.at(-1)?.seq;
-    if (highest !== undefined) this.advanceReadSeq(input.member, highest);
+    if (highest !== undefined) {
+      this.advanceReadUntilMention(input.member, highest, new Set(posts.map((post) => post.seq)));
+    }
     return {
       kind: "posts",
       head: this.head(),
@@ -392,6 +413,26 @@ export class BoardStore {
   counters(name: string): MemberCounters {
     const { readSeq, lastPostSeq } = this.#boardState(name);
     return { readSeq, lastPostSeq };
+  }
+
+  /**
+   * Moves the cursor up to `highest`, but never past a post that mentions `member` and is not in
+   * `seen`: a tail or `seqs` read, or a `since` past the cursor, skips posts unread, and
+   * `swarm_wait` and wake delivery drop what is behind the cursor. Each scanned post ends behind the
+   * cursor, so a scan never repeats.
+   */
+  advanceReadUntilMention(
+    member: string,
+    highest: number,
+    seen: ReadonlySet<number> = new Set(),
+  ): void {
+    let cursor = this.#readSeq.get(member) ?? 0;
+    for (let index = this.#firstIndexAfter(cursor); index < this.#posts.length; index += 1) {
+      const post = this.#posts[index];
+      if (post.seq > highest || (!seen.has(post.seq) && this.#mentions(member, post))) break;
+      cursor = post.seq;
+    }
+    this.advanceReadSeq(member, cursor);
   }
 
   advanceReadSeq(member: string, seq: number): void {
@@ -428,8 +469,10 @@ export class BoardStore {
   wait(input: WaitInput): WaitResult {
     const mentionsOnly = input.mentionsOnly ?? true;
     const head = this.head();
-    const since = Math.min(input.since, head);
-    const clamped = input.since > since;
+    const readSeq = this.#readSeq.get(input.member) ?? 0;
+    const requested = Math.max(input.since ?? readSeq, readSeq);
+    const since = Math.min(requested, head);
+    const clamped = requested > since;
     const unread: BoardPost[] = [];
     for (let index = this.#firstIndexAfter(since); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
@@ -453,7 +496,7 @@ export class BoardStore {
       status: "parked",
       since,
       mentionsOnly,
-      ...(clamped ? { note: `since clamped from ${input.since} to board head ${head}` } : {}),
+      ...(clamped ? { note: `since clamped from ${requested} to board head ${head}` } : {}),
     };
   }
 
@@ -616,15 +659,28 @@ export class BoardStore {
 
     let seq = this.#nextSeq;
     const ts = new Date().toISOString();
-    const posts: BoardPost[] = batch.map((entry) => ({
-      seq: seq++,
-      ts,
-      member: entry.member,
-      text: entry.text,
-      mentions: entry.mentions,
-    }));
+    const notes: { file: string; text: string }[] = [];
+    const posts: BoardPost[] = batch.map((entry) => {
+      const post = {
+        seq: seq++,
+        ts,
+        member: entry.member,
+        text: entry.text,
+        mentions: entry.mentions,
+      };
+      if (entry.offload) {
+        const file = path.join(this.notesDir, `${post.seq}.md`);
+        notes.push({ file, text: entry.text });
+        post.text = noteStub(entry.text, entry.mentions, file);
+      }
+      return post;
+    });
     const chunk = posts.map((post) => `${JSON.stringify(post)}\n`).join("");
     try {
+      // Notes land first, so after a process crash a committed stub never points at a missing file
+      // (the directory entry is not fsynced, so a power loss may still lose it). A failed append leaves
+      // `#nextSeq` unchanged, and the next post at that seq overwrites the orphaned note.
+      await this.#writeNotes(notes);
       await this.#appendChunk(chunk);
     } catch (error) {
       for (const entry of batch) entry.reject(error);
@@ -639,13 +695,7 @@ export class BoardStore {
     }
 
     const members = this.members();
-    const warnings = batch.map((entry, index) => {
-      const own = this.#unresolvedMentions(posts[index].mentions, members);
-      if (entry.truncatedFrom !== undefined) {
-        own.push(`post truncated from ${entry.truncatedFrom} to ${MAX_POST_CHARS} chars`);
-      }
-      return own;
-    });
+    const warnings = posts.map((post) => this.#unresolvedMentions(post.mentions, members));
     this.#dispatch(posts, members, warnings);
     for (let index = 0; index < batch.length; index += 1) {
       const post = posts[index];
@@ -655,6 +705,26 @@ export class BoardStore {
         // Committed posts cannot fail because of UI or watchdog listeners.
       }
       batch[index].resolve({ seq: post.seq, mentions: post.mentions, warnings: warnings[index] });
+    }
+  }
+
+  async #writeNotes(notes: readonly { file: string; text: string }[]): Promise<void> {
+    if (notes.length === 0) return;
+    try {
+      await mkdir(this.notesDir, { recursive: true });
+      await Promise.all(
+        notes.map(async (note) => {
+          const handle = await openFile(note.file, "w");
+          try {
+            await handle.writeFile(note.text);
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+        }),
+      );
+    } catch (error) {
+      throw new Error(`board write failed: note: ${detail(error)}`, { cause: error });
     }
   }
 

@@ -10,6 +10,19 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-09
+
+### Changed
+
+- **Long posts move to note files:** a post over 2,000 chars is no longer truncated. Its full text is saved to `<swarmDir>/notes/<seq>.md`, and the board shows `@<mentions> read <path>` (or `(no addressee) read <path>`). Mentions anywhere in the full text wake their targets once, and a leading `[done]` is kept. Members are told to open a note only when it mentions them. Spawn briefs are unchanged.
+- **`swarm_wait` resumes from the read cursor:** `since` is now optional and defaults to the caller's read cursor, and an older `since` is raised to it, so `swarm_wait` never returns posts already read. Re-read with `read_board({ since })` or `read_board({ seqs })`.
+
+### Fixed
+
+- **Duplicate wakes (#136):** a mention a worker already read with `read_board` during its turn no longer starts an extra turn.
+- **Skipped mentions:** a `read_board` that skips posts (newest-first or by `seqs`) or a `swarm_wait` with a later `since` no longer moves the read cursor past an unread mention, so that mention is still delivered.
+- **Reset boards:** a saved read cursor above the board's head (after a corrupt board was reset) is capped on open, so new posts still wake members.
+
 ## [0.3.5] - 2026-12-08
 
 ### Changed

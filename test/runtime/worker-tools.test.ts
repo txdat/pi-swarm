@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -167,6 +168,12 @@ test("tools return compact text outputs for post_message, read_board, swarm_wait
     clamped,
     "parked (since=3, mentions_only=false) — since clamped from 99 to board head 3",
   );
+
+  // The cursor is at 3: an older since and an omitted since both park after it.
+  const floored = await callTool(harness, "w1", "swarm_wait", { since: 1 });
+  assert.equal(floored, "parked (since=3, mentions_only=true)");
+  const resumed = await callTool(harness, "w1", "swarm_wait", {});
+  assert.equal(resumed, "parked (since=3, mentions_only=true)");
 
   const modelsText = await callTool(harness, "coordinator", "swarm", { action: "models" });
   assert.match(modelsText, /^current: faux\/faux-1\nfaux\/faux-1\nfaux\/faux-2$/);
@@ -337,7 +344,7 @@ test("status table keeps compact 2-space format and includes spawner/depth linea
   assert.match(lines[4], /^h1 {2}waiting {2}worker-alpha\(d2\) {2}faux\/faux-1 {2}inherit:/);
 });
 
-test("swarm_wait formats omission notice and post_message enforces length cap", async (t) => {
+test("swarm_wait formats omission notice and post_message moves an over-limit post to a note", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
   for (let seq = 1; seq <= 30; seq += 1) {
@@ -357,7 +364,11 @@ test("swarm_wait formats omission notice and post_message enforces length cap", 
   const longOut = await callTool(harness, "coordinator", "post_message", {
     text: "x".repeat(2500),
   });
-  assert.match(longOut, /^#31\nwarn: post truncated from 2500 to 2000 chars$/);
+  assert.equal(longOut, "#31");
+  assert.equal(
+    harness.board.post(31)?.text,
+    `(no addressee) read ${path.join(harness.swarmDir, "notes", "31.md")}`,
+  );
 });
 
 test("worker session options pin tools when workerExtensions is none and pass thinkingLevel", async (t) => {

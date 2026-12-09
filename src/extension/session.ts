@@ -443,18 +443,18 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       return deps.board.readPosts({ ...input, member: caller });
     },
 
-    wait(caller: string, since: number, mentionsOnly?: boolean) {
+    wait(caller: string, since: number | undefined, mentionsOnly?: boolean) {
       const result = deps.board.wait({
         member: caller,
-        since,
+        ...(since === undefined ? {} : { since }),
         ...(mentionsOnly === undefined ? {} : { mentionsOnly }),
       });
       if (result.status === "unread") {
         const lastSeq = result.posts.at(-1)?.seq ?? 0;
         if (lastSeq > 0) deps.board.advanceReadSeq(caller, lastSeq);
-      } else {
-        const seen = Math.min(since, deps.board.head());
-        if (seen > 0) deps.board.advanceReadSeq(caller, seen);
+      } else if (result.since > 0) {
+        // A `since` past the cursor skips posts unread; a skipped mention must stay deliverable.
+        deps.board.advanceReadUntilMention(caller, result.since);
       }
       // Parking, or asking for mentions only, is the member choosing what wakes it from here.
       if (mentionsOnly !== false || result.status === "parked") {
@@ -625,15 +625,17 @@ export class SwarmSession {
       endCoordinatorCatchUp: options.endCoordinatorCatchUp,
     });
 
+    // A cursor above head (a board reset after corruption) would drop every new post as read.
+    const head = board.head();
     for (const member of roster.members()) {
-      const readSeq = member.readSeq ?? 0;
+      const readSeq = Math.min(member.readSeq ?? 0, head);
       if (readSeq > 0) board.advanceReadSeq(member.name, readSeq);
     }
 
     for (const member of roster.members()) {
       if (member.status === "killed" || member.state === "spawning") continue;
       const hasReadSeq = member.readSeq !== undefined;
-      const readSeq = member.readSeq ?? 0;
+      const readSeq = Math.min(member.readSeq ?? 0, head);
       const since =
         member.parkedOn !== null
           ? Math.max(member.parkedOn, readSeq)

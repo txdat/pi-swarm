@@ -125,6 +125,8 @@ interface LiveWorker {
   session: AgentSession;
   unsubscribe: () => void;
   pending: BoardPost[];
+  /** Spawn-window seqs below the brief: accepting the brief moves the cursor past them unread. */
+  heldBelowCursor: Set<number>;
   omitted: number;
   /** The current turns were started by an anything-mode park. */
   watching: boolean;
@@ -369,6 +371,7 @@ export class WorkerRuntime {
       session,
       unsubscribe: () => undefined,
       pending: [],
+      heldBelowCursor: new Set(),
       omitted: 0,
       watching: false,
       failure: null,
@@ -429,7 +432,7 @@ export class WorkerRuntime {
       const receipt = await this.#board.postMessage({
         member: input.caller,
         text: `@${input.name} ${briefText}`,
-        truncate: false,
+        offload: false,
       });
       releaseTurn();
 
@@ -451,6 +454,9 @@ export class WorkerRuntime {
       this.#board.unregisterWait(input.name);
       if (window.status === "unread") {
         const earlier = window.posts.filter((post) => post.seq !== receipt.seq);
+        for (const post of earlier) {
+          if (post.seq < receipt.seq) live.heldBelowCursor.add(post.seq);
+        }
         if (earlier.length > 0) live.pending.push(...earlier);
         if (window.omitted !== undefined && window.omitted > 0) {
           live.omitted += window.omitted;
@@ -814,6 +820,8 @@ export class WorkerRuntime {
       await this.#failWorker(name, failure);
       return;
     }
+    // Prune first, so catch-up decides whether to keep watching from unread posts only.
+    this.#dropRead(name, live);
     if (live.watching) this.#catchUp(name, live);
     if (live.pending.length > 0) {
       // Let Pi's _emitAgentSettled finish setting _isEmittingAgentSettled = false before prompt().
@@ -839,6 +847,18 @@ export class WorkerRuntime {
     // Everything unread is queued again, including what an earlier delivery cap left out.
     live.omitted = 0;
     live.watching = live.pending.length > 0;
+  }
+
+  /** Drops queued posts the member already read, e.g. with `read_board` during its turn. */
+  #dropRead(name: string, live: LiveWorker): void {
+    const { readSeq } = this.#board.counters(name);
+    live.pending = live.pending.filter(
+      (post) => post.seq > readSeq || live.heldBelowCursor.has(post.seq),
+    );
+    if (live.pending.length === 0) {
+      live.omitted = 0;
+      live.heldBelowCursor.clear();
+    }
   }
 
   #autoPark(name: string): void {
@@ -925,7 +945,16 @@ export class WorkerRuntime {
     if (live === undefined || live.disposed) return;
     if (live.failing || live.dispatching || live.session.isStreaming) return;
     if (live.pending.length === 0) return;
+    this.#dropRead(name, live);
+    if (live.pending.length === 0) {
+      // Every queued post was read during the turn, so no turn starts and the member parks again.
+      live.watching = false;
+      this.#roster.setLiveState(name, "waiting");
+      this.#autoPark(name);
+      return;
+    }
     const posts = live.pending.splice(0, live.pending.length);
+    live.heldBelowCursor.clear();
     const omitted = live.omitted;
     live.omitted = 0;
     const wake = formatWake(posts, omitted);
@@ -1091,6 +1120,7 @@ export class WorkerRuntime {
           session,
           unsubscribe: () => undefined,
           pending: [],
+          heldBelowCursor: new Set(),
           omitted: 0,
           watching: false,
           failure: null,

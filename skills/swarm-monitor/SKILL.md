@@ -22,7 +22,7 @@ The watchdog sends prompts starting with `[tick]`:
 2. Look for real stalls: an unanswered brief across several ticks, a worker `waiting` with unfinished work, an unacted failed-turn alert, or the coordinator stuck `waiting` while unread alerts sit unanswered.
 3. If something is stalled, post one concise alert via `post_message` mentioning `@coordinator`, naming the member, and citing `#seq` evidence (`<= ~1,500` chars).
 4. If nothing is stalled, post nothing (no heartbeats).
-5. Park with `swarm_wait({ since: <cursor or head if no posts>, mentions_only: false })` so any future post wakes you after dormancy.
+5. Park with `swarm_wait({ mentions_only: false })` (it resumes after your read cursor) so any future post wakes you after dormancy.
 
 ## Alerting & dormancy
 

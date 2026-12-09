@@ -256,3 +256,67 @@ test("one wake carries every matching post since the park point and counts the o
     { seqs: Array.from({ length: 25 }, (_, index) => index + 9), omitted: 5 },
   ]);
 });
+
+test("wait never re-delivers posts the member already read, even with an older explicit since", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  await store.postMessage({ member: "coordinator", text: "@bob one" });
+  await store.postMessage({ member: "coordinator", text: "@bob two" });
+
+  assert.deepEqual(postSeqs(store.readPosts({ member: "bob", since: 0 })), [1, 2]);
+  assert.deepEqual(store.wait({ member: "bob", since: 1 }), {
+    status: "parked",
+    since: 2,
+    mentionsOnly: true,
+  });
+  store.unregisterWait("bob");
+
+  // read_board still re-reads on purpose.
+  assert.deepEqual(postSeqs(store.readPosts({ member: "bob", since: 1 })), [2]);
+});
+
+test("wait without since resumes after the read cursor", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  await store.postMessage({ member: "coordinator", text: "@bob one" });
+  store.advanceReadSeq("bob", 1);
+  await store.postMessage({ member: "coordinator", text: "@bob two" });
+
+  const result = store.wait({ member: "bob" });
+  assert.equal(result.status, "unread");
+  assert.deepEqual(result.status === "unread" ? postSeqs(result) : [], [2]);
+
+  store.advanceReadSeq("bob", 2);
+  assert.deepEqual(store.wait({ member: "bob" }), {
+    status: "parked",
+    since: 2,
+    mentionsOnly: true,
+  });
+});
+
+test("a tail or seqs read never moves the cursor past an unread mention, so swarm_wait still returns it", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  for (let seq = 1; seq <= 30; seq += 1) {
+    await store.postMessage({ member: "coordinator", text: seq === 5 ? "@bob do X" : `n${seq}` });
+  }
+
+  // The newest 20 posts (#11-#30) skip #5, so the cursor stops before it.
+  assert.equal(store.readPosts({ member: "bob" }).cursor, 30);
+  assert.equal(store.counters("bob").readSeq, 4);
+  store.readPosts({ member: "bob", seqs: [30] });
+  assert.equal(store.counters("bob").readSeq, 4);
+
+  const unread = store.wait({ member: "bob", since: 0 });
+  assert.equal(unread.status, "unread");
+  assert.deepEqual(unread.status === "unread" ? postSeqs(unread) : [], [5]);
+
+  // Once #5 is returned, the cursor moves past it, and a contiguous read moves it to the end.
+  store.readPosts({ member: "bob", seqs: [5] });
+  assert.equal(store.counters("bob").readSeq, 5);
+  store.readPosts({ member: "bob", since: 5 });
+  assert.equal(store.counters("bob").readSeq, 30);
+});

@@ -70,7 +70,7 @@ export interface SwarmActionHandler {
     caller: string,
     input: Omit<ReadBoardInput, "member">,
   ): { kind: "posts"; head: number; cursor: number | null; posts: BoardPost[]; notice?: string };
-  wait(caller: string, since: number, mentionsOnly?: boolean): WaitResult;
+  wait(caller: string, since: number | undefined, mentionsOnly?: boolean): WaitResult;
 }
 
 export interface WorkerToolBinding {
@@ -112,7 +112,7 @@ const readParameters = Type.Object({
 });
 
 const waitParameters = Type.Object({
-  since: Type.Number(),
+  since: Type.Optional(Type.Number()),
   mentions_only: Type.Optional(Type.Boolean()),
 });
 
@@ -276,7 +276,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "post_message",
     label: "Post Message",
     description:
-      "Post to the shared board as caller (max 2000 chars); @name, @<prefix>, or @all wakes matching members.",
+      "Post to the shared board as caller; text over 2000 chars is saved to a note and the board shows `@<names> read <path>`. @name, @<prefix>, or @all wakes matching members.",
     parameters: postParameters,
     execute: async (_toolCallId, params) =>
       textResult(formatPost(await actions.post(caller, params.text))),
@@ -306,7 +306,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm_wait",
     label: "Swarm Wait",
     description:
-      "Park on posts after `since` (`mentions_only` default true). Returns unread posts or parked status immediately; once parked, end your turn to wait (never `sleep`).",
+      "Park on posts after your read cursor, or after `since` if it is later (`mentions_only` default true); never returns posts you already read (re-read with `read_board`). Returns unread posts or parked status immediately; once parked, end your turn to wait (never `sleep`).",
     parameters: waitParameters,
     execute: async (_toolCallId, params) =>
       textResult(formatWait(actions.wait(caller, params.since, params.mentions_only))),

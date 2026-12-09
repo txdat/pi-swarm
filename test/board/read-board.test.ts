@@ -309,7 +309,7 @@ test("reads cap the post count and clamp every rendered body", async (t) => {
   assert.ok(exact.posts.length <= MAX_READ_POSTS);
   assert.ok(exact.notice !== undefined);
 
-  await store.postMessage({ member: "coordinator", text: "x".repeat(200_000), truncate: false });
+  await store.postMessage({ member: "coordinator", text: "x".repeat(200_000), offload: false });
   const [brief] = store.readPosts({ member: "coordinator", seqs: [151] }).posts;
   assert.ok(brief !== undefined);
   assert.ok(formatPostLine(brief).length < 2_100);
