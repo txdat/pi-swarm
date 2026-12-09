@@ -634,17 +634,24 @@ export class TranscriptView implements Component {
     this.#pendingRead = this.#reader.read(source.sessionFile(name)).then((result) => {
       if (this.#disposed || token !== this.#readToken) return;
       this.#cwd = this.#workspace();
-      this.#body = this.#newBody();
-      this.#body.setExpanded(this.#expanded);
-      if (result.kind === "empty") {
-        this.#reason = result.reason;
-      } else {
-        this.#reason = undefined;
-        this.#body.load({
-          messages: result.messages,
-          streaming: undefined,
-          pendingToolCalls: new Set(),
-        });
+      try {
+        const body = this.#newBody();
+        body.setExpanded(this.#expanded);
+        if (result.kind === "empty") {
+          this.#reason = result.reason;
+        } else {
+          // A parseable file can still hold entries Pi's components cannot draw.
+          body.load({
+            messages: result.messages,
+            streaming: undefined,
+            pendingToolCalls: new Set(),
+          });
+          this.#reason = undefined;
+        }
+        this.#body = body;
+      } catch (error) {
+        this.#body = this.#newBody();
+        this.#reason = `no transcript (could not read session file: ${error instanceof Error ? error.message : String(error)})`;
       }
       this.#options.tui.requestRender();
     });

@@ -155,10 +155,6 @@ const started = () => {
   return { promise, resolve };
 };
 
-/**
- * In-process Pi SDK worker runtime: manages spawning, turn dispatch, auto-parking, revival,
- * error recovery, model switching, killing, and shutdown. Ephemeral turn state stays in memory.
- */
 export type TranscriptMessage = AgentSession["messages"][number];
 export type SessionListener = Parameters<AgentSession["subscribe"]>[0];
 export type Unsubscribe = ReturnType<AgentSession["subscribe"]>;
@@ -171,6 +167,10 @@ export interface LiveTranscript {
   pendingToolCalls: ReadonlySet<string>;
 }
 
+/**
+ * In-process Pi SDK worker runtime: manages spawning, turn dispatch, auto-parking, revival,
+ * error recovery, model switching, killing, and shutdown. Ephemeral turn state stays in memory.
+ */
 export class WorkerRuntime {
   readonly #options: WorkerRuntimeOptions;
   readonly #roster: RosterStore;

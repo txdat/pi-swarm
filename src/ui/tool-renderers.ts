@@ -172,12 +172,14 @@ const readRenderers = {
     const raw = str(args.file_path) || str(args.path);
     const lang = raw === "" ? undefined : getLanguageFromPath(raw);
     const trimmed = trimTrailingEmpty(output.split("\n")).join("\n");
-    const lines = lang === undefined ? trimmed.split("\n") : highlightCode(trimmed, lang);
-    const limit = options.expanded ? lines.length : READ_COLLAPSED_LINES;
-    const shown = lines
-      .slice(0, limit)
-      .map((line) => (lang === undefined ? theme.fg("toolOutput", line) : line));
-    const remaining = lines.length - limit;
+    const all = trimmed.split("\n");
+    const limit = options.expanded ? all.length : READ_COLLAPSED_LINES;
+    // Highlighting is a left-to-right pass, so a whole-line prefix colours exactly as it would in the
+    // whole text; a collapsed row never pays for the lines it hides.
+    const source = all.length > limit ? all.slice(0, limit).join("\n") : trimmed;
+    const lines = lang === undefined ? source.split("\n") : highlightCode(source, lang);
+    const shown = lines.map((line) => (lang === undefined ? theme.fg("toolOutput", line) : line));
+    const remaining = all.length - limit;
     let body = shown.join("\n");
     if (remaining > 0) {
       body += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
