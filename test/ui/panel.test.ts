@@ -620,3 +620,45 @@ test("subscriptions exist only while a transcript is open", async () => {
   assert.equal(transcripts.active(), 0);
   assert.equal(transcripts.observeCalls(), 2);
 });
+
+test("a parseable session file with malformed entries shows a could-not-read reason instead of throwing", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const header = {
+    type: "session",
+    version: 3,
+    id: "s",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    cwd: base,
+  };
+  const entry = (id: string, parentId: string | null, message: unknown) => ({
+    type: "message",
+    id,
+    parentId,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    message,
+  });
+  const bad: [string, unknown][] = [
+    ["assistant", { role: "assistant", content: "oops", timestamp: 1 }],
+    ["custom", { role: "custom", customType: "x", display: true, timestamp: 1 }],
+  ];
+  for (const [label, message] of bad) {
+    const file = path.join(base, `${label}.jsonl`);
+    const lines = [header, entry("a1", null, message)].map((line) => JSON.stringify(line));
+    await writeFile(file, `${lines.join("\n")}\n`);
+    const transcripts = fakeTranscripts([
+      transcriptMember("coordinator"),
+      transcriptMember("w1", { state: "stopped", sessionFile: file }),
+    ]);
+    const { panel } = openPanel(fakeSource({ members: [], transcripts }), 24);
+    await panel.refresh();
+    panel.handleInput(ENTER);
+    await panel.settled();
+    const rows = rendered(panel);
+    assert.ok(
+      rows.some((line) => line.trim().startsWith("no transcript (could not read session file: ")),
+      `${label}: ${rows.join("\n")}`,
+    );
+    panel.dispose();
+  }
+});

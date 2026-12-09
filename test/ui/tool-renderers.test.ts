@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { mock } from "node:test";
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -292,4 +292,28 @@ test("the read row keeps an outside path, an offset-only range, an error as erro
 
   const partial = swarmRow("read", { path: "/w/c.ts" }, text("x"), { partial: true });
   assert.deepEqual(nonBlank(partial), ["read c.ts"]);
+});
+
+test("a collapsed read row highlights only the lines it shows, and an expanded one every line", () => {
+  const big = Array.from({ length: 300 }, (_, index) => `const l${index} = ${index};`);
+  const output = big.join("\n");
+  const args = { path: "/w/src/a.ts" };
+  const active = (globalThis as Record<symbol, { fg: (...a: unknown[]) => string }>)[
+    Symbol.for("@earendil-works/pi-coding-agent:theme")
+  ];
+  assert.ok(active, "the global theme is initialised");
+  const fg = mock.method(active, "fg");
+  const collapsed = swarmRow("read", args, text(output));
+  const collapsedCalls = fg.mock.callCount();
+  fg.mock.resetCalls();
+  const expanded = swarmRow("read", args, text(output), { expanded: true });
+  const expandedCalls = fg.mock.callCount();
+  fg.mock.restore();
+  assert.ok(strip(collapsed).join("\n").includes("(290 more lines,"));
+  assert.ok(expandedCalls > 0);
+  assert.ok(
+    collapsedCalls * 10 < expandedCalls,
+    `collapsed used ${collapsedCalls} theme calls, expanded ${expandedCalls}`,
+  );
+  assert.ok(nonBlank(expanded).includes(big[299]));
 });
