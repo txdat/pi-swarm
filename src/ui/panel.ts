@@ -18,6 +18,7 @@ import {
   type SwarmSnapshot,
 } from "./overview.ts";
 import type { PlanView } from "./plan.ts";
+import type { TranscriptKeybindings, TranscriptSettings } from "./transcript.ts";
 
 export interface SwarmPanelOptions {
   compact: boolean;
@@ -27,6 +28,8 @@ export interface SwarmPanelOptions {
   hyperlinks?: boolean;
   paint?: Paint;
   fill?: boolean;
+  keybindings?: TranscriptKeybindings;
+  settings?: TranscriptSettings;
 }
 
 const clip = (line: string, width: number): string =>
@@ -73,6 +76,11 @@ export class SwarmPanel implements Component {
         this.#schedule();
       }
     });
+  }
+
+  /** Resolves once the open transcript's pending file read has landed. */
+  settled(): Promise<void> {
+    throw new Error("not implemented");
   }
 
   async refresh(): Promise<void> {

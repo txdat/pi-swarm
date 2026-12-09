@@ -7,8 +7,21 @@ import { type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
 import type { SwarmPanelSource } from "../../src/ui/overview.ts";
+import { PLAIN } from "../../src/ui/overview.ts";
 import { SwarmPanel } from "../../src/ui/panel.ts";
 import { type PlanView, readPlan } from "../../src/ui/plan.ts";
+import {
+  ensureTheme,
+  expandKeys,
+  type FakeTranscripts,
+  fakeTranscripts,
+  fakeTui,
+  settingsDefaults,
+  snapshot,
+  strip,
+  member as transcriptMember,
+  user,
+} from "./transcript-fixture.ts";
 
 const deferredTui = (): {
   tui: Pick<TUI, "requestRender">;
@@ -76,6 +89,7 @@ const fakeSource = (options: {
   members: readonly RosterMember[];
   planFile?: string;
   plan?: PlanView | null;
+  transcripts?: FakeTranscripts;
 }): FakeSource => {
   let posts: readonly BoardPost[] = [post(7, "hello")];
   let plan: PlanView | null = options.plan ?? {
@@ -87,7 +101,7 @@ const fakeSource = (options: {
   const listeners = new Set<() => void>();
   const source: SwarmPanelSource = {
     title: () => "Demo",
-    members: () => options.members,
+    members: () => options.transcripts?.source.members() ?? options.members,
     posts: (limit: number) => posts.slice(-limit),
     plan: async (): Promise<PlanView | null> => {
       planCalls += 1;
@@ -101,6 +115,9 @@ const fakeSource = (options: {
       };
     },
     baseDir: "/work",
+    transcript: (name) => options.transcripts?.source.transcript(name),
+    observe: (name, listener) => options.transcripts?.source.observe(name, listener),
+    sessionFile: (name) => options.transcripts?.source.sessionFile(name),
   };
   return {
     source,
@@ -346,4 +363,260 @@ test("CSI-u / Kitty r key triggers panel refresh", async () => {
   assert.equal(fake.planCalls(), 3);
 
   panel.dispose();
+});
+
+const DOWN = "\x1b[B";
+const UP = "\x1b[A";
+const PAGE_UP = "\x1b[5~";
+const ENTER = "\r";
+const ESC = "\x1b";
+const OVERVIEW_KEYBAR = "↑↓ select · enter transcript · r refresh · esc close";
+
+const selectedRow = (lines: readonly string[]): string | undefined => {
+  const marked = lines.filter((line) => line.startsWith("▸ "));
+  assert.ok(marked.length <= 1, `more than one selected row: ${marked.join(" | ")}`);
+  return marked[0]?.match(/^▸ \S+ (\S+)/)?.[1];
+};
+
+const openPanel = (
+  fake: FakeSource,
+  rows: number,
+  extra: Partial<ConstructorParameters<typeof SwarmPanel>[1]> = {},
+) => {
+  ensureTheme();
+  const tui = fakeTui(rows);
+  const panel = new SwarmPanel(fake.source, {
+    compact: false,
+    tui,
+    paint: PLAIN,
+    keybindings: expandKeys,
+    settings: settingsDefaults,
+    ...extra,
+  });
+  return { panel, tui };
+};
+
+const rendered = (panel: SwarmPanel, width = 100): string[] => strip(panel.render(width));
+
+test("selection follows draw order across outcome groups, skips the coordinator and spawning members, and subscribes to nothing", async () => {
+  const transcripts = fakeTranscripts([
+    transcriptMember("coordinator"),
+    transcriptMember("w1"),
+    transcriptMember("w2", { state: "spawning" }),
+    transcriptMember("w3", { state: "working" }),
+    transcriptMember("w4", { state: "stopped" }),
+  ]);
+  const fake = fakeSource({
+    members: [],
+    transcripts,
+    plan: {
+      goal: null,
+      threads: [
+        { title: "B", goal: "", tasks: ["w3", "w2"] },
+        { title: "A", goal: "", tasks: ["w4"] },
+      ],
+      tasks: {},
+    } as unknown as PlanView,
+  });
+  const { panel } = openPanel(fake, 40);
+  await panel.refresh();
+
+  const seen: (string | undefined)[] = [];
+  const check = (): void => {
+    const lines = rendered(panel);
+    seen.push(selectedRow(lines));
+    assert.equal(lines.at(-1), OVERVIEW_KEYBAR);
+    for (const name of ["coordinator", "w2"]) {
+      const row = lines.find((line) => line.includes(` ${name} `));
+      assert.ok(row?.startsWith("  "), `${name} row: ${row}`);
+    }
+  };
+  check();
+  for (const key of [DOWN, DOWN, DOWN, UP]) {
+    panel.handleInput(key);
+    check();
+  }
+  assert.deepEqual(seen, ["w3", "w4", "w1", "w1", "w4"]);
+  assert.equal(transcripts.transcriptCalls(), 0);
+  assert.equal(transcripts.observeCalls(), 0);
+  panel.dispose();
+});
+
+test("a flat roster scrolls the selection into view, PgUp leaves it off-screen, and the next down brings it back", async () => {
+  const names = Array.from({ length: 30 }, (_, index) => `w${index + 1}`);
+  const fake = fakeSource({
+    members: [transcriptMember("coordinator"), ...names.map((n) => transcriptMember(n))],
+  });
+  const { panel } = openPanel(fake, 10);
+  await panel.refresh();
+  for (let step = 0; step < 12; step += 1) panel.handleInput(DOWN);
+  const atW13 = rendered(panel);
+  assert.equal(selectedRow(atW13), "w13");
+  assert.ok(atW13.some((line) => line.includes(" w13 ")));
+
+  panel.handleInput(PAGE_UP);
+  panel.handleInput(PAGE_UP);
+  const paged = rendered(panel);
+  assert.notDeepEqual(paged, atW13);
+  assert.ok(!paged.some((line) => line.includes(" w13 ")));
+  assert.ok(!paged.some((line) => line.startsWith("▸ ")));
+
+  panel.handleInput(DOWN);
+  const back = rendered(panel);
+  assert.equal(selectedRow(back), "w14");
+  assert.ok(back.some((line) => line.includes(" w14 ")));
+  panel.dispose();
+});
+
+test("a selected member that becomes unselectable hands the selection to the first selectable row", async () => {
+  const transcripts = fakeTranscripts([
+    transcriptMember("coordinator"),
+    transcriptMember("w1"),
+    transcriptMember("w2"),
+    transcriptMember("w3"),
+  ]);
+  const fake = fakeSource({ members: [], transcripts });
+  const { panel, tui } = openPanel(fake, 40);
+  await panel.refresh();
+  panel.handleInput(DOWN);
+  panel.handleInput(DOWN);
+  assert.equal(selectedRow(rendered(panel)), "w3");
+
+  transcripts.setMember(transcriptMember("w3", { state: "spawning" }));
+  const refreshed = tui.next();
+  fake.notify();
+  await refreshed;
+  const lines = rendered(panel);
+  assert.equal(selectedRow(lines), "w1");
+  assert.ok(lines.find((line) => line.includes(" w3 "))?.startsWith("  "));
+  panel.dispose();
+});
+
+test("Enter opens the selected member's transcript, Esc returns to the overview, and a second Esc closes", async () => {
+  const transcripts = fakeTranscripts([
+    transcriptMember("coordinator"),
+    transcriptMember("w1"),
+    transcriptMember("w2"),
+  ]);
+  transcripts.setLive("w1", snapshot("s1", [user("hello w1")]));
+  transcripts.setLive("w2", snapshot("s2", [user("hello w2")]));
+  const fake = fakeSource({ members: [], transcripts });
+  const done: unknown[] = [];
+  const { panel } = openPanel(fake, 24, { done: (result) => done.push(result) });
+  await panel.refresh();
+  panel.handleInput(DOWN);
+  panel.handleInput(ENTER);
+  const opened = rendered(panel);
+  assert.ok(opened[0].startsWith("w2 · "), opened[0]);
+  assert.ok(opened.some((line) => line.includes("hello w2")));
+  assert.ok(!opened.some((line) => line.includes("hello w1")));
+
+  panel.handleInput(ESC);
+  assert.equal(selectedRow(rendered(panel)), "w2");
+  assert.equal(done.length, 0);
+  panel.handleInput(ESC);
+  assert.deepEqual(done, [undefined]);
+  panel.dispose();
+});
+
+test("a stopped member with a missing, absent, or unreadable session file shows its reason under a from-file header", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const cases: [string | null, (line: string) => boolean][] = [
+    ["/nonexistent/s.jsonl", (line) => line === "no transcript (session file removed)"],
+    [null, (line) => line === "no transcript (no session file)"],
+    [base, (line) => line.startsWith("no transcript (could not read session file: ")],
+  ];
+  for (const [file, matches] of cases) {
+    const transcripts = fakeTranscripts([
+      transcriptMember("coordinator"),
+      transcriptMember("w1", { state: "stopped", sessionFile: file }),
+    ]);
+    const fake = fakeSource({ members: [], transcripts });
+    const { panel } = openPanel(fake, 24);
+    await panel.refresh();
+    panel.handleInput(ENTER);
+    await panel.settled();
+    const lines = rendered(panel);
+    assert.ok(lines[0].endsWith("from file"), lines[0]);
+    assert.ok(
+      lines.some((line) => matches(line.trim())),
+      lines.join("\n"),
+    );
+    panel.dispose();
+  }
+});
+
+test("killing the worker while its transcript is open switches to its file, and a revival re-attaches", async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-panel-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
+  const saved = SessionManager.create(base, base);
+  saved.appendMessage({ role: "user", content: "#1 coordinator: go", timestamp: Date.now() });
+  saved.appendMessage(fauxAssistantMessage("final words"));
+  const file = saved.getSessionFile();
+
+  const transcripts = fakeTranscripts([transcriptMember("coordinator"), transcriptMember("w1")]);
+  transcripts.setLive("w1", snapshot("s1", [user("#1 coordinator: go")]));
+  const fake = fakeSource({ members: [], transcripts });
+  const { panel } = openPanel(fake, 24);
+  await panel.refresh();
+  panel.handleInput(ENTER);
+  assert.ok(rendered(panel)[0].endsWith("live"));
+
+  transcripts.setLive("w1", undefined);
+  transcripts.setMember(transcriptMember("w1", { state: "killed", status: "killed" }));
+  transcripts.setFile("w1", file);
+  fake.notify();
+  await panel.settled();
+  const killed = rendered(panel);
+  assert.ok(killed[0].includes("killed") && killed[0].endsWith("from file"), killed[0]);
+  assert.ok(killed.some((line) => line.includes("final words")));
+  assert.equal(transcripts.unsubscribeCalls(), 1);
+  assert.equal(transcripts.active(), 0);
+
+  transcripts.setMember(transcriptMember("w1"));
+  transcripts.setLive(
+    "w1",
+    snapshot("s2", [
+      user("#1 coordinator: go"),
+      { ...(fauxAssistantMessage("final words") as object) } as never,
+      user("#9 coordinator: again"),
+    ]),
+  );
+  fake.notify();
+  const revived = rendered(panel);
+  assert.ok(revived[0].endsWith("live"), revived[0]);
+  assert.equal(transcripts.observeCalls(), 2);
+  assert.equal(transcripts.active(), 1);
+  assert.ok(revived.some((line) => line.includes("again")));
+
+  const back = fauxAssistantMessage("back");
+  transcripts.emit("w1", { type: "message_start", message: back });
+  transcripts.emit("w1", { type: "message_end", message: back });
+  assert.ok(rendered(panel).some((line) => line.includes("back")));
+  panel.dispose();
+  assert.equal(transcripts.active(), 0);
+});
+
+test("subscriptions exist only while a transcript is open", async () => {
+  const transcripts = fakeTranscripts([transcriptMember("coordinator"), transcriptMember("w1")]);
+  transcripts.setLive("w1", snapshot("s1", [user("hi")]));
+  const fake = fakeSource({ members: [], transcripts });
+  const { panel } = openPanel(fake, 24);
+  await panel.refresh();
+  rendered(panel);
+  panel.handleInput(DOWN);
+  panel.handleInput(UP);
+  assert.equal(transcripts.observeCalls(), 0);
+  panel.handleInput(ENTER);
+  assert.equal(transcripts.active(), 1);
+  panel.handleInput(ESC);
+  assert.equal(transcripts.active(), 0);
+  panel.handleInput(ENTER);
+  assert.equal(transcripts.active(), 1);
+  panel.dispose();
+  assert.equal(transcripts.active(), 0);
+  assert.equal(transcripts.observeCalls(), 2);
 });

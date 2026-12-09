@@ -336,6 +336,15 @@ export const createSwarmExtension = (
     planFile: path.join(bound.swarmDir, "plan.json"),
     watch: (listener) => bound.watch(listener),
     baseDir: cwd,
+    transcript: () => {
+      throw new Error("not implemented");
+    },
+    observe: () => {
+      throw new Error("not implemented");
+    },
+    sessionFile: () => {
+      throw new Error("not implemented");
+    },
   });
 
   const mountTui = (ctx: ExtensionContext, bound: SwarmSession): void => {

@@ -305,6 +305,7 @@ export async function createExtensionHarness(
       ) => {
         pi.shortcuts.set(name, options);
       },
+      getSettings: () => ({}),
       getActiveTools: () => [...pi.active],
       setActiveTools: (names: string[]) => setActive(pi, names),
       sendMessage: (message: Record<string, unknown>, sendOptions?: Record<string, unknown>) => {

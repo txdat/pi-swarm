@@ -3,8 +3,17 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { resetCapabilitiesCache, setCapabilities, type TUI } from "@earendil-works/pi-tui";
+import { PLAIN } from "../../src/ui/overview.ts";
 import type { SwarmPanel } from "../../src/ui/panel.ts";
+import { waitFor } from "../runtime/spawn-fixture.ts";
+import {
+  ensureTheme,
+  expandKeys,
+  strip,
+  fakeTui as transcriptTui,
+} from "../ui/transcript-fixture.ts";
 import {
   coordinator,
   createExtensionHarness,
@@ -34,7 +43,8 @@ const buildOverlay = async (
     keybindings: unknown,
     done: (result: undefined) => void,
   ) => SwarmPanel;
-  const panel = factory(fakeTui(), undefined, {}, done);
+  ensureTheme();
+  const panel = factory(transcriptTui(24), PLAIN, expandKeys, done);
   await panel.refresh();
   return panel;
 };
@@ -46,7 +56,7 @@ const sectionAfter = (lines: readonly string[], heading: string): string[] => {
   const start = lines.findIndex((line) => line.trim() === heading);
   if (start < 0) throw new Error(`no rendered heading ${JSON.stringify(heading)}`);
   const rest = lines.slice(start + 1);
-  const isMember = (line: string): boolean => line.startsWith("  ");
+  const isMember = (line: string): boolean => line.startsWith("  ") || line.startsWith("▸ ");
   const end = rest.findIndex((line) => line.trim() !== "" && !isMember(line));
   return end < 0 ? rest : rest.slice(0, end);
 };
@@ -501,4 +511,91 @@ test("alt+s opens the overlay only for an active swarm in the TUI", async (t) =>
   await instance.emit("session_shutdown", { reason: "quit" });
   await instance.shortcut("alt+s");
   assert.equal(instance.uiCalls.custom.length, 1);
+});
+
+const writeSession = (cwd: string, dir: string): string => {
+  const saved = SessionManager.create(cwd, dir);
+  saved.appendMessage({ role: "user", content: "#1 coordinator: draft it", timestamp: Date.now() });
+  saved.appendMessage(fauxAssistantMessage("drafted"));
+  const file = saved.getSessionFile();
+  if (file === undefined) throw new Error("the session was not persisted");
+  return file;
+};
+
+test("/swarm opens a stopped worker's transcript from its file, and headless mode opens none", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const file = writeSession(harness.repo, harness.base);
+  await writeRoster(harness.swarmDir, "Demo", [
+    coordinator({ model: harness.modelRef }),
+    member("w1", { state: "stopped", sessionFile: file }),
+  ]);
+  const instance = await harness.start({ mode: "tui" });
+  await instance.command("swarm");
+  await instance.command("swarm");
+
+  const panel = await buildOverlay(instance);
+  panel.handleInput("\r");
+  await panel.settled();
+  const lines = strip(panel.render(100));
+  assert.ok(lines[0].startsWith("w1 · "), lines[0]);
+  assert.ok(lines[0].endsWith("from file"), lines[0]);
+  assert.ok(lines.some((line) => line.includes("draft it")));
+  assert.ok(lines.some((line) => line.trim() === "wake"));
+  assert.ok(lines.some((line) => line.includes("drafted")));
+  panel.dispose();
+
+  const headless = await harness.start({ mode: "json" });
+  await headless.command("swarm");
+  await headless.command("swarm");
+  assert.deepEqual(headless.uiCalls.custom, []);
+});
+
+test("the real wiring streams a live worker and switches to its file when it is killed", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("standing by")]);
+  const instance = await harness.start({ mode: "tui" });
+  await instance.command("swarm");
+  await instance.call("swarm", { action: "add", name: "w1", brief: "go", model: harness.modelRef });
+  const session = () => harness.sessions.get("w1")?.at(-1);
+  await waitFor(
+    () => session(),
+    (value) => value !== undefined,
+    "the w1 session",
+  );
+  await session()?.waitForIdle();
+  await instance.command("swarm");
+
+  const panel = await buildOverlay(instance);
+  panel.handleInput("\r");
+  const first = strip(panel.render(100));
+  assert.ok(first[0].startsWith("w1 · ") && first[0].endsWith("live"), first[0]);
+  assert.ok(first.some((line) => line.includes("standing by")));
+
+  harness.respond([fauxAssistantMessage("pong")]);
+  await instance.call("post_message", { text: "@w1 ping" });
+  await waitFor(
+    () => harness.prompts.get("w1")?.length ?? 0,
+    (count) => count >= 2,
+    "the wake prompt",
+  );
+  await session()?.waitForIdle();
+  const second = strip(panel.render(100));
+  assert.equal(second.filter((line) => line.includes("pong")).length, 1);
+  assert.ok(second[0].endsWith("live"), second[0]);
+
+  await instance.call("swarm", { action: "kill", name: "w1" });
+  await panel.settled();
+  const third = strip(panel.render(100));
+  assert.ok(third[0].includes("killed") && third[0].endsWith("from file"), third[0]);
+  assert.ok(third.some((line) => line.includes("pong")));
+  panel.dispose();
+});
+
+test("the swarm-pane skill documents the transcript view", async () => {
+  const skill = await readFile(path.resolve("skills/swarm-pane/SKILL.md"), "utf8");
+  for (const needle of ["enter", "esc", "↑↓", "app.tools.expand", "never prompts"]) {
+    assert.ok(skill.includes(needle), `${needle} missing`);
+  }
 });

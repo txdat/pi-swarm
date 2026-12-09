@@ -159,6 +159,18 @@ const started = () => {
  * In-process Pi SDK worker runtime: manages spawning, turn dispatch, auto-parking, revival,
  * error recovery, model switching, killing, and shutdown. Ephemeral turn state stays in memory.
  */
+export type TranscriptMessage = AgentSession["messages"][number];
+export type SessionListener = Parameters<AgentSession["subscribe"]>[0];
+export type Unsubscribe = ReturnType<AgentSession["subscribe"]>;
+
+/** A read-only copy of a live worker's conversation: the entries are the session's own objects. */
+export interface LiveTranscript {
+  sessionId: string;
+  messages: TranscriptMessage[];
+  streaming: TranscriptMessage | undefined;
+  pendingToolCalls: ReadonlySet<string>;
+}
+
 export class WorkerRuntime {
   readonly #options: WorkerRuntimeOptions;
   readonly #roster: RosterStore;
@@ -202,6 +214,14 @@ export class WorkerRuntime {
 
   isLive(name: string): boolean {
     return this.#liveSession(name) !== undefined;
+  }
+
+  transcript(_name: string): LiveTranscript | undefined {
+    throw new Error("not implemented");
+  }
+
+  observe(_name: string, _listener: SessionListener): Unsubscribe | undefined {
+    throw new Error("not implemented");
   }
 
   reservedCount(): number {

@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { hyperlink } from "@earendil-works/pi-tui";
 import { type BoardPost, formatPostLine } from "../board/board-store.ts";
 import type { RosterMember, RosterState } from "../runtime/roster.ts";
+import type { LiveTranscript, SessionListener, Unsubscribe } from "../runtime/worker-runtime.ts";
 import type { PlanView } from "./plan.ts";
 
 export type Token = "accent" | "muted" | "dim" | "success" | "warning" | "error" | "text";
@@ -46,7 +47,19 @@ export interface SwarmPanelSource {
   planFile: string;
   watch?(listener: () => void): () => void;
   baseDir: string;
+  /** Read-only copy of a live worker's conversation; `undefined` unless the member is live. */
+  transcript(name: string): LiveTranscript | undefined;
+  /** Subscribes to a live worker's session events; `undefined` unless the member is live. */
+  observe(name: string, listener: SessionListener): Unsubscribe | undefined;
+  /** The member's saved session file, live or not. */
+  sessionFile(name: string): string | undefined;
 }
+
+/** What a transcript view reads from the swarm. */
+export type TranscriptSource = Pick<
+  SwarmPanelSource,
+  "members" | "baseDir" | "transcript" | "observe" | "sessionFile"
+>;
 
 export interface SwarmSnapshot {
   title: string | null;
