@@ -216,12 +216,41 @@ export class WorkerRuntime {
     return this.#liveSession(name) !== undefined;
   }
 
-  transcript(_name: string): LiveTranscript | undefined {
-    throw new Error("not implemented");
+  /**
+   * A read-only copy of a live worker's conversation, or `undefined` while the member is not live.
+   * The array and the set are fresh copies, so a caller cannot reorder or extend the session's
+   * history; the message objects inside are the session's own and must not be mutated. Pi 1.8
+   * prepends a runtime-only `system` message (tool-change sections) to `session.messages`; it is
+   * never part of the conversation a reader sees, so it is left out of the copy.
+   */
+  transcript(name: string): LiveTranscript | undefined {
+    const live = this.#liveSession(name);
+    if (live === undefined) return undefined;
+    const { session } = live;
+    return {
+      sessionId: session.sessionId,
+      messages: session.messages.filter((message) => message.role !== "system"),
+      streaming: session.state.streamingMessage,
+      pendingToolCalls: new Set(session.state.pendingToolCalls),
+    };
   }
 
-  observe(_name: string, _listener: SessionListener): Unsubscribe | undefined {
-    throw new Error("not implemented");
+  /**
+   * Subscribes a display listener to a live worker's session events, or returns `undefined` while the
+   * member is not live. It changes no member state, writes no roster and prompts nothing. A throwing
+   * listener is swallowed here: it must never break the session's emit or the runtime's own
+   * (drained) event handler registered on the same session.
+   */
+  observe(name: string, listener: SessionListener): Unsubscribe | undefined {
+    const live = this.#liveSession(name);
+    if (live === undefined) return undefined;
+    return live.session.subscribe((event) => {
+      try {
+        listener(event);
+      } catch {
+        // A display bug is not the worker's failure.
+      }
+    });
   }
 
   reservedCount(): number {
