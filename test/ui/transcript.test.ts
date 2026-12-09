@@ -439,8 +439,8 @@ const UP = "\x1b[A";
 const PAGE_DOWN = "\x1b[6~";
 
 const body = (view: TranscriptView): string[] => strip(view.render(80)).slice(1, -1);
-const firstText = (lines: readonly string[]): string =>
-  lines.map((line) => line.trim()).find((line) => line !== "") ?? "";
+/** The very first body line: an anchored toggle keeps this exact line at the top. */
+const topLine = (view: TranscriptView): string => body(view)[0]?.trim() ?? "";
 const lastText = (lines: readonly string[]): string =>
   [...lines]
     .reverse()
@@ -475,21 +475,20 @@ const openRows = (messages: ReturnType<typeof toggleMessages>, rows: number, fil
 
 test("the configured expand key toggles every row, ctrl+o does not, and the top component stays anchored", () => {
   const { view } = openRows(toggleMessages(), 12);
-  for (let step = 0; step < 200 && firstText(body(view)) !== "anchor"; step += 1)
-    view.handleInput(UP);
-  assert.equal(firstText(body(view)), "anchor");
+  for (let step = 0; step < 200 && topLine(view) !== "anchor"; step += 1) view.handleInput(UP);
+  assert.equal(topLine(view), "anchor");
 
   const before = strip(view.render(80));
   view.handleInput("\x0f");
   assert.deepEqual(strip(view.render(80)), before);
 
   view.handleInput("\x05");
-  assert.equal(firstText(body(view)), "anchor");
+  assert.equal(topLine(view), "anchor");
   const whole = render(view.components());
   assert.ok(whole.some((line) => line.trim() === "a") && whole.some((line) => line.trim() === "h"));
 
   view.handleInput("\x05");
-  assert.equal(firstText(body(view)), "anchor");
+  assert.equal(topLine(view), "anchor");
   const collapsed = render(view.components());
   assert.ok(!collapsed.some((line) => line.trim() === "a"));
   assert.ok(!collapsed.some((line) => line.trim() === "h"));
@@ -590,15 +589,25 @@ test("a pending edit row reads its preview from the worker's workspace, not the 
   const args = { path: "a.ts", edits: [{ oldText: "const a = 1;", newText: "const a = 2;" }] };
   fake.emit("w1", event("message_start", { message: assistant([]) }));
   fake.emit("w1", event("message_update", { message: assistant([call("edit", "e1", args)]) }));
-  const rendered = tui.next();
   fake.emit(
     "w1",
     event("message_end", {
       message: assistant([call("edit", "e1", args)], { stopReason: "toolUse" }),
     }),
   );
-  await rendered;
-  const lines = render(view.components());
+  // The preview diff is read asynchronously, so wait on render requests until it shows (bounded).
+  let lines = render(view.components());
+  for (
+    let attempt = 0;
+    attempt < 20 && !lines.some((line) => line.includes("+1 const a = 2;"));
+    attempt += 1
+  ) {
+    await Promise.race([
+      tui.next().catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, 100)),
+    ]);
+    lines = render(view.components());
+  }
   assert.ok(
     lines.some((line) => line.includes("-1 const a = 1;")),
     lines.join("\n"),
