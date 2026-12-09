@@ -653,6 +653,32 @@ test("a failed turn returns the worker to waiting, auto-parks, and notifies its 
   assert.match(post.text, /quota exhausted/);
 });
 
+test("a failure report over MAX_POST_CHARS keeps its full text in a note", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  const reason = `quota exhausted ${"z".repeat(2500)} tail-marker`;
+  harness.respond([
+    () => {
+      throw new Error(reason);
+    },
+  ]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+
+  const post = await waitFor(
+    () => lastPost(harness),
+    (candidate) => candidate.member === "w1",
+    "the failure notice",
+  );
+  const note = path.join(harness.swarmDir, "notes", `${post.seq}.md`);
+  assert.equal(post.text, `@coordinator read ${note}`);
+  assert.deepEqual(post.mentions, ["coordinator"]);
+  const full = await readFile(note, "utf8");
+  assert.match(full, /^@coordinator worker "w1" failed and is waiting: quota exhausted/);
+  assert.match(full, /tail-marker/);
+});
+
 test("a failed turn after its spawner was killed notifies the coordinator", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
@@ -1119,6 +1145,147 @@ test("each member of a batch is briefed exactly once", async (t) => {
   );
 });
 
+test("a mention the worker reads with read_board during its turn starts no second turn", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    async () => {
+      await harness.runtime.post("coordinator", "@w1 mid-turn note");
+      return fauxAssistantMessage([fauxToolCall("read_board", { since: 1 })]);
+    },
+    fauxAssistantMessage("read it, done"),
+  ]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 2);
+
+  assert.equal((harness.prompts.get("w1") ?? []).length, 1);
+
+  // An unread mention still starts exactly one turn.
+  harness.respond([fauxAssistantMessage("took it")]);
+  await harness.runtime.post("coordinator", "@w1 next");
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 3);
+  const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
+  assert.deepEqual(dispatched.slice(1), ["#3 coordinator: @w1 next"]);
+});
+
+test("a mid-turn mention the worker's read_board skipped is still delivered after the turn", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    async () => {
+      await harness.runtime.post("coordinator", "@w1 skipped request");
+      await harness.runtime.post("coordinator", "later note");
+      return fauxAssistantMessage([fauxToolCall("read_board", { seqs: [3] })]);
+    },
+    fauxAssistantMessage("brief done"),
+    fauxAssistantMessage("handled the request"),
+  ]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn !== null);
+
+  const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
+  assert.deepEqual(dispatched.slice(1), ["#2 coordinator: @w1 skipped request"]);
+});
+
+test("a swarm_wait whose since skips a mid-turn mention still gets it delivered after the turn", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    async () => {
+      await harness.runtime.post("coordinator", "@w1 skipped request");
+      await harness.runtime.post("coordinator", "later note");
+      return fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })]);
+    },
+    fauxAssistantMessage("brief done"),
+    fauxAssistantMessage("handled the request"),
+  ]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await waitFor(
+    () => (harness.prompts.get("w1") ?? []).length,
+    (count) => count >= 2,
+    "the skipped mention delivered",
+  );
+  await idle(harness, "w1");
+
+  const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
+  assert.deepEqual(dispatched.slice(1), ["#2 coordinator: @w1 skipped request"]);
+});
+
+test("a read mention in an anything-mode turn does not keep the worker watching", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
+    fauxAssistantMessage("parked for any post"),
+  ]);
+  await add(harness, { name: "w1", brief: "watch" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 1);
+
+  // Woken by an unmentioned post; a mention lands mid-turn and is read with read_board.
+  harness.respond([
+    async () => {
+      await harness.runtime.post("coordinator", "@w1 mid-turn");
+      return fauxAssistantMessage([fauxToolCall("read_board", { since: 2 })]);
+    },
+    fauxAssistantMessage("read it"),
+  ]);
+  await harness.runtime.post("coordinator", "plain");
+  await waitFor(
+    () => (harness.prompts.get("w1") ?? []).length,
+    (count) => count >= 2,
+    "the anything-mode wake",
+  );
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 3);
+
+  // A later mention starts one turn; an unmentioned post during it must not start another.
+  harness.respond([
+    async () => {
+      await harness.runtime.post("coordinator", "unrelated note");
+      return fauxAssistantMessage("took it");
+    },
+    fauxAssistantMessage("an extra turn"),
+  ]);
+  await harness.runtime.post("coordinator", "@w1 next");
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 5);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await idle(harness, "w1");
+
+  const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
+  assert.deepEqual(dispatched.slice(1), ["#2 coordinator: plain", "#4 coordinator: @w1 next"]);
+});
+
+test("a wake for a post an idle worker already read parks it again without a turn", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("brief done")]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 1);
+
+  await harness.runtime.post("coordinator", "plain");
+  harness.board.advanceReadSeq("w1", 2);
+  const read = harness.board.post(2);
+  assert.ok(read !== undefined);
+  await harness.runtime.wake("w1", [read]);
+  await idle(harness, "w1");
+
+  assert.equal((harness.prompts.get("w1") ?? []).length, 1);
+  assert.equal(harness.board.isParked("w1"), true);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+});
+
 test("a mention landing during roster.update after receipt.seq is caught in the spawn window", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
@@ -1143,6 +1310,35 @@ test("a mention landing during roster.update after receipt.seq is caught in the 
   assert.equal(dispatched.length, 2);
   assert.match(dispatched[0], /#1 coordinator: work$/);
   assert.equal(dispatched[1], "#2 coordinator: @w1 late window note");
+});
+
+test("a spawn-window mention above the brief that the brief turn reads starts no second turn", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  const originalUpdate = harness.roster.update.bind(harness.roster);
+  let intercepted = false;
+  harness.roster.update = async (name, patch) => {
+    const result = await originalUpdate(name, patch);
+    if (!intercepted && name === "w1" && patch.sessionFile !== undefined) {
+      intercepted = true;
+      await harness.runtime.post("coordinator", "@w1 late");
+    }
+    return result;
+  };
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("read_board", { since: 1 })]),
+    fauxAssistantMessage("read it"),
+    fauxAssistantMessage("an extra turn"),
+  ]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 2);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await idle(harness, "w1");
+
+  assert.equal((harness.prompts.get("w1") ?? []).length, 1);
 });
 
 test("killed worker name can be reused after cleanup and blocks while cleanupPending is true", async (t) => {

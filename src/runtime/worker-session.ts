@@ -34,6 +34,7 @@ const WORKER_SYSTEM_PROMPT = `<swarm_worker>
 Coordinate via post_message, read_board, swarm_wait, and swarm.
 When a turn settles without swarm_wait, you are automatically parked (mentions_only: true) until an @mention wakes you; omit trailing swarm_wait unless you want mentions_only: false.
 Wakes arrive as "#<seq> <member>: <text>"; pass since=<seq> to read_board if needed, and skip posts a wake already showed you.
+A post over 2,000 chars is stored as "@<names> read <path>": open that file only if it mentions you or your current task needs it.
 When finished, post a concise summary starting with "[done]" mentioning your spawner (<= ~1,500 chars; cite #seq and file paths instead of logs/diffs).
 Use @name only to wake members who must act now, never as a CC.
 In "share" or "branch" workspaces, commit changes before reporting done.

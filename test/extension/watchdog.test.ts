@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { BoardPost } from "../../src/board/board-store.ts";
+import { type BoardPost, MAX_POST_CHARS } from "../../src/board/board-store.ts";
 import { StallWatchdog, type WatchdogScheduler } from "../../src/extension/watchdog.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
+import { coordinator as boardCoordinator, createBoardFixture } from "../board/fixture.ts";
 import { coordinator, member } from "../runtime/fixture.ts";
 
 interface FakeHandle {
@@ -201,6 +202,21 @@ test("a leading coordinator [done] post without mentions makes the watchdog dorm
   assert.equal(harness.woken.length, 0);
   assert.deepEqual(await harness.watchdog.runTick(), { outcome: "skipped", woken: [] });
   assert.equal(harness.woken.length, 0);
+});
+
+test("a long coordinator [done] post moved to a note still makes the watchdog dormant", async (t) => {
+  const fx = await createBoardFixture({ members: [boardCoordinator()] });
+  t.after(fx.cleanup);
+  const committed: BoardPost[] = [];
+  const store = await fx.open({ onCommit: (entry) => committed.push(entry) });
+  await store.postMessage({ member: "coordinator", text: `[done] ${"r".repeat(MAX_POST_CHARS)}` });
+
+  const harness = createHarness([coordinator(), member("monitor", { state: "waiting" })]);
+  harness.watchdog.start();
+  harness.watchdog.observe(committed[0]);
+
+  assert.match(committed[0].text, /^\[done\] read /);
+  assert.equal(harness.watchdog.dormantReason(), "done");
 });
 
 test("a coordinator brief mentioning [done] or a [done] post with mentions does not trigger dormancy", async () => {
