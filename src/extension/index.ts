@@ -22,6 +22,7 @@ import type {
 import { renderStatus, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
 import { SwarmPanel } from "../ui/panel.ts";
 import { readPlan } from "../ui/plan.ts";
+import { transcriptSettings } from "../ui/transcript.ts";
 import { DEFAULT_SHUTDOWN_TIMEOUT_MS, SwarmSession } from "./session.ts";
 import type { WatchdogScheduler } from "./watchdog.ts";
 
@@ -336,15 +337,9 @@ export const createSwarmExtension = (
     planFile: path.join(bound.swarmDir, "plan.json"),
     watch: (listener) => bound.watch(listener),
     baseDir: cwd,
-    transcript: () => {
-      throw new Error("not implemented");
-    },
-    observe: () => {
-      throw new Error("not implemented");
-    },
-    sessionFile: () => {
-      throw new Error("not implemented");
-    },
+    transcript: (name) => bound.runtime.transcript(name),
+    observe: (name, listener) => bound.runtime.observe(name, listener),
+    sessionFile: (name) => bound.runtime.sessionFile(name),
   });
 
   const mountTui = (ctx: ExtensionContext, bound: SwarmSession): void => {
@@ -366,12 +361,14 @@ export const createSwarmExtension = (
   const openOverlay = async (ctx: ExtensionContext, bound: SwarmSession): Promise<void> => {
     const source = panelSource(bound, ctx.cwd);
     await ctx.ui.custom(
-      (tui, theme, _keybindings, done) => {
+      (tui, theme, keybindings, done) => {
         const panel = new SwarmPanel(source, {
           compact: false,
           fill: true,
           paint: theme,
           tui,
+          keybindings,
+          settings: transcriptSettings(pi.getSettings()),
           done,
           onStatus: (text) => ctx.ui.setStatus(STATUS_KEY, text),
           hyperlinks: getCapabilities().hyperlinks,

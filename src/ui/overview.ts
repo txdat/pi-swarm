@@ -72,7 +72,37 @@ export interface SwarmSnapshot {
 export interface RenderOptions {
   hyperlinks: boolean;
   paint?: Paint;
+  /** The member whose row carries the selection cursor. */
+  selected?: string;
 }
+
+/** A member row of the overview and the line it is drawn on. */
+export interface OverviewRow {
+  name: string;
+  line: number;
+}
+
+export interface OverviewLayout {
+  lines: string[];
+  /** Every member row in the order the overview draws them. */
+  rows: OverviewRow[];
+}
+
+/** The coordinator has no transcript of its own and a spawning member has no session yet. */
+export const isSelectable = (member: RosterMember): boolean =>
+  member.name !== "coordinator" && member.state !== "spawning";
+
+/** Names of the members `↑`/`↓` can land on, in the order the overview draws them. */
+export const selectableNames = (
+  layout: OverviewLayout,
+  members: readonly RosterMember[],
+): string[] =>
+  layout.rows
+    .map((row) => row.name)
+    .filter((name) => {
+      const found = members.find((member) => member.name === name);
+      return found !== undefined && isSelectable(found);
+    });
 
 export interface SnapshotState {
   plan?: PlanView | null;
@@ -135,13 +165,15 @@ const memberLine = (
   nameWidth: number,
   modelWidth: number,
   paint: Paint,
+  selected: boolean,
   summary?: string,
 ): string => {
   const mark = paint.fg(STATE_TOKEN[member.state], STATE_MARK[member.state]);
   const name = paint.bold(member.name.padEnd(nameWidth));
   const model = paint.fg("dim", fittedModel(member, modelWidth));
   const state = paint.fg("muted", member.state.padEnd(STATE_WIDTH));
-  const head = `  ${mark} ${name} ${model} ${state}`;
+  const cursor = selected ? `${paint.fg("accent", paint.bold("▸"))} ` : "  ";
+  const head = `${cursor}${mark} ${name} ${model} ${state}`;
   return summary === undefined ? head.trimEnd() : `${head}${summary}`;
 };
 
@@ -217,10 +249,10 @@ const outcomeGroups = (
   };
 };
 
-export const renderOverview = (
+export const layoutOverview = (
   snapshot: SwarmSnapshot,
   options: RenderOptions = { hyperlinks: false },
-): string[] => {
+): OverviewLayout => {
   const paint = options.paint ?? PLAIN;
   const lines: string[] = [
     `${paint.bold(`Swarm: ${snapshot.title ?? "untitled"}`)} ${paint.fg("dim", "·")} ${paint.fg(
@@ -228,6 +260,7 @@ export const renderOverview = (
       `${count(snapshot.members, "working")} working · ${count(snapshot.members, "waiting")} waiting`,
     )} ${paint.fg("dim", "·")} ${paint.fg("dim", `#${newestSeq(snapshot.posts)}`)}`,
   ];
+  const rows: OverviewRow[] = [];
   const plan = snapshot.plan;
   const goal = plan?.goal ?? null;
   if (goal !== null) {
@@ -237,27 +270,27 @@ export const renderOverview = (
 
   const nameWidth = nameColumn(snapshot.members);
   const modelWidth = modelColumn(snapshot.members);
+  const pushMember = (member: RosterMember, summary?: string): void => {
+    rows.push({ name: member.name, line: lines.length });
+    lines.push(
+      memberLine(member, nameWidth, modelWidth, paint, options.selected === member.name, summary),
+    );
+  };
   if (plan !== null && plan.threads.length > 0) {
     const { groups, unassigned } = outcomeGroups(snapshot.members, plan);
     for (const group of groups) {
       lines.push(
         `${paint.fg("muted", "Outcome:")} ${paint.bold(group.title)} ${paint.fg("dim", `— ${group.goal}`)}`,
       );
-      for (const member of group.members) {
-        lines.push(memberLine(member, nameWidth, modelWidth, paint, summaryOf(plan, member.name)));
-      }
+      for (const member of group.members) pushMember(member, summaryOf(plan, member.name));
     }
     if (unassigned.length > 0) {
       lines.push(paint.fg("muted", "Unassigned"));
-      for (const member of unassigned) {
-        lines.push(memberLine(member, nameWidth, modelWidth, paint, summaryOf(plan, member.name)));
-      }
+      for (const member of unassigned) pushMember(member, summaryOf(plan, member.name));
     }
   } else {
     lines.push(paint.fg("muted", "Roster"));
-    for (const member of snapshot.members) {
-      lines.push(memberLine(member, nameWidth, modelWidth, paint));
-    }
+    for (const member of snapshot.members) pushMember(member);
   }
 
   const feed = snapshot.posts.slice(-FEED_POSTS);
@@ -265,8 +298,13 @@ export const renderOverview = (
   for (const post of feed) {
     lines.push(...postLines(post, options, snapshot.baseDir, paint));
   }
-  return lines;
+  return { lines, rows };
 };
+
+export const renderOverview = (
+  snapshot: SwarmSnapshot,
+  options: RenderOptions = { hyperlinks: false },
+): string[] => layoutOverview(snapshot, options).lines;
 
 /** Cache key for `<swarmDir>/plan.json`: `<path>:<mtimeMs>:<size>` or `missing`. */
 export const fileKey = async (file: string): Promise<string> => {
