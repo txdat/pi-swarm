@@ -8,7 +8,7 @@ import type {
   UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { getCapabilities } from "@earendil-works/pi-tui";
+import { getCapabilities, setKeybindings } from "@earendil-works/pi-tui";
 import { type BoardPost, detail, formatWake } from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
@@ -362,6 +362,9 @@ export const createSwarmExtension = (
     const source = panelSource(bound, ctx.cwd);
     await ctx.ui.custom(
       (tui, theme, keybindings, done) => {
+        // The extension can resolve its own copy of pi-tui, whose global keybindings Pi never sets;
+        // Pi's tool renderers read their expand hint from there, so hand them the host's bindings.
+        setKeybindings(keybindings);
         const panel = new SwarmPanel(source, {
           compact: false,
           fill: true,
