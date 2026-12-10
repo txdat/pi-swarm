@@ -10,6 +10,12 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-10
+
+### Added
+
+- **Worker transcript in `/swarm` (#135):** `↑`/`↓` now select a worker in the overlay (a `▸` cursor; `PgUp`/`PgDn` still scroll) and `Enter` opens its whole conversation, drawn with Pi's own message and tool-row components. It streams live while the worker runs and shows the saved session file once the worker is stopped or killed, keeps the last 200 messages, and expands tool rows on the key bound to `app.tools.expand`. `Esc` goes back, and a second `Esc` closes the overlay. The view is read-only: it never prompts, aborts, or changes a worker.
+
 ### Changed
 
 - **Portable roster marks:** the overlay and widget state marks are now single-cell text glyphs (`◌` spawning, `●` working, `○` waiting, `■` stopped, `✗` killed) instead of emoji (`⚪`, `▶️`, `⏸️`, `🛑`, `❌`). Terminals that drop the emoji variation selector drew `▶️` as a narrow `▶`, which read as a selection pointer; a cell-backed glyph set can no longer be confused with one.

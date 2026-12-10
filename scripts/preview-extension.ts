@@ -7,12 +7,19 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  type AgentSessionEvent,
+  type ExtensionAPI,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import type { BoardPost } from "../src/board/board-store.ts";
 import type { RosterMember } from "../src/runtime/roster.ts";
+import type { LiveTranscript, TranscriptMessage } from "../src/runtime/worker-runtime.ts";
 import type { SwarmPanelSource } from "../src/ui/overview.ts";
 import { SwarmPanel } from "../src/ui/panel.ts";
 import type { PlanView } from "../src/ui/plan.ts";
+import { transcriptSettings } from "../src/ui/transcript.ts";
 
 const workdir = mkdtempSync(path.join(tmpdir(), "pi-swarm-preview-"));
 const baseDir = path.join(workdir, "repo");
@@ -88,6 +95,60 @@ const posts: BoardPost[] = [
 
 const listeners = new Set<() => void>();
 
+const userMessage = (text: string): TranscriptMessage => ({
+  role: "user",
+  content: text,
+  timestamp: Date.now(),
+});
+
+const toolResult = (id: string, output: string): TranscriptMessage => ({
+  role: "toolResult",
+  toolCallId: id,
+  toolName: "bash",
+  content: [{ type: "text", text: output }],
+  isError: false,
+  timestamp: Date.now(),
+});
+
+const history = (name: string): TranscriptMessage[] => [
+  userMessage(`You are "${name}" (spawner: coordinator, workspace: inherit ${baseDir}).\n#1 coordinator: start`),
+  fauxAssistantMessage(
+    [
+      fauxText("Looking at the repository first."),
+      fauxToolCall("bash", { command: "ls src" }, { id: `${name}-1` }),
+    ],
+    { stopReason: "toolUse" },
+  ),
+  toolResult(`${name}-1`, "board\nruntime\nui"),
+  fauxAssistantMessage("Found it. Waiting for the next mention."),
+];
+
+/** Live members stream: each tick adds a reply through the same events a real session emits. */
+const liveMessages = new Map<string, TranscriptMessage[]>();
+const observers = new Map<string, Set<(event: AgentSessionEvent) => void>>();
+for (const entry of members) {
+  if (entry.name === "coordinator" || entry.state === "stopped") continue;
+  liveMessages.set(entry.name, history(entry.name));
+}
+
+/** A stopped member's saved session, written once through Pi's own SessionManager. */
+const savedSession = (() => {
+  const saved = SessionManager.create(baseDir, workdir);
+  for (const message of history("scout")) saved.appendMessage(message as never);
+  return saved.getSessionFile();
+})();
+
+const transcript = (name: string): LiveTranscript | undefined => {
+  const messages = liveMessages.get(name);
+  if (messages === undefined) return undefined;
+  return {
+    sessionId: `preview-${name}`,
+    messages: [...messages],
+    streaming: undefined,
+    pendingToolCalls: new Set<string>(),
+  };
+};
+
 const source: SwarmPanelSource = {
   title: () => "parser-docs",
   members: () => members,
@@ -101,6 +162,18 @@ const source: SwarmPanelSource = {
     };
   },
   baseDir,
+  transcript,
+  liveSessionId: (name) => (liveMessages.has(name) ? `preview-${name}` : undefined),
+  observe: (name, listener) => {
+    if (!liveMessages.has(name)) return undefined;
+    const set = observers.get(name) ?? new Set();
+    observers.set(name, set);
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+    };
+  },
+  sessionFile: (name) => (name === "scout" ? savedSession : undefined),
 };
 
 export default function previewCommand(pi: ExtensionAPI): void {
@@ -120,17 +193,27 @@ export default function previewCommand(pi: ExtensionAPI): void {
           text: `preview tick #${seq}: the overlay refreshes on the board signal`,
           mentions: [],
         });
+        for (const [name, messages] of liveMessages) {
+          const reply = fauxAssistantMessage(`preview reply #${seq}`);
+          messages.push(reply);
+          for (const listener of observers.get(name) ?? []) {
+            listener({ type: "message_start", message: reply } as AgentSessionEvent);
+            listener({ type: "message_end", message: reply } as AgentSessionEvent);
+          }
+        }
         for (const listener of listeners) listener();
       }, 4_000);
       try {
         await ctx.ui.custom(
-          (tui, theme, _keybindings, done) =>
+          (tui, theme, keybindings, done) =>
             new SwarmPanel(source, {
               compact: false,
               fill: true,
               paint: theme,
               hyperlinks: true,
               tui,
+              keybindings,
+              settings: transcriptSettings(pi.getSettings()),
               done,
             }),
           {

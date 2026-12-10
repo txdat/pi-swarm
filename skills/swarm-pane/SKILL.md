@@ -55,6 +55,12 @@ The overlay renders one header line (`Swarm: <title> · <n> working · <n> waiti
 
 If `plan.json` is missing or malformed, or written in the previous `goal` string + `tasks` array form is malformed, the overlay falls back to a flat roster. Press `r` inside `/swarm` to force a fresh read of `plan.json`.
 
+## Reading a worker's transcript
+
+`↑↓` (up and down) move a highlighted `▸` row through the workers in the order the overview draws them (the coordinator and a worker that is still spawning are skipped); `PgUp`/`PgDn` still scroll the page without moving it. Press `enter` on a worker to read its whole conversation, drawn the way Pi's main chat draws it: your briefs and wakes with a `brief`/`wake`/`model switch`/`monitor tick` label, replies, and every tool call with its result. It streams live while the worker runs and shows the saved session file once the worker is stopped or killed (the header ends `live` or `from file`).
+
+In a transcript, `↑`/`↓` scroll a line and `PgUp`/`PgDn` a page; the view follows new output until you scroll up. The key bound to `app.tools.expand` (shown in the keybar, `ctrl+o` by default) expands or collapses every tool row. `esc` goes back to the overview and a second `esc` closes the overlay. The view is read-only: it never prompts, aborts, or changes a worker, and it shows the last 200 messages.
+
 ## `Screenshot:` lines
 
 Put a screenshot on its own line in a `post_message` call:

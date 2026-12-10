@@ -9,15 +9,22 @@ import {
 import {
   FEED_POSTS,
   fileKey,
+  layoutOverview,
   type Paint,
   PLAIN,
-  renderOverview,
   renderStatus,
   renderWidget,
   type SwarmPanelSource,
   type SwarmSnapshot,
+  selectableNames,
 } from "./overview.ts";
 import type { PlanView } from "./plan.ts";
+import {
+  type TranscriptKeybindings,
+  type TranscriptSettings,
+  TranscriptView,
+  transcriptSettings,
+} from "./transcript.ts";
 
 export interface SwarmPanelOptions {
   compact: boolean;
@@ -27,13 +34,16 @@ export interface SwarmPanelOptions {
   hyperlinks?: boolean;
   paint?: Paint;
   fill?: boolean;
+  keybindings?: TranscriptKeybindings;
+  settings?: TranscriptSettings;
 }
 
 const clip = (line: string, width: number): string =>
   width > 0 ? truncateToWidth(line, width) : line;
 
 const PAGE_FALLBACK = 10;
-const KEYBAR = "r refresh · PgUp/PgDn scroll · esc close";
+const KEYBAR = "↑↓ select · enter transcript · r refresh · esc close";
+const NO_KEYS: TranscriptKeybindings = { matches: () => false, getKeys: () => [] };
 
 /**
  * Reactive view behind the compact widget and `/swarm` overlay (0 polling timers: updates arrive
@@ -47,6 +57,8 @@ export class SwarmPanel implements Component {
   #posts: SwarmSnapshot["posts"] = [];
   #scroll = 0;
   #unwatch: (() => void) | undefined;
+  #selected: string | undefined;
+  #view: TranscriptView | undefined;
   #refreshing = false;
   #again = false;
   #disposed = false;
@@ -54,7 +66,12 @@ export class SwarmPanel implements Component {
   constructor(source: SwarmPanelSource, options: SwarmPanelOptions) {
     this.#source = source;
     this.#options = options;
-    this.#unwatch = source.watch?.(() => this.#schedule());
+    this.#unwatch = source.watch?.(() => {
+      // Synchronous, ahead of the coalesced refresh: an open transcript must see a kill or a
+      // revival before any later one can overwrite it.
+      this.#view?.check();
+      this.#schedule();
+    });
   }
 
   #schedule(): void {
@@ -73,6 +90,11 @@ export class SwarmPanel implements Component {
         this.#schedule();
       }
     });
+  }
+
+  /** Resolves once the open transcript's pending file read has landed. */
+  settled(): Promise<void> {
+    return this.#view?.settled() ?? Promise.resolve();
   }
 
   async refresh(): Promise<void> {
@@ -103,20 +125,48 @@ export class SwarmPanel implements Component {
     };
   }
 
-  render(width: number): readonly string[] {
-    const snapshot = this.#snapshot();
-    if (this.#options.compact) return renderWidget(snapshot).map((line) => clip(line, width));
-    const paint = this.#options.paint ?? PLAIN;
-    const body = renderOverview(snapshot, {
+  #overviewOptions(selected: string | undefined) {
+    return {
       hyperlinks: this.#options.hyperlinks ?? getCapabilities().hyperlinks,
-      paint,
-    });
-    const footer = [paint.fg("dim", KEYBAR)];
+      paint: this.#options.paint ?? PLAIN,
+      selected,
+    };
+  }
+
+  /** Keeps the selection on a selectable row; a member that left or became unselectable hands it on. */
+  #layout() {
+    const snapshot = this.#snapshot();
+    const layout = layoutOverview(snapshot, this.#overviewOptions(this.#selected));
+    const names = selectableNames(layout, snapshot.members);
+    if (this.#selected === undefined || !names.includes(this.#selected)) {
+      this.#selected = names[0];
+      return {
+        layout: layoutOverview(snapshot, this.#overviewOptions(this.#selected)),
+        names,
+      };
+    }
+    return { layout, names };
+  }
+
+  /** The body height and the furthest scroll for a body of `length` lines. */
+  #geometry(length: number): { rows: number | undefined; viewport: number; maxScroll: number } {
     const rows = this.#options.tui.terminal?.rows;
-    const room = rows === undefined ? body.length : Math.max(0, rows - footer.length);
-    const scrollable = body.length > room;
-    const viewport = Math.min(body.length, scrollable ? Math.max(0, room - 1) : room);
-    const maxScroll = Math.max(0, body.length - viewport);
+    const room = rows === undefined ? length : Math.max(0, rows - 1);
+    const scrollable = length > room;
+    const viewport = Math.min(length, scrollable ? Math.max(0, room - 1) : room);
+    return { rows, viewport, maxScroll: Math.max(0, length - viewport) };
+  }
+
+  render(width: number): readonly string[] {
+    if (this.#options.compact) {
+      return renderWidget(this.#snapshot()).map((line) => clip(line, width));
+    }
+    if (this.#view !== undefined) return this.#view.render(width);
+    const paint = this.#options.paint ?? PLAIN;
+    const body = this.#layout().layout.lines;
+    const footer = [paint.fg("dim", KEYBAR)];
+    const { rows, viewport, maxScroll } = this.#geometry(body.length);
+    const scrollable = body.length > (rows === undefined ? body.length : Math.max(0, rows - 1));
     this.#scroll = Math.min(Math.max(0, this.#scroll), maxScroll);
     const start = this.#scroll;
     const end = Math.min(body.length, start + viewport);
@@ -132,7 +182,48 @@ export class SwarmPanel implements Component {
     return clipped;
   }
 
+  #select(delta: number): void {
+    const { layout, names } = this.#layout();
+    if (names.length === 0) return;
+    const at = this.#selected === undefined ? 0 : names.indexOf(this.#selected);
+    const next = names[Math.min(Math.max(0, at + delta), names.length - 1)];
+    this.#selected = next;
+    const line = layout.rows.find((row) => row.name === next)?.line;
+    if (line !== undefined) {
+      const { viewport } = this.#geometry(layout.lines.length);
+      if (line < this.#scroll) this.#scroll = line;
+      else if (line >= this.#scroll + viewport) this.#scroll = line - viewport + 1;
+    }
+    this.#options.tui.requestRender();
+  }
+
+  #open(): void {
+    this.#layout();
+    if (this.#selected === undefined) return;
+    this.#view = new TranscriptView({
+      name: this.#selected,
+      source: this.#source,
+      tui: this.#options.tui as TUI,
+      paint: this.#options.paint ?? PLAIN,
+      keybindings: this.#options.keybindings ?? NO_KEYS,
+      settings: this.#options.settings ?? transcriptSettings({}),
+      fill: this.#options.fill,
+    });
+    this.#options.tui.requestRender();
+  }
+
+  #closeView(): void {
+    this.#view?.dispose();
+    this.#view = undefined;
+    this.#options.tui.requestRender();
+  }
+
   handleInput(data: string): void {
+    if (this.#view !== undefined) {
+      if (matchesKey(data, "escape")) this.#closeView();
+      else this.#view.handleInput(data);
+      return;
+    }
     if (matchesKey(data, "r")) {
       this.#planKey = undefined;
       this.#schedule();
@@ -145,9 +236,16 @@ export class SwarmPanel implements Component {
       this.#options.tui.requestRender();
       return;
     }
-    if (matchesKey(data, "up") || matchesKey(data, "down")) {
-      this.#scroll = Math.max(0, this.#scroll + (matchesKey(data, "up") ? -1 : 1));
-      this.#options.tui.requestRender();
+    if (matchesKey(data, "up")) {
+      this.#select(-1);
+      return;
+    }
+    if (matchesKey(data, "down")) {
+      this.#select(1);
+      return;
+    }
+    if (matchesKey(data, "enter")) {
+      this.#open();
       return;
     }
     if (matchesKey(data, "escape")) {
@@ -159,6 +257,8 @@ export class SwarmPanel implements Component {
 
   dispose(): void {
     this.#disposed = true;
+    this.#view?.dispose();
+    this.#view = undefined;
     this.#unwatch?.();
     this.#unwatch = undefined;
   }

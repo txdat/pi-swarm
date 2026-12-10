@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { hyperlink } from "@earendil-works/pi-tui";
 import { type BoardPost, formatPostLine } from "../board/board-store.ts";
 import type { RosterMember, RosterState } from "../runtime/roster.ts";
+import type { LiveTranscript, SessionListener, Unsubscribe } from "../runtime/worker-runtime.ts";
 import type { PlanView } from "./plan.ts";
 
 export type Token = "accent" | "muted" | "dim" | "success" | "warning" | "error" | "text";
@@ -46,7 +47,21 @@ export interface SwarmPanelSource {
   planFile: string;
   watch?(listener: () => void): () => void;
   baseDir: string;
+  /** Read-only copy of a live worker's conversation; `undefined` unless the member is live. */
+  transcript(name: string): LiveTranscript | undefined;
+  /** The live worker's session id, without copying its conversation; `undefined` unless live. */
+  liveSessionId(name: string): string | undefined;
+  /** Subscribes to a live worker's session events; `undefined` unless the member is live. */
+  observe(name: string, listener: SessionListener): Unsubscribe | undefined;
+  /** The member's saved session file, live or not. */
+  sessionFile(name: string): string | undefined;
 }
+
+/** What a transcript view reads from the swarm. */
+export type TranscriptSource = Pick<
+  SwarmPanelSource,
+  "members" | "baseDir" | "transcript" | "liveSessionId" | "observe" | "sessionFile"
+>;
 
 export interface SwarmSnapshot {
   title: string | null;
@@ -59,7 +74,37 @@ export interface SwarmSnapshot {
 export interface RenderOptions {
   hyperlinks: boolean;
   paint?: Paint;
+  /** The member whose row carries the selection cursor. */
+  selected?: string;
 }
+
+/** A member row of the overview and the line it is drawn on. */
+export interface OverviewRow {
+  name: string;
+  line: number;
+}
+
+export interface OverviewLayout {
+  lines: string[];
+  /** Every member row in the order the overview draws them. */
+  rows: OverviewRow[];
+}
+
+/** The coordinator has no transcript of its own and a spawning member has no session yet. */
+export const isSelectable = (member: RosterMember): boolean =>
+  member.name !== "coordinator" && member.state !== "spawning";
+
+/** Names of the members `↑`/`↓` can land on, in the order the overview draws them. */
+export const selectableNames = (
+  layout: OverviewLayout,
+  members: readonly RosterMember[],
+): string[] =>
+  layout.rows
+    .map((row) => row.name)
+    .filter((name) => {
+      const found = members.find((member) => member.name === name);
+      return found !== undefined && isSelectable(found);
+    });
 
 export interface SnapshotState {
   plan?: PlanView | null;
@@ -122,13 +167,15 @@ const memberLine = (
   nameWidth: number,
   modelWidth: number,
   paint: Paint,
+  selected: boolean,
   summary?: string,
 ): string => {
   const mark = paint.fg(STATE_TOKEN[member.state], STATE_MARK[member.state]);
   const name = paint.bold(member.name.padEnd(nameWidth));
   const model = paint.fg("dim", fittedModel(member, modelWidth));
   const state = paint.fg("muted", member.state.padEnd(STATE_WIDTH));
-  const head = `  ${mark} ${name} ${model} ${state}`;
+  const cursor = selected ? `${paint.fg("accent", paint.bold("▸"))} ` : "  ";
+  const head = `${cursor}${mark} ${name} ${model} ${state}`;
   return summary === undefined ? head.trimEnd() : `${head}${summary}`;
 };
 
@@ -204,10 +251,10 @@ const outcomeGroups = (
   };
 };
 
-export const renderOverview = (
+export const layoutOverview = (
   snapshot: SwarmSnapshot,
   options: RenderOptions = { hyperlinks: false },
-): string[] => {
+): OverviewLayout => {
   const paint = options.paint ?? PLAIN;
   const lines: string[] = [
     `${paint.bold(`Swarm: ${snapshot.title ?? "untitled"}`)} ${paint.fg("dim", "·")} ${paint.fg(
@@ -215,6 +262,7 @@ export const renderOverview = (
       `${count(snapshot.members, "working")} working · ${count(snapshot.members, "waiting")} waiting`,
     )} ${paint.fg("dim", "·")} ${paint.fg("dim", `#${newestSeq(snapshot.posts)}`)}`,
   ];
+  const rows: OverviewRow[] = [];
   const plan = snapshot.plan;
   const goal = plan?.goal ?? null;
   if (goal !== null) {
@@ -224,27 +272,27 @@ export const renderOverview = (
 
   const nameWidth = nameColumn(snapshot.members);
   const modelWidth = modelColumn(snapshot.members);
+  const pushMember = (member: RosterMember, summary?: string): void => {
+    rows.push({ name: member.name, line: lines.length });
+    lines.push(
+      memberLine(member, nameWidth, modelWidth, paint, options.selected === member.name, summary),
+    );
+  };
   if (plan !== null && plan.threads.length > 0) {
     const { groups, unassigned } = outcomeGroups(snapshot.members, plan);
     for (const group of groups) {
       lines.push(
         `${paint.fg("muted", "Outcome:")} ${paint.bold(group.title)} ${paint.fg("dim", `— ${group.goal}`)}`,
       );
-      for (const member of group.members) {
-        lines.push(memberLine(member, nameWidth, modelWidth, paint, summaryOf(plan, member.name)));
-      }
+      for (const member of group.members) pushMember(member, summaryOf(plan, member.name));
     }
     if (unassigned.length > 0) {
       lines.push(paint.fg("muted", "Unassigned"));
-      for (const member of unassigned) {
-        lines.push(memberLine(member, nameWidth, modelWidth, paint, summaryOf(plan, member.name)));
-      }
+      for (const member of unassigned) pushMember(member, summaryOf(plan, member.name));
     }
   } else {
     lines.push(paint.fg("muted", "Roster"));
-    for (const member of snapshot.members) {
-      lines.push(memberLine(member, nameWidth, modelWidth, paint));
-    }
+    for (const member of snapshot.members) pushMember(member);
   }
 
   const feed = snapshot.posts.slice(-FEED_POSTS);
@@ -252,8 +300,13 @@ export const renderOverview = (
   for (const post of feed) {
     lines.push(...postLines(post, options, snapshot.baseDir, paint));
   }
-  return lines;
+  return { lines, rows };
 };
+
+export const renderOverview = (
+  snapshot: SwarmSnapshot,
+  options: RenderOptions = { hyperlinks: false },
+): string[] => layoutOverview(snapshot, options).lines;
 
 /** Cache key for `<swarmDir>/plan.json`: `<path>:<mtimeMs>:<size>` or `missing`. */
 export const fileKey = async (file: string): Promise<string> => {
