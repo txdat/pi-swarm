@@ -123,7 +123,8 @@ class TranscriptBody {
   readonly #markdown: ReturnType<typeof getMarkdownTheme>;
   readonly #paint: Paint;
   #groups: Group[] = [];
-  #hidden = 0;
+  /** Earlier messages not drawn; `undefined` when there are some but their count is unknown. */
+  #hidden: number | undefined = 0;
   #pending = new Map<string, ToolExecutionComponent>();
   #streaming: { group: Group; component: AssistantMessageComponent } | undefined;
   /** The snapshot's own message objects: events carrying one of them were already drawn. */
@@ -148,19 +149,31 @@ class TranscriptBody {
 
   components(): Component[] {
     const notice: Component[] =
-      this.#hidden > 0
-        ? [new Text(this.#paint.fg("dim", `${this.#hidden} earlier messages not shown`), 0, 0)]
-        : [];
+      this.#hidden === 0
+        ? []
+        : [
+            new Text(
+              this.#paint.fg(
+                "dim",
+                this.#hidden === undefined
+                  ? "earlier messages not shown"
+                  : `${this.#hidden} earlier messages not shown`,
+              ),
+              0,
+              0,
+            ),
+          ];
     return [...notice, ...this.#groups.flatMap((group) => group.components)];
   }
 
   /**
    * Replaces everything with a snapshot, capping it at the last 200 messages. `earlier` counts
-   * messages the source already left out (a saved file keeps only its newest ones).
+   * messages the source already left out (a saved file keeps only its newest ones); `undefined`
+   * means some were left out but their count is unknown.
    */
   load(
     snapshot: Pick<LiveTranscript, "messages" | "streaming" | "pendingToolCalls">,
-    earlier = 0,
+    earlier: number | undefined,
   ): void {
     this.#groups = [];
     this.#hidden = 0;
@@ -172,7 +185,7 @@ class TranscriptBody {
     const list = [...snapshot.messages];
     if (snapshot.streaming !== undefined) list.push(snapshot.streaming);
     const cut = Math.max(0, list.length - MAX_MESSAGES);
-    this.#hidden = earlier + cut;
+    this.#hidden = earlier === undefined ? undefined : earlier + cut;
     for (const message of list.slice(cut)) {
       if (message === snapshot.streaming && message.role === "assistant") {
         this.#startStreaming(message);
@@ -192,7 +205,7 @@ class TranscriptBody {
       first !== undefined && first.role === "compactionSummary"
         ? [...rest, first]
         : snapshot.messages;
-    this.load({ ...snapshot, messages });
+    this.load({ ...snapshot, messages }, 0);
   }
 
   setExpanded(expanded: boolean): void {
@@ -344,7 +357,7 @@ class TranscriptBody {
       const dropped = this.#groups.shift();
       if (dropped === undefined) return;
       for (const id of dropped.rows.keys()) this.#pending.delete(id);
-      this.#hidden += 1;
+      if (this.#hidden !== undefined) this.#hidden += 1;
       this.#onDrop?.(dropped.components);
     }
   }
@@ -500,7 +513,7 @@ export const historyComponents = (
   options: HistoryOptions,
 ): Component[] => {
   const body = new TranscriptBody(options);
-  body.load({ messages: [...messages], streaming: undefined, pendingToolCalls: new Set() });
+  body.load({ messages: [...messages], streaming: undefined, pendingToolCalls: new Set() }, 0);
   return body.components();
 };
 
@@ -631,7 +644,7 @@ export class TranscriptView implements Component {
     this.#cwd = this.#workspace();
     this.#body = this.#newBody();
     this.#body.setExpanded(this.#expanded);
-    this.#body.load(snapshot);
+    this.#body.load(snapshot, 0);
     this.#options.tui.requestRender();
   }
 
