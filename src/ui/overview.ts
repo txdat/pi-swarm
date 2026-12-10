@@ -49,6 +49,8 @@ export interface SwarmPanelSource {
   baseDir: string;
   /** Read-only copy of a live worker's conversation; `undefined` unless the member is live. */
   transcript(name: string): LiveTranscript | undefined;
+  /** The live worker's session id, without copying its conversation; `undefined` unless live. */
+  liveSessionId(name: string): string | undefined;
   /** Subscribes to a live worker's session events; `undefined` unless the member is live. */
   observe(name: string, listener: SessionListener): Unsubscribe | undefined;
   /** The member's saved session file, live or not. */
@@ -58,7 +60,7 @@ export interface SwarmPanelSource {
 /** What a transcript view reads from the swarm. */
 export type TranscriptSource = Pick<
   SwarmPanelSource,
-  "members" | "baseDir" | "transcript" | "observe" | "sessionFile"
+  "members" | "baseDir" | "transcript" | "liveSessionId" | "observe" | "sessionFile"
 >;
 
 export interface SwarmSnapshot {

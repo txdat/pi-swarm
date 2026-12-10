@@ -338,6 +338,7 @@ export const createSwarmExtension = (
     watch: (listener) => bound.watch(listener),
     baseDir: cwd,
     transcript: (name) => bound.runtime.transcript(name),
+    liveSessionId: (name) => bound.runtime.liveSessionId(name),
     observe: (name, listener) => bound.runtime.observe(name, listener),
     sessionFile: (name) => bound.runtime.sessionFile(name),
   });

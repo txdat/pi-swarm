@@ -235,6 +235,10 @@ export class WorkerRuntime {
     };
   }
 
+  liveSessionId(_name: string): string | undefined {
+    throw new Error("not implemented");
+  }
+
   /**
    * Subscribes a display listener to a live worker's session events, or returns `undefined` while the
    * member is not live. It changes no member state, writes no roster and prompts nothing. A throwing

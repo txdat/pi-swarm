@@ -3,7 +3,7 @@ import { buildSessionContext, parseSessionEntries } from "@earendil-works/pi-cod
 import type { TranscriptMessage } from "../runtime/worker-runtime.ts";
 
 export type FileTranscript =
-  | { kind: "messages"; messages: TranscriptMessage[] }
+  | { kind: "messages"; messages: TranscriptMessage[]; hidden: number }
   | { kind: "empty"; reason: string };
 
 const empty = (reason: string): FileTranscript => ({
@@ -36,6 +36,7 @@ export class TranscriptFileReader {
       const result: FileTranscript = {
         kind: "messages",
         messages: buildSessionContext(body).messages,
+        hidden: 0,
       };
       this.#key = key;
       this.#result = result;

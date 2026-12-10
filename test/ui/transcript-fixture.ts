@@ -144,6 +144,7 @@ export const fakeTranscripts = (
       transcripts += 1;
       return live.get(name);
     },
+    liveSessionId: (name) => live.get(name)?.sessionId,
     observe: (name, listener) => {
       if (!live.has(name)) return undefined;
       observed += 1;

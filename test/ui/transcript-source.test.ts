@@ -63,3 +63,22 @@ test("a saved file draws its active branch without being written, skips a partia
     "assistant bye",
   ]);
 });
+
+test("a saved file keeps only the last 200 messages and counts the earlier ones", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pi-swarm-transcript-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const manager = SessionManager.create(dir, dir);
+  for (let index = 0; index < 205; index += 1) {
+    manager.appendMessage({ role: "user", content: `m${index}`, timestamp: Date.now() });
+  }
+  const file = manager.getSessionFile();
+  assert.ok(file !== undefined);
+
+  const result = await new TranscriptFileReader().read(file);
+  assert.equal(result.kind, "messages");
+  if (result.kind !== "messages") return;
+  assert.equal(result.hidden, 5);
+  assert.equal(result.messages.length, 200);
+  assert.equal(textOf(result.messages[0] as never), "user m5");
+  assert.equal(textOf(result.messages[199] as never), "user m204");
+});

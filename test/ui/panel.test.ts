@@ -116,6 +116,7 @@ const fakeSource = (options: {
     },
     baseDir: "/work",
     transcript: (name) => options.transcripts?.source.transcript(name),
+    liveSessionId: (name) => options.transcripts?.source.liveSessionId(name),
     observe: (name, listener) => options.transcripts?.source.observe(name, listener),
     sessionFile: (name) => options.transcripts?.source.sessionFile(name),
   };

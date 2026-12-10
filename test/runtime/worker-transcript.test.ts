@@ -133,3 +133,15 @@ test("a throwing listener does not break the runtime's own handling of the event
   assert.deepEqual(rejections, []);
   unsubscribe();
 });
+
+test("liveSessionId names a live worker's session without copying it, and nothing once it is gone", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  await settledWorker(harness);
+
+  assert.equal(harness.runtime.liveSessionId("w1"), harness.sessions.get("w1")?.sessionId);
+  assert.equal(harness.runtime.liveSessionId("coordinator"), undefined);
+  assert.equal(harness.runtime.liveSessionId("nobody"), undefined);
+  await harness.actions.kill("coordinator", "w1");
+  assert.equal(harness.runtime.liveSessionId("w1"), undefined);
+});

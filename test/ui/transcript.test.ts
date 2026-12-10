@@ -619,3 +619,35 @@ test("a pending edit row reads its preview from the worker's workspace, not the 
   assert.ok(!lines.some((line) => line.includes("Could not edit file")));
   view.dispose();
 });
+
+test("a compaction rebuild waits for the view to be drawn instead of running inside the session's emit", () => {
+  const { fake, view } = openView([user("before")]);
+  const calls = fake.transcriptCalls();
+  fake.setLive("w1", snapshot("s1", [compaction("Squashed"), user("after")]));
+  fake.emit(
+    "w1",
+    event("compaction_end", {
+      reason: "manual",
+      aborted: false,
+      willRetry: false,
+      result: { summary: "Squashed", tokensBefore: 1000 },
+    }),
+  );
+  assert.equal(fake.transcriptCalls(), calls);
+  const lines = view.render(80);
+  assert.equal(fake.transcriptCalls(), calls + 1);
+  assert.ok(rowIndex([...lines], "after") >= 0);
+  assert.equal(rowIndex([...lines], "before"), -1);
+  view.dispose();
+});
+
+test("watch checks while a worker stays live in the same session copy none of its conversation", () => {
+  const { fake, view } = openView(manyUsers(50));
+  const calls = fake.transcriptCalls();
+  view.check();
+  view.check();
+  view.check();
+  assert.equal(fake.transcriptCalls(), calls);
+  assert.equal(fake.observeCalls(), 1);
+  view.dispose();
+});
