@@ -18,12 +18,16 @@ export const PLAIN: Paint = {
   bold: (text: string) => text,
 };
 
+/**
+ * Single-cell text glyphs: no emoji-presentation codepoints (U+FE0F and friends), so every terminal
+ * draws the same width-1 mark instead of falling back to a narrow text glyph that reads as a cursor.
+ */
 export const STATE_MARK: Readonly<Record<RosterState, string>> = {
-  spawning: "⚪",
-  working: "▶️",
-  waiting: "⏸️",
-  stopped: "🛑",
-  killed: "❌",
+  spawning: "◌",
+  working: "●",
+  waiting: "○",
+  stopped: "■",
+  killed: "✗",
 };
 
 export const STATE_TOKEN: Readonly<Record<RosterState, Token>> = {

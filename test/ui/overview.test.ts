@@ -219,7 +219,7 @@ test("a themed draw paints the same lines a plain draw prints", () => {
     styled.join("\n"),
   );
   assert.ok(
-    styled.some((line) => line.includes("<accent>▶️</accent>") && line.includes("<muted>working")),
+    styled.some((line) => line.includes("<accent>●</accent>") && line.includes("<muted>working")),
     styled.join("\n"),
   );
   assert.ok(

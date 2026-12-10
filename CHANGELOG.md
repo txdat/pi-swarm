@@ -10,6 +10,10 @@ heading.
 
 ## [Unreleased]
 
+### Changed
+
+- **Portable roster marks:** the overlay and widget state marks are now single-cell text glyphs (`◌` spawning, `●` working, `○` waiting, `■` stopped, `✗` killed) instead of emoji (`⚪`, `▶️`, `⏸️`, `🛑`, `❌`). Terminals that drop the emoji variation selector drew `▶️` as a narrow `▶`, which read as a selection pointer; a cell-backed glyph set can no longer be confused with one.
+
 ## [0.3.6] - 2026-12-09
 
 ### Changed
