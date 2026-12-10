@@ -206,15 +206,15 @@ test("renderOverview draws the goal, each outcome heading, and every worker summ
     "Swarm: Demo · 1 working · 2 waiting · #0",
     "Goal: Fix Hub split pane layouts — Audit, fix, then verify in both themes.",
     "Outcome: Split pane cards — Panes share one card with clean headers.",
-    "  ⏸️ auditor     faux/faux-1 waiting  Audit split panes across states",
-    "  ▶️ fixer       faux/faux-1 working  Put split panes in one card",
+    "  ○ auditor     faux/faux-1 waiting  Audit split panes across states",
+    "  ● fixer       faux/faux-1 working  Put split panes in one card",
     "Outcome: Docs — Docs match the pane.",
-    "  ⏸️ writer      faux/faux-1 waiting",
+    "  ○ writer      faux/faux-1 waiting",
     "Outcome: Follow-up — Reorders arrive.",
     "Unassigned",
   ]);
   assert.ok(
-    lines.includes("  ▶️ coordinator faux/faux-1 working  Keep the board moving"),
+    lines.includes("  ● coordinator faux/faux-1 working  Keep the board moving"),
     lines.join("\n"),
   );
   assert.equal(lines.includes("Roster"), false, lines.join("\n"));
@@ -332,6 +332,6 @@ test("renderOverview reads only a worker's own summary", () => {
   assert.deepEqual(lines.slice(0, 3), [
     "Swarm: Demo · 0 working · 1 waiting · #0",
     "Outcome: T — O",
-    "  ⏸️ constructor faux/faux-1 waiting",
+    "  ○ constructor faux/faux-1 waiting",
   ]);
 });
