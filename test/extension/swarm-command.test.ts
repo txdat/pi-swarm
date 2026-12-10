@@ -2,9 +2,15 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { resetCapabilitiesCache, setCapabilities, type TUI } from "@earendil-works/pi-tui";
+import {
+  getKeybindings,
+  resetCapabilitiesCache,
+  setCapabilities,
+  setKeybindings,
+  type TUI,
+} from "@earendil-works/pi-tui";
 import { PLAIN } from "../../src/ui/overview.ts";
 import type { SwarmPanel } from "../../src/ui/panel.ts";
 import { waitFor } from "../runtime/spawn-fixture.ts";
@@ -549,6 +555,48 @@ test("/swarm opens a stopped worker's transcript from its file, and headless mod
   await headless.command("swarm");
   await headless.command("swarm");
   assert.deepEqual(headless.uiCalls.custom, []);
+});
+
+test("tool rows in the overlay name the expand key the host passed, not an empty one", async (t) => {
+  const previous = getKeybindings();
+  t.after(() => setKeybindings(previous));
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const saved = SessionManager.create(harness.repo, harness.base);
+  saved.appendMessage({ role: "user", content: "#1 coordinator: list it", timestamp: Date.now() });
+  saved.appendMessage(
+    fauxAssistantMessage([fauxToolCall("bash", { command: "seq 1 12" }, { id: "b1" })], {
+      stopReason: "toolUse",
+    }),
+  );
+  saved.appendMessage({
+    role: "toolResult",
+    toolCallId: "b1",
+    toolName: "bash",
+    content: [
+      { type: "text", text: Array.from({ length: 12 }, (_, index) => `${index + 1}`).join("\n") },
+    ],
+    isError: false,
+    timestamp: Date.now(),
+  });
+  const file = saved.getSessionFile();
+  if (file === undefined) throw new Error("the session was not persisted");
+  await writeRoster(harness.swarmDir, "Demo", [
+    coordinator({ model: harness.modelRef }),
+    member("w1", { state: "stopped", sessionFile: file }),
+  ]);
+  const instance = await harness.start({ mode: "tui" });
+  await instance.command("swarm");
+  await instance.command("swarm");
+
+  const panel = await buildOverlay(instance);
+  panel.handleInput("\r");
+  await panel.settled();
+  const lines = strip(panel.render(100));
+  const hint = lines.find((line) => line.includes("earlier lines"));
+  assert.ok(hint !== undefined, lines.join("\n"));
+  assert.match(hint, /ctrl\+e to expand/);
+  panel.dispose();
 });
 
 test("the real wiring streams a live worker and switches to its file when it is killed", async (t) => {
