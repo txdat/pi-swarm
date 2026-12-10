@@ -552,6 +552,47 @@ test("the view shows a header, fills the screen, and follows new output until sc
   view.dispose();
 });
 
+const wheel = (wheelDelta: number, type: "wheel" | "click" = "wheel") => ({
+  type,
+  button: "none" as const,
+  x: 0,
+  y: 0,
+  screenX: 0,
+  screenY: 0,
+  width: 80,
+  height: 12,
+  shift: false,
+  alt: false,
+  ctrl: false,
+  wheelDelta,
+});
+
+test("the mouse wheel scrolls the view like the arrow keys and resumes following at the bottom", () => {
+  const { view } = openRows(toggleMessages(), 12);
+  const following = body(view);
+  assert.equal(lastText(following), "u29");
+
+  assert.deepEqual(view.handleMouse(wheel(-3)), { handled: true });
+  const wheeled = body(view);
+  assert.notDeepEqual(wheeled, following);
+  view.handleMouse(wheel(3));
+  for (let step = 0; step < 3; step += 1) view.handleInput(UP);
+  assert.deepEqual(body(view), wheeled);
+
+  assert.equal(view.handleMouse(wheel(0)), undefined);
+  assert.equal(view.handleMouse(wheel(-1, "click")), undefined);
+  assert.deepEqual(body(view), wheeled);
+
+  view.handleMouse(wheel(1000));
+  assert.deepEqual(body(view), following);
+  view.handleMouse(wheel(-1000));
+  view.handleMouse(wheel(-1));
+  const top = body(view);
+  view.handleInput(UP);
+  assert.deepEqual(body(view), top);
+  view.dispose();
+});
+
 test("a pending edit row reads its preview from the worker's workspace, not the coordinator's cwd", async (t) => {
   const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-edit-"));
   t.after(() => rm(base, { recursive: true, force: true }));
