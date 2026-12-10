@@ -6,7 +6,12 @@ import type { TranscriptMessage } from "../runtime/worker-runtime.ts";
 export const MAX_MESSAGES = 200;
 
 export type FileTranscript =
-  | { kind: "messages"; messages: TranscriptMessage[]; hidden: number }
+  | {
+      kind: "messages";
+      messages: TranscriptMessage[];
+      /** Earlier messages left out; `undefined` when some are but their count was never read. */
+      hidden: number | undefined;
+    }
   | { kind: "empty"; reason: string };
 
 const empty = (reason: string): FileTranscript => ({

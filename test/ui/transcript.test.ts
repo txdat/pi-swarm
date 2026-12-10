@@ -8,6 +8,7 @@ import {
   BranchSummaryMessageComponent,
   CompactionSummaryMessageComponent,
   CustomMessageComponent,
+  SessionManager,
   ToolExecutionComponent,
   UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
@@ -649,5 +650,33 @@ test("watch checks while a worker stays live in the same session copy none of it
   view.check();
   assert.equal(fake.transcriptCalls(), calls);
   assert.equal(fake.observeCalls(), 1);
+  view.dispose();
+});
+
+test("a saved file read from its end says earlier messages are not shown, without a count", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pi-swarm-transcript-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const manager = SessionManager.create(dir, dir);
+  for (let index = 0; index < 400; index += 1) {
+    manager.appendMessage({
+      role: "user",
+      content: `m${index} ${"x".repeat(2000)}`,
+      timestamp: Date.now(),
+    });
+  }
+  const fake = fakeTranscripts([
+    member("coordinator"),
+    member("w1", { state: "stopped", sessionFile: manager.getSessionFile() ?? null }),
+  ]);
+  const view = new TranscriptView({
+    name: "w1",
+    source: fake.source,
+    tui: fakeTui(),
+    paint: PLAIN,
+    keybindings: expandKeys,
+    settings: settingsDefaults,
+  });
+  await view.settled();
+  assert.equal(plain(view.components()[0]).join("").trim(), "earlier messages not shown");
   view.dispose();
 });
