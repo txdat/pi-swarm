@@ -10,6 +10,10 @@ heading.
 
 ## [Unreleased]
 
+### Added
+
+- **Mouse-wheel scrolling in `/swarm`:** in Pi's default fullscreen mode, the mouse wheel now scrolls the overlay's overview and an open worker transcript, the way it scrolls Pi's main chat. Scrolling a transcript up stops it following new output, and scrolling back to the bottom resumes it. The wheel over the overlay no longer scrolls Pi's chat behind it, and the compact widget above the editor leaves the wheel to Pi. In `regular` mode the terminal keeps its own scrollback and `↑`/`↓`/`PgUp`/`PgDn` still scroll.
+
 ## [0.3.7] - 2026-12-10
 
 ### Added

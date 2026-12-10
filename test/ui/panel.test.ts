@@ -469,6 +469,65 @@ test("a flat roster scrolls the selection into view, PgUp leaves it off-screen, 
   panel.dispose();
 });
 
+const wheelEvent = (wheelDelta: number) => ({
+  type: "wheel" as const,
+  button: "none" as const,
+  x: 0,
+  y: 0,
+  screenX: 0,
+  screenY: 0,
+  width: 100,
+  height: 10,
+  shift: false,
+  alt: false,
+  ctrl: false,
+  wheelDelta,
+});
+
+test("the mouse wheel scrolls the overview, clamps at both ends, and reaches the open transcript", async () => {
+  const names = Array.from({ length: 30 }, (_, index) => `w${index + 1}`);
+  const members = [transcriptMember("coordinator"), ...names.map((n) => transcriptMember(n))];
+  const transcripts = fakeTranscripts(members);
+  transcripts.setLive(
+    "w1",
+    snapshot(
+      "s1",
+      Array.from({ length: 40 }, (_, i) => user(`m${i}`)),
+    ),
+  );
+  const fake = fakeSource({ members: [], transcripts });
+  const { panel } = openPanel(fake, 10);
+  await panel.refresh();
+  const top = rendered(panel);
+
+  assert.deepEqual(panel.handleMouse(wheelEvent(-5)), { handled: true });
+  assert.deepEqual(rendered(panel), top);
+  panel.handleMouse(wheelEvent(3));
+  const wheeled = rendered(panel);
+  assert.notDeepEqual(wheeled, top);
+  panel.handleMouse(wheelEvent(1000));
+  const bottom = rendered(panel);
+  panel.handleMouse(wheelEvent(-1));
+  assert.notDeepEqual(rendered(panel), bottom);
+  panel.handleMouse(wheelEvent(-1000));
+  assert.deepEqual(rendered(panel), top);
+
+  panel.handleInput(ENTER);
+  const opened = rendered(panel);
+  assert.ok(opened[0].startsWith("w1 · "), opened[0]);
+  assert.deepEqual(panel.handleMouse(wheelEvent(-3)), { handled: true });
+  assert.notDeepEqual(rendered(panel), opened);
+  panel.dispose();
+});
+
+test("the compact widget leaves the mouse wheel to Pi", async () => {
+  const fake = fakeSource({ members: [transcriptMember("coordinator"), transcriptMember("w1")] });
+  const { panel } = openPanel(fake, 10, { compact: true });
+  await panel.refresh();
+  assert.equal(panel.handleMouse(wheelEvent(-3)), undefined);
+  panel.dispose();
+});
+
 test("a selected member that becomes unselectable hands the selection to the first selectable row", async () => {
   const transcripts = fakeTranscripts([
     transcriptMember("coordinator"),

@@ -4,6 +4,8 @@ import {
   matchesKey,
   type Terminal,
   type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   truncateToWidth,
 } from "@earendil-works/pi-tui";
 import {
@@ -251,6 +253,20 @@ export class SwarmPanel implements Component {
     if (matchesKey(data, "escape")) {
       this.#options.done?.(undefined);
     }
+  }
+
+  /**
+   * Wheel scrolling for the overlay, which Pi delivers only in its fullscreen mode with mouse
+   * capture. The compact widget declines it so the wheel keeps scrolling Pi's own transcript.
+   */
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.#options.compact) return undefined;
+    if (this.#view !== undefined) return this.#view.handleMouse(event);
+    if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+    const { maxScroll } = this.#geometry(this.#layout().layout.lines.length);
+    this.#scroll = Math.min(Math.max(0, this.#scroll + event.wheelDelta), maxScroll);
+    this.#options.tui.requestRender();
+    return { handled: true };
   }
 
   invalidate(): void {}

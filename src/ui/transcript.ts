@@ -14,6 +14,8 @@ import {
   Spacer,
   Text,
   type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   truncateToWidth,
 } from "@earendil-works/pi-tui";
 import type { LiveTranscript, TranscriptMessage } from "../runtime/worker-runtime.ts";
@@ -810,6 +812,14 @@ export class TranscriptView implements Component {
     } else if (matchesKey(data, "pageDown")) {
       this.#scrollBy(page);
     }
+  }
+
+  /** Wheel scrolling, which Pi delivers to an overlay only in its fullscreen mode with mouse capture. */
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+    this.#applyRebuild();
+    this.#scrollBy(event.wheelDelta);
+    return { handled: true };
   }
 
   invalidate(): void {}
