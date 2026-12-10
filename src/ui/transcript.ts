@@ -19,7 +19,7 @@ import {
 import type { LiveTranscript, TranscriptMessage } from "../runtime/worker-runtime.ts";
 import { type Paint, PLAIN, type TranscriptSource } from "./overview.ts";
 import { ToolRegistry } from "./tool-renderers.ts";
-import { TranscriptFileReader } from "./transcript-source.ts";
+import { MAX_MESSAGES, TranscriptFileReader } from "./transcript-source.ts";
 
 export type MessageLabel = "brief" | "wake" | "model switch" | "monitor tick";
 
@@ -44,7 +44,6 @@ export interface TranscriptKeybindings {
 }
 
 /** The most messages a view keeps; a view left open on a busy worker must not grow without bound. */
-const MAX_MESSAGES = 200;
 const EXPAND_KEY = "app.tools.expand";
 const FALLBACK_PAGE = 10;
 
@@ -155,8 +154,14 @@ class TranscriptBody {
     return [...notice, ...this.#groups.flatMap((group) => group.components)];
   }
 
-  /** Replaces everything with a snapshot, capping it at the last 200 messages. */
-  load(snapshot: Pick<LiveTranscript, "messages" | "streaming" | "pendingToolCalls">): void {
+  /**
+   * Replaces everything with a snapshot, capping it at the last 200 messages. `earlier` counts
+   * messages the source already left out (a saved file keeps only its newest ones).
+   */
+  load(
+    snapshot: Pick<LiveTranscript, "messages" | "streaming" | "pendingToolCalls">,
+    earlier = 0,
+  ): void {
     this.#groups = [];
     this.#hidden = 0;
     this.#pending = new Map();
@@ -166,8 +171,9 @@ class TranscriptBody {
 
     const list = [...snapshot.messages];
     if (snapshot.streaming !== undefined) list.push(snapshot.streaming);
-    this.#hidden = Math.max(0, list.length - MAX_MESSAGES);
-    for (const message of list.slice(this.#hidden)) {
+    const cut = Math.max(0, list.length - MAX_MESSAGES);
+    this.#hidden = earlier + cut;
+    for (const message of list.slice(cut)) {
       if (message === snapshot.streaming && message.role === "assistant") {
         this.#startStreaming(message);
       } else {
@@ -529,6 +535,8 @@ export class TranscriptView implements Component {
   #following = true;
   #width = 80;
   #disposed = false;
+  /** A compaction asked for a rebuild, which runs at the next draw or key. */
+  #rebuild = false;
 
   constructor(options: TranscriptViewOptions) {
     this.#options = options;
@@ -543,6 +551,7 @@ export class TranscriptView implements Component {
   }
 
   components(): readonly Component[] {
+    this.#applyRebuild();
     return this.#body.components();
   }
 
@@ -585,12 +594,13 @@ export class TranscriptView implements Component {
   check(): void {
     if (this.#disposed) return;
     const { name, source } = this.#options;
-    const live = source.transcript(name);
-    if (live === undefined) {
+    // Only the session id is compared, so a check copies none of the conversation.
+    const sessionId = source.liveSessionId(name);
+    if (sessionId === undefined) {
       if (this.#mode !== "file") this.#switchToFile();
       return;
     }
-    if (this.#mode === "live" && this.#sessionId === live.sessionId) return;
+    if (this.#mode === "live" && this.#sessionId === sessionId) return;
     this.#attach();
   }
 
@@ -613,6 +623,7 @@ export class TranscriptView implements Component {
       return;
     }
     this.#readToken += 1;
+    this.#rebuild = false;
     this.#unsubscribe = unsubscribe;
     this.#mode = "live";
     this.#sessionId = snapshot.sessionId;
@@ -626,6 +637,7 @@ export class TranscriptView implements Component {
 
   #switchToFile(): void {
     this.#detach();
+    this.#rebuild = false;
     this.#mode = "file";
     this.#sessionId = undefined;
     this.#readToken += 1;
@@ -641,11 +653,10 @@ export class TranscriptView implements Component {
           this.#reason = result.reason;
         } else {
           // A parseable file can still hold entries Pi's components cannot draw.
-          body.load({
-            messages: result.messages,
-            streaming: undefined,
-            pendingToolCalls: new Set(),
-          });
+          body.load(
+            { messages: result.messages, streaming: undefined, pendingToolCalls: new Set() },
+            result.hidden,
+          );
           this.#reason = undefined;
         }
         this.#body = body;
@@ -661,16 +672,25 @@ export class TranscriptView implements Component {
     if (this.#disposed || this.#mode !== "live") return;
     if (event.type === "compaction_end") {
       if (event.result === undefined || event.result === null) return;
-      const snapshot = this.#options.source.transcript(this.#options.name);
-      if (snapshot === undefined) return;
-      // Rebuilt in place: the subscription stays, so the session's listener set is never mutated
-      // while its emit iterates it.
-      this.#body.loadAfterCompaction(snapshot);
-      this.#sessionId = snapshot.sessionId;
+      // Rebuilt at the next draw, not here inside the session's emit. Events until then are
+      // skipped: the snapshot taken at the rebuild already holds what they carry.
+      this.#rebuild = true;
       this.#options.tui.requestRender();
       return;
     }
+    if (this.#rebuild) return;
     if (this.#body.apply(event)) this.#options.tui.requestRender();
+  }
+
+  /** Runs a rebuild a compaction asked for, on the same subscription. */
+  #applyRebuild(): void {
+    if (!this.#rebuild) return;
+    this.#rebuild = false;
+    if (this.#disposed || this.#mode !== "live") return;
+    const snapshot = this.#options.source.transcript(this.#options.name);
+    if (snapshot === undefined) return;
+    this.#body.loadAfterCompaction(snapshot);
+    this.#sessionId = snapshot.sessionId;
   }
 
   #header(width: number): string {
@@ -701,6 +721,7 @@ export class TranscriptView implements Component {
   }
 
   render(width: number): readonly string[] {
+    this.#applyRebuild();
     this.#width = width;
     const lines = this.#bodyLines(width);
     const height = Math.min(this.#viewport(), lines.length);
@@ -762,6 +783,7 @@ export class TranscriptView implements Component {
   }
 
   handleInput(data: string): void {
+    this.#applyRebuild();
     const rows = this.#options.tui.terminal?.rows;
     const page = rows === undefined ? FALLBACK_PAGE : Math.max(1, rows - 1);
     if (this.#options.keybindings.matches(data, EXPAND_KEY)) {

@@ -2,6 +2,9 @@ import { readFile, stat } from "node:fs/promises";
 import { buildSessionContext, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import type { TranscriptMessage } from "../runtime/worker-runtime.ts";
 
+/** How many of a worker's newest messages a transcript view keeps. */
+export const MAX_MESSAGES = 200;
+
 export type FileTranscript =
   | { kind: "messages"; messages: TranscriptMessage[]; hidden: number }
   | { kind: "empty"; reason: string };
@@ -33,11 +36,10 @@ export class TranscriptFileReader {
       if (this.#key === key && this.#result !== undefined) return this.#result;
       const entries = parseSessionEntries(await readFile(file, "utf8"));
       const body = entries.filter((entry) => entry.type !== "session");
-      const result: FileTranscript = {
-        kind: "messages",
-        messages: buildSessionContext(body).messages,
-        hidden: 0,
-      };
+      // Only the newest messages are ever drawn, so only they are kept; the rest is a count.
+      const all = buildSessionContext(body).messages;
+      const hidden = Math.max(0, all.length - MAX_MESSAGES);
+      const result: FileTranscript = { kind: "messages", messages: all.slice(hidden), hidden };
       this.#key = key;
       this.#result = result;
       return result;

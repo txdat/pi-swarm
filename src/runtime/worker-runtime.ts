@@ -235,8 +235,9 @@ export class WorkerRuntime {
     };
   }
 
-  liveSessionId(_name: string): string | undefined {
-    throw new Error("not implemented");
+  /** The live worker's session id, copying nothing; `undefined` while the member is not live. */
+  liveSessionId(name: string): string | undefined {
+    return this.#liveSession(name)?.session.sessionId;
   }
 
   /**

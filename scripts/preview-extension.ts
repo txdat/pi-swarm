@@ -163,6 +163,7 @@ const source: SwarmPanelSource = {
   },
   baseDir,
   transcript,
+  liveSessionId: (name) => (liveMessages.has(name) ? `preview-${name}` : undefined),
   observe: (name, listener) => {
     if (!liveMessages.has(name)) return undefined;
     const set = observers.get(name) ?? new Set();
