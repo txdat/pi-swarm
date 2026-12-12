@@ -25,11 +25,12 @@ import {
   type SpawnedWorker,
   WorkerRuntime,
 } from "../runtime/worker-runtime.ts";
-import type {
-  WorkerContextFiles,
-  WorkerExtensions,
-  WorkerSkills,
-  WorkerThinkingLevel,
+import {
+  parseModelRef,
+  type WorkerContextFiles,
+  type WorkerExtensions,
+  type WorkerSkills,
+  type WorkerThinkingLevel,
 } from "../runtime/worker-session.ts";
 import { exists, WorkspaceManager } from "../workspace/workspace-manager.ts";
 import { StallWatchdog, type WatchdogScheduler } from "./watchdog.ts";
@@ -236,19 +237,24 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     if (!decision.allowed) throw new Error(decision.reason);
   };
 
+  /** Returns the bare `provider/id` of a known reference, which may carry Pi's `:<thinking>`. */
   const knownModel = (ref: string): string => {
     const known = deps.availableModels().map((model) => `${model.provider}/${model.id}`);
-    if (!known.includes(ref)) {
+    const bare = parseModelRef(ref, (provider, id) =>
+      known.find((entry) => entry === `${provider}/${id}`),
+    )?.model;
+    if (bare === undefined) {
       throw new Error(`unknown model "${ref}": choose one of ${known.join(", ")}`);
     }
-    return ref;
+    return bare;
   };
 
   const resolveModel = (ref: string | null, caller: string): string => {
     if (ref === null) {
       throw new Error(`"${caller}" has no model to spawn with: pass model`);
     }
-    return knownModel(ref);
+    knownModel(ref);
+    return ref;
   };
 
   const forkSource = async (source: string): Promise<string> => {
@@ -393,15 +399,19 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       if (rawRef === null) {
         throw new Error(`"${caller}" has no model to switch to: pass model`);
       }
-      const ref = knownModel(rawRef);
+      const ref = rawRef;
+      const bare = knownModel(ref);
 
       if (target.name === COORDINATOR) {
         if (!(await deps.setCoordinatorModel(ref))) {
           throw new Error(`"${ref}" has no configured credentials`);
         }
+        // Pi owns the coordinator's thinking level and `model_select` records the bare model.
         const current = deps.roster.get(COORDINATOR);
         const updated =
-          current?.model === ref ? current : await deps.roster.update(COORDINATOR, { model: ref });
+          current?.model === bare
+            ? current
+            : await deps.roster.update(COORDINATOR, { model: bare });
         return {
           name: COORDINATOR,
           model: ref,

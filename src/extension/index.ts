@@ -13,11 +13,13 @@ import { type BoardPost, detail, formatWake } from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
-import type {
-  WorkerContextFiles,
-  WorkerExtensions,
-  WorkerSkills,
-  WorkerThinkingLevel,
+import {
+  isWorkerThinkingLevel as isThinkingLevel,
+  parseModelRef,
+  type WorkerContextFiles,
+  type WorkerExtensions,
+  type WorkerSkills,
+  type WorkerThinkingLevel,
 } from "../runtime/worker-session.ts";
 import { renderStatus, type SwarmPanelSource, snapshotOf } from "../ui/overview.ts";
 import { SwarmPanel } from "../ui/panel.ts";
@@ -85,15 +87,11 @@ const SETTING_KEYS = new Set([
   "watchdogIntervalMs",
 ]);
 
-const THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh"]);
-
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const isExtensions = (v: unknown): v is WorkerExtensions => v === "none" || v === "load";
 const isInheritOrNone = (v: unknown): v is "none" | "inherit" => v === "none" || v === "inherit";
-const isThinkingLevel = (v: unknown): v is WorkerThinkingLevel =>
-  typeof v === "string" && THINKING_LEVELS.has(v);
 
 export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSettings> => {
   let raw: string;
@@ -549,10 +547,10 @@ export const createSwarmExtension = (
           })),
         coordinatorModel: modelRef(ctx.model),
         setCoordinatorModel: async (ref) => {
-          const slash = ref.indexOf("/");
-          if (slash <= 0 || slash === ref.length - 1) return false;
-          const model = ctx.modelRegistry.find(ref.slice(0, slash), ref.slice(slash + 1));
-          return model === undefined ? false : pi.setModel(model);
+          const parsed = parseModelRef(ref, (provider, id) => ctx.modelRegistry.find(provider, id));
+          if (parsed === undefined || !(await pi.setModel(parsed.model))) return false;
+          if (parsed.thinkingLevel !== undefined) pi.setThinkingLevel(parsed.thinkingLevel);
+          return true;
         },
         ...(options.modelRuntime === undefined ? {} : { modelRuntime: options.modelRuntime }),
         ...(options.createSession === undefined ? {} : { createSession: options.createSession }),

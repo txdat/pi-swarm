@@ -218,7 +218,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm",
     label: "Swarm",
     description: [
-      "Manage swarm: `add` (requires `brief`; supports `n`, `tasks`, `workspace` `inherit`|`share`|`branch`, `fork`), `status`, `models`, `model` (omitted `name`/`model` defaults to caller), `kill` (worker or `<prefix>-1..k` group; deletes `share`/`branch` workspace), `title`.",
+      "Manage swarm: `add` (requires `brief`; supports `n`, `tasks`, `workspace` `inherit`|`share`|`branch`, `fork`), `status`, `models`, `model` (omitted `name`/`model` defaults to caller; `model` is `provider/id[:<thinking>]`), `kill` (worker or `<prefix>-1..k` group; deletes `share`/`branch` workspace), `title`.",
       "States: `spawning`, `working`, `waiting`, `stopped`, `killed`.",
       "Workers may run `status`, `models`, `add` (helpers up to maxDepth), and `model`/`kill` on self or helpers they added.",
     ].join(" "),

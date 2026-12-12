@@ -23,7 +23,7 @@ Manage parallel workers through `swarm`, `post_message`, `read_board`, and `swar
   - `branch`: isolated `git clone --local` for independent branch work (`origin` is copied from the parent's `origin` when set, or removed otherwise; submodules are not auto-initialized; only `HEAD` is visible, not uncommitted edits); commit before `[done]`.
 - **`fork`:** pass `fork: "<member>"` (or `"coordinator"`) to branch from that session's history instead of starting cold; omit `fork` for independent reviewers.
 - **Reuse warm workers or `killed` names:** a settled worker auto-parks (`mentions_only: true`) with zero idle cost — send `@name <follow-up>` via `post_message` instead of `kill` + `add`. Cleaned `killed` worker names can also be reused via `swarm(add)`, once every helper it spawned is `killed` too (a `stopped` one still blocks).
-- **Switch models dynamically:** `swarm({ action: "models" })` lists available models (`all: true` bypasses session scope). `swarm({ action: "model", name, model })` switches a `waiting` or `stopped` worker while keeping its conversation (`model` defaults to yours; `name` defaults to caller).
+- **Switch models dynamically:** `swarm({ action: "models" })` lists available models (`all: true` bypasses session scope). `swarm({ action: "model", name, model })` switches a `waiting` or `stopped` worker while keeping its conversation (`model` defaults to yours; `name` defaults to caller). Append `:<thinking>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`) to any `model` in `add` or `model` to set that worker's thinking level, e.g. `"provider/id:high"`.
 
 ## Board & wakeup discipline
 

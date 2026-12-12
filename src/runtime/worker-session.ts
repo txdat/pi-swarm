@@ -88,6 +88,41 @@ export type WorkerThinkingLevel = Extract<
   "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
 >;
 
+const THINKING_LEVELS: ReadonlySet<string> = new Set<WorkerThinkingLevel>([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
+
+export const isWorkerThinkingLevel = (v: unknown): v is WorkerThinkingLevel =>
+  typeof v === "string" && THINKING_LEVELS.has(v);
+
+/**
+ * Resolves Pi's `provider/id[:<thinking>]`. Like Pi, the suffix counts only when the whole
+ * reference names no model, since ids such as `qwen/qwen3-coder:exacto` contain `:`.
+ */
+export const parseModelRef = <M>(
+  ref: string,
+  find: (provider: string, id: string) => M | undefined,
+): { model: M; thinkingLevel?: WorkerThinkingLevel } | undefined => {
+  const lookup = (text: string) => {
+    const slash = text.indexOf("/");
+    return slash <= 0 || slash === text.length - 1
+      ? undefined
+      : find(text.slice(0, slash), text.slice(slash + 1));
+  };
+  const whole = lookup(ref);
+  if (whole !== undefined) return { model: whole };
+  const colon = ref.lastIndexOf(":");
+  const thinkingLevel = ref.slice(colon + 1);
+  if (colon < 0 || !isWorkerThinkingLevel(thinkingLevel)) return undefined;
+  const model = lookup(ref.slice(0, colon));
+  return model === undefined ? undefined : { model, thinkingLevel };
+};
+
 export const SWARM_TOOL_NAMES = ["post_message", "read_board", "swarm_wait", "swarm"] as const;
 
 export const resolveWorkerTools = (
