@@ -10,6 +10,12 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-12
+
+### Added
+
+- **Per-worker thinking level:** any `model` given to `swarm` `add` or `model` may end in Pi's `:<thinking>` suffix (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`), e.g. `"provider/id:high"`, the same form `pi --model` takes. The worker keeps the suffix in its roster `model`, so it holds through revival and shows in `status`; it overrides `workerThinkingLevel` for that worker. As in Pi, the suffix counts only when the whole reference names no model, so ids that contain `:` resolve unchanged. A coordinator switch with a suffix sets the coordinator's thinking level through Pi. A `model` without a suffix behaves exactly as before.
+
 ## [0.3.8] - 2026-12-10
 
 ### Added

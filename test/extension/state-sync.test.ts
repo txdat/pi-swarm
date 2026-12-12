@@ -216,6 +216,30 @@ test("a coordinator swarm(model) switch moves the row through the host's model_s
   assert.equal(await statusModel(instance, "coordinator"), selected);
 });
 
+test("a coordinator swarm(model) switch with a :<thinking> suffix sets the host's thinking level", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start();
+  const selected = harness.modelRefFor("faux-2");
+
+  const switched = parseModel(
+    await instance.call("swarm", { action: "model", model: `${selected}:high` }),
+  );
+
+  assert.equal(switched.model, `${selected}:high`);
+  assert.equal(instance.ctx.model?.id, "faux-2");
+  assert.deepEqual(instance.pi.thinkingLevels, ["high"]);
+  assert.equal(await rosterModel(harness.swarmDir, "coordinator"), selected);
+
+  await instance.call("swarm", { action: "model", model: harness.modelRefFor("faux-1") });
+  assert.deepEqual(instance.pi.thinkingLevels, ["high"]);
+  await assert.rejects(
+    instance.call("swarm", { action: "model", model: "faux/missing:high" }),
+    /unknown model/,
+  );
+  assert.deepEqual(instance.pi.thinkingLevels, ["high"]);
+});
+
 test("a host model switch updates the coordinator row and the model an add without model spawns", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);

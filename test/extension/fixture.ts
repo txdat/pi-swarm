@@ -50,6 +50,7 @@ export interface FakePi {
   sent: { message: Record<string, unknown>; options: Record<string, unknown> | undefined }[];
   sentUser: { content: unknown; options: Record<string, unknown> | undefined }[];
   usages: UsageRecord[];
+  thinkingLevels: string[];
 }
 
 export interface ExtensionInstance {
@@ -277,6 +278,7 @@ export async function createExtensionHarness(
       sent: [],
       sentUser: [],
       usages: [],
+      thinkingLevels: [],
     };
     // The host's own switch, assigned once `emit` exists: it moves `ctx.model` and fires
     // `model_select` for a model it was not already on, the way `pi.setModel` does.
@@ -328,6 +330,9 @@ export async function createExtensionHarness(
         if (!selectable) return false;
         await selectHostModel(model);
         return true;
+      },
+      setThinkingLevel: (level: string) => {
+        pi.thinkingLevels.push(level);
       },
       getAllTools: () => [...pi.tools.values()],
     } as unknown as ExtensionAPI;

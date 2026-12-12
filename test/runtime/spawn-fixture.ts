@@ -34,6 +34,7 @@ export interface SpawnHarnessOptions {
   scopedModels?: () => readonly ModelRef[];
   allModels?: () => readonly ModelRef[];
   recordCommits?: boolean;
+  workerThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 }
 
 export interface RosterCommit {
@@ -92,7 +93,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   await git(repo, ["add", "README.md"]);
   await git(repo, ["commit", "-m", "fixture"]);
 
-  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-2" }] });
+  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-2", reasoning: true }] });
   const model = faux.getModel();
   const models = faux.models.map((entry) => `${entry.provider}/${entry.id}`);
   const modelRuntime = await ModelRuntime.create({
@@ -195,6 +196,9 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     agentDir,
     workerExtensions: options.workerExtensions ?? "none",
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
+    ...(options.workerThinkingLevel === undefined
+      ? {}
+      : { workerThinkingLevel: options.workerThinkingLevel }),
     customTools: (name) => {
       if (actions === undefined) throw new Error("actions not ready");
       return createWorkerTools({ caller: name, actions });

@@ -18,6 +18,7 @@ import { isMonitorName } from "./names.ts";
 import type { ParkedMode, RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import {
   type BaseResourceLoaderFactory,
+  parseModelRef,
   ResourceLoaderCache,
   reopenWorkerSession,
   type SessionFactory,
@@ -643,7 +644,7 @@ export class WorkerRuntime {
     name: string,
     ref: string,
   ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
-    const { model } = await this.#resolveModel(ref);
+    const { model, thinkingLevel } = await this.#resolveModel(ref);
     const member = this.#roster.get(name);
     if (member === undefined) throw new Error(`unknown member "${name}"`);
     if (member.status === "killed") throw new Error(`member "${name}" is killed`);
@@ -663,6 +664,8 @@ export class WorkerRuntime {
     }
 
     await live.session.setModel(model);
+    // Only an explicit suffix overrides the level Pi's `setModel` picks.
+    if (thinkingLevel !== undefined) live.session.setThinkingLevel(thinkingLevel);
     if (name === caller) {
       const updated = await this.#roster.update(name, { model: ref });
       return { model: ref, state: updated.state, switched: "self" };
@@ -807,16 +810,25 @@ export class WorkerRuntime {
     return live === undefined || live.disposed ? undefined : live;
   }
 
-  /** Resolves `provider/id`, creating the model runtime on the first call that needs one. */
-  async #resolveModel(ref: string): Promise<{ model: WorkerModel; sessions: WorkerSessionConfig }> {
+  /**
+   * Resolves `provider/id[:<thinking>]`, creating the model runtime on the first call that needs
+   * one. An explicit thinking level overrides `workerThinkingLevel` for the session it opens.
+   */
+  async #resolveModel(ref: string): Promise<{
+    model: WorkerModel;
+    thinkingLevel?: WorkerThinkingLevel;
+    sessions: WorkerSessionConfig;
+  }> {
     const slash = ref.indexOf("/");
     if (slash <= 0 || slash === ref.length - 1) {
       throw new Error(`model "${ref}" must be "provider/id"`);
     }
     const modelRuntime = this.#options.modelRuntime ?? (await defaultModelRuntime(this.#agentDir));
-    const model = modelRuntime.getModel(ref.slice(0, slash), ref.slice(slash + 1));
-    if (model === undefined) throw new Error(`unknown model "${ref}"`);
-    return { model, sessions: { ...this.#sessions, modelRuntime } };
+    const parsed = parseModelRef(ref, (provider, id) => modelRuntime.getModel(provider, id));
+    if (parsed === undefined) throw new Error(`unknown model "${ref}"`);
+    const sessions: WorkerSessionConfig = { ...this.#sessions, modelRuntime };
+    if (parsed.thinkingLevel !== undefined) sessions.workerThinkingLevel = parsed.thinkingLevel;
+    return { ...parsed, sessions };
   }
 
   #track(promise: Promise<void>): void {

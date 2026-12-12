@@ -9,6 +9,7 @@ import {
   row,
   type SpawnHarness,
   toolResults,
+  waitFor,
 } from "./spawn-fixture.ts";
 
 const MODEL = "faux/faux-1";
@@ -210,4 +211,111 @@ test("a mention that lands during a switch is delivered, not aborted", async (t)
   assert.equal(prompts.length, 2);
   assert.match(prompts[1] ?? "", /@w1 urgent/);
   assert.equal(harness.roster.get("w1")?.status, "active");
+});
+
+test("a :<thinking> suffix sets a spawned worker's thinking level over workerThinkingLevel", async (t) => {
+  const harness = await createSpawnHarness({ workerThinkingLevel: "low" });
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done"), fauxAssistantMessage("done")]);
+  await addWorker(harness, { name: "w1", brief: "work", model: `${ALT}:high` });
+  await addWorker(harness, { name: "w2", brief: "work", model: ALT });
+  await idle(harness, "w1");
+  await idle(harness, "w2");
+
+  assert.equal(harness.options.get("w1")?.thinkingLevel, "high");
+  assert.equal(harness.sessions.get("w1")?.thinkingLevel, "high");
+  assert.equal(harness.sessions.get("w1")?.model?.id, "faux-2");
+  assert.equal(harness.roster.get("w1")?.model, `${ALT}:high`);
+  assert.equal(harness.options.get("w2")?.thinkingLevel, "low");
+});
+
+test("a suffix that is not a thinking level stays part of the model id", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  await assert.rejects(
+    addWorker(harness, { name: "w1", brief: "work", model: `${ALT}:turbo` }),
+    /faux\/faux-2:turbo/,
+  );
+  assert.equal(harness.roster.get("w1"), undefined);
+});
+
+test("switching a waiting worker with a suffix applies the thinking level after the model", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  harness.respond([fauxAssistantMessage("resumed")]);
+  const switched = await harness.actions.model("coordinator", {
+    name: "w1",
+    model: `${ALT}:minimal`,
+  });
+  assert.equal(switched.model, `${ALT}:minimal`);
+  await idle(harness, "w1");
+
+  const session = harness.sessions.get("w1");
+  assert.equal(session?.model?.id, "faux-2");
+  assert.equal(session?.thinkingLevel, "minimal");
+  assert.equal(harness.roster.get("w1")?.model, `${ALT}:minimal`);
+});
+
+test("a stopped worker switched with a suffix revives at that thinking level", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  const firstSession = harness.sessions.get("w1");
+  await harness.runtime.dispose();
+  await harness.roster.update("w1", { status: "stopped" });
+
+  const switched = await harness.actions.model("coordinator", { name: "w1", model: `${ALT}:high` });
+  assert.equal(switched.switched, "stopped");
+  assert.equal(harness.roster.get("w1")?.model, `${ALT}:high`);
+
+  harness.respond([fauxAssistantMessage("back")]);
+  await harness.runtime.post("coordinator", "@w1 resume");
+  await waitFor(
+    () => harness.sessions.get("w1") !== firstSession,
+    (reopened) => reopened,
+    "the revived session",
+  );
+  await idle(harness, "w1");
+  const reopened = harness.sessions.get("w1");
+  assert.equal(reopened?.model?.id, "faux-2");
+  assert.equal(reopened?.thinkingLevel, "high");
+});
+
+test("a coordinator switch with a suffix hands the full reference to the host and records the bare model", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  const switched = await harness.actions.model("coordinator", { model: `${ALT}:high` });
+  assert.equal(switched.model, `${ALT}:high`);
+  assert.deepEqual(harness.coordinatorSwitches, [`${ALT}:high`]);
+  assert.equal(harness.roster.get("coordinator")?.model, ALT);
+});
+
+test("a switch without a suffix leaves Pi's thinking level, ignoring workerThinkingLevel", async (t) => {
+  const harness = await createSpawnHarness({ workerThinkingLevel: "low" });
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await addWorker(harness, { name: "w1", brief: "work", model: `${ALT}:high` });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  harness.respond([fauxAssistantMessage("resumed")]);
+  await harness.actions.model("coordinator", { name: "w1", model: ALT });
+  await idle(harness, "w1");
+  // No Pi default in the test agentDir, so `setModel` keeps the current level, as before suffixes.
+  assert.equal(harness.sessions.get("w1")?.thinkingLevel, "high");
+  assert.equal(harness.roster.get("w1")?.model, ALT);
 });
