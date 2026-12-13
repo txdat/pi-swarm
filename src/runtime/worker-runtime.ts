@@ -897,7 +897,20 @@ export class WorkerRuntime {
     }
     if (live.dispatching || live.session.isStreaming) return;
     this.#roster.setLiveState(name, "waiting");
+    // A worker's reply reaches no one; only its posts do. One that settles idle without ever having
+    // posted would leave its spawner waiting forever, so the spawner hears once. A worker that parked
+    // itself with swarm_wait chose to wait, and a monitor posts only alerts; neither is reported.
+    const silent =
+      !isMonitorName(name) &&
+      !this.#board.isParked(name) &&
+      this.#board.counters(name).lastPostSeq === 0;
     this.#autoPark(name);
+    if (silent) {
+      await this.#report(
+        name,
+        `worker "${name}" ended its turn without posting a result; its reply reaches no one, so mention it to ask for the result`,
+      );
+    }
   }
 
   /**

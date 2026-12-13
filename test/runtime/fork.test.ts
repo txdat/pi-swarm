@@ -10,6 +10,7 @@ import {
 import {
   addWorker,
   awaitRow,
+  awaitSilentNotice,
   createSpawnHarness,
   idle,
   readBoardFile,
@@ -27,6 +28,7 @@ test("a fork copies the source worker's conversation", async (t) => {
   harness.respond([fauxAssistantMessage("w1 finished the first half")]);
   await addWorker(harness, { name: "w1", brief: "start the work" });
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
 
   harness.respond([fauxAssistantMessage("w2 picks up")]);
   const forked = await addWorker(harness, {
@@ -46,7 +48,7 @@ test("a fork copies the source worker's conversation", async (t) => {
   const user = transcriptText(copy, "user");
   assert.deepEqual(user, [
     `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: start the work`,
-    `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#2 coordinator: finish the work`,
+    `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#3 coordinator: finish the work`,
   ]);
   assert.deepEqual(transcriptText(copy, "assistant"), [
     "w1 finished the first half",

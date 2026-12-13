@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { MemberState } from "../../src/board/board-store.ts";
-import { waitFor } from "../runtime/spawn-fixture.ts";
+import { awaitSilentNotice, waitFor } from "../runtime/spawn-fixture.ts";
 import {
   createExtensionHarness,
   type ExtensionInstance,
@@ -156,6 +156,7 @@ test("both tables report identical compact rows for every live member", async (t
     model: harness.modelRef,
   });
   await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
 
   harness.respond([fauxAssistantMessage("also done")]);
   await instance.call("swarm", {
@@ -165,12 +166,13 @@ test("both tables report identical compact rows for every live member", async (t
     model: harness.modelRef,
   });
   await harness.sessionFor("w3").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w3");
   await instance.call("swarm", { action: "kill", name: "w3" });
   await instance.call("post_message", { text: "a note" });
   await instance.call("read_board", {});
 
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 4, mentions_only: false })]),
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 6, mentions_only: false })]),
     fauxAssistantMessage("parked"),
   ]);
   await instance.call("swarm", {
@@ -202,7 +204,7 @@ test("both tables report identical compact rows for every live member", async (t
   );
   assert.equal(rowOf(board.members, "w1").parkedOn, 1);
   assert.equal(rowOf(board.members, "w1").parkedMode, "mentions");
-  assert.equal(rowOf(board.members, "w2").parkedOn, 4);
+  assert.equal(rowOf(board.members, "w2").parkedOn, 6);
   assert.equal(rowOf(board.members, "w2").parkedMode, "anything");
   assert.equal(rowOf(board.members, "w1").workspace.mode, "inherit");
   assert.equal(rowOf(board.members, "w1").workspace.path, harness.repo);

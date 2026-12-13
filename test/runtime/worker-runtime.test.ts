@@ -10,6 +10,7 @@ import { WorkerRuntime } from "../../src/runtime/worker-runtime.ts";
 import type { WorkspaceRecord } from "../../src/workspace/workspace-manager.ts";
 import { exists } from "../../src/workspace/workspace-manager.ts";
 import {
+  awaitSilentNotice,
   createSpawnHarness,
   firstRequest,
   holdSessions,
@@ -202,9 +203,10 @@ test("explicit swarm_wait keeps its mode while plain settle auto-parks mentions-
   harness.respond([fauxAssistantMessage("done")]);
   await add(harness, { name: "w2", brief: "plain" });
   await idle(harness, "w2");
+  await awaitSilentNotice(harness.swarmDir, "w2");
 
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 2, mentions_only: false })]),
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3, mentions_only: false })]),
     fauxAssistantMessage("parked now"),
   ]);
   await add(harness, { name: "w1", brief: "wait" });
@@ -213,7 +215,7 @@ test("explicit swarm_wait keeps its mode while plain settle auto-parks mentions-
   const w1Row = await awaitRow(
     harness,
     "w1",
-    (member) => member.state === "waiting" && member.parkedOn === 2,
+    (member) => member.state === "waiting" && member.parkedOn === 3,
   );
   assert.equal(w1Row.parkedMode, "anything");
 
@@ -224,7 +226,7 @@ test("explicit swarm_wait keeps its mode while plain settle auto-parks mentions-
   const session = harness.sessions.get("w1");
   assert.ok(session !== undefined);
   const toolResults = transcriptText(session, "toolResult");
-  assert.deepEqual(toolResults, ["parked (since=2, mentions_only=false)"]);
+  assert.deepEqual(toolResults, ["parked (since=3, mentions_only=false)"]);
 });
 
 test("a monitor that parks with mentions_only: false wakes on an unmentioned post", async (t) => {
@@ -266,6 +268,7 @@ test("an idle worker auto-parks on settle and wakes once on mention", async (t) 
   harness.respond([fauxAssistantMessage("first done")]);
   await add(harness, { name: "w1", brief: "wait" });
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 1);
 
   let stateAtRequest: string | undefined;
@@ -284,7 +287,7 @@ test("an idle worker auto-parks on settle and wakes once on mention", async (t) 
   const w1Row = await awaitRow(
     harness,
     "w1",
-    (member) => member.state === "waiting" && member.parkedOn === 2,
+    (member) => member.state === "waiting" && member.parkedOn === 3,
   );
   assert.equal(w1Row.parkedMode, "mentions");
 
@@ -653,6 +656,61 @@ test("a failed turn returns the worker to waiting, auto-parks, and notifies its 
   assert.match(post.text, /quota exhausted/);
 });
 
+test("a worker whose brief turn settles without posting notifies its spawner once", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("my result, as a reply only")]);
+  await add(harness, { name: "w1", brief: "review" });
+  await idle(harness, "w1");
+
+  const notice = await waitFor(
+    () => lastPost(harness),
+    (candidate) => candidate.member === "w1",
+    "the silent-worker notice",
+  );
+  assert.deepEqual(notice.mentions, ["coordinator"]);
+  assert.match(notice.text, /worker "w1" ended its turn without posting a result/);
+  const w1Row = await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  assert.equal(w1Row.parkedOn, 1);
+  assert.equal(w1Row.parkedMode, "mentions");
+
+  harness.respond([fauxAssistantMessage("still only a reply")]);
+  await harness.runtime.post("coordinator", "@w1 post your result");
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 3);
+  assert.equal(
+    (await readBoardFile(harness.swarmDir)).filter((post) => post.member === "w1").length,
+    1,
+  );
+});
+
+test("a worker that posts its result, or parks itself, sends no silent-worker notice", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator [done] ok" })]),
+    fauxAssistantMessage("posted"),
+  ]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })]),
+    fauxAssistantMessage("parked"),
+  ]);
+  await add(harness, { name: "w2", brief: "wait for a mention" });
+  await idle(harness, "w2");
+  await awaitRow(harness, "w2", (member) => member.state === "waiting");
+
+  const posts = await readBoardFile(harness.swarmDir);
+  assert.deepEqual(
+    posts.filter((post) => post.member !== "coordinator").map((post) => post.text),
+    ["@coordinator [done] ok"],
+  );
+});
+
 test("a failure report over MAX_POST_CHARS keeps its full text in a note", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
@@ -686,13 +744,14 @@ test("a failed turn after its spawner was killed notifies the coordinator", asyn
   harness.respond([fauxAssistantMessage("lead")]);
   await add(harness, { name: "w1", brief: "lead" });
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 2 })]),
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })]),
     fauxAssistantMessage("helper parked"),
   ]);
   await harness.actions.add("w1", { name: "h1", brief: "help", model: MODEL });
   await idle(harness, "h1");
-  await awaitRow(harness, "h1", (member) => member.state === "waiting" && member.parkedOn === 2);
+  await awaitRow(harness, "h1", (member) => member.state === "waiting" && member.parkedOn === 3);
 
   await harness.actions.kill("coordinator", "w1");
   harness.respond([
@@ -758,11 +817,13 @@ test("a denied kill changes no roster, board, or park state", async (t) => {
   harness.respond([fauxAssistantMessage("one")]);
   await add(harness, { name: "w1", brief: "lead" });
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
   harness.respond([fauxAssistantMessage("two")]);
   await add(harness, { name: "w2", brief: "peer" });
   await idle(harness, "w2");
+  await awaitSilentNotice(harness.swarmDir, "w2");
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })]),
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 5 })]),
     fauxAssistantMessage("parked"),
   ]);
   await harness.actions.add("w1", { name: "h1", brief: "help", model: MODEL });
@@ -780,7 +841,7 @@ test("a denied kill changes no roster, board, or park state", async (t) => {
     before.members.map((member) => [member.name, member.state]),
   );
   assert.equal((await readBoardFile(harness.swarmDir)).length, postsBefore);
-  assert.equal(row(after, "h1").parkedOn, 3);
+  assert.equal(row(after, "h1").parkedOn, 5);
 
   const killed = (await harness.actions.kill("w1", "h1")).killed[0];
   assert.equal(killed?.name, "h1");
@@ -962,13 +1023,16 @@ test("a batch spawns its workers concurrently under the bound", async (t) => {
     briefs.map((post) => post.text),
     names.map((name) => `@${name} work`),
   );
-  for (const [index, member] of added.members.entries()) {
+  // Briefs post in input order; silent-worker notices from early members may land between them.
+  let previous = 0;
+  for (const member of added.members) {
     const mine = briefs.filter(
       (post) => post.mentions.length === 1 && post.mentions[0] === member.name,
     );
     assert.equal(mine.length, 1);
     assert.equal(mine[0]?.seq, member.briefSeq);
-    assert.equal(member.briefSeq, index + 1);
+    assert.ok((member.briefSeq ?? 0) > previous, `${member.name} briefed out of input order`);
+    previous = member.briefSeq ?? 0;
   }
 });
 
@@ -1004,8 +1068,10 @@ test("a name that fails mid-batch rolls back only its own workspace and session"
 
   const created = await worktrees(harness.repo);
   assert.deepEqual(created.map((target) => path.basename(target)).sort(), ["team-1", "team-3"]);
-  const posts = await readBoardFile(harness.swarmDir);
-  assert.deepEqual(posts.map((post) => post.text).sort(), ["@team-1 work", "@team-3 work"]);
+  const briefs = (await readBoardFile(harness.swarmDir)).filter(
+    (post) => post.member === "coordinator",
+  );
+  assert.deepEqual(briefs.map((post) => post.text).sort(), ["@team-1 work", "@team-3 work"]);
 });
 
 test("a failed spawn keeps the row its unremovable workspace is recorded on", async (t) => {
@@ -1135,12 +1201,15 @@ test("each member of a batch is briefed exactly once", async (t) => {
     added.members.map((member) => member.name),
     ["team-1", "team-2", "team-3"],
   );
-  assert.deepEqual(
-    added.members.map((member) => member.briefSeq),
-    [1, 2, 3],
+  const briefs = (await readBoardFile(harness.swarmDir)).filter(
+    (post) => post.member === "coordinator",
   );
   assert.deepEqual(
-    (await readBoardFile(harness.swarmDir)).map((post) => post.text),
+    added.members.map((member) => member.briefSeq),
+    briefs.map((post) => post.seq),
+  );
+  assert.deepEqual(
+    briefs.map((post) => post.text),
     ["@team-1 do\n\nTarget: alpha", "@team-2 do\n\nTarget: beta", "@team-3 do\n\nTarget: gamma"],
   );
 });
@@ -1158,6 +1227,7 @@ test("a mention the worker reads with read_board during its turn starts no secon
   ]);
   await add(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 2);
 
   assert.equal((harness.prompts.get("w1") ?? []).length, 1);
@@ -1166,9 +1236,9 @@ test("a mention the worker reads with read_board during its turn starts no secon
   harness.respond([fauxAssistantMessage("took it")]);
   await harness.runtime.post("coordinator", "@w1 next");
   await idle(harness, "w1");
-  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 3);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 4);
   const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
-  assert.deepEqual(dispatched.slice(1), ["#3 coordinator: @w1 next"]);
+  assert.deepEqual(dispatched.slice(1), ["#4 coordinator: @w1 next"]);
 });
 
 test("a mid-turn mention the worker's read_board skipped is still delivered after the turn", async (t) => {
@@ -1245,6 +1315,7 @@ test("a read mention in an anything-mode turn does not keep the worker watching"
     "the anything-mode wake",
   );
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 3);
 
   // A later mention starts one turn; an unmentioned post during it must not start another.
@@ -1257,12 +1328,12 @@ test("a read mention in an anything-mode turn does not keep the worker watching"
   ]);
   await harness.runtime.post("coordinator", "@w1 next");
   await idle(harness, "w1");
-  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 5);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 6);
   await new Promise((resolve) => setTimeout(resolve, 50));
   await idle(harness, "w1");
 
   const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
-  assert.deepEqual(dispatched.slice(1), ["#2 coordinator: plain", "#4 coordinator: @w1 next"]);
+  assert.deepEqual(dispatched.slice(1), ["#2 coordinator: plain", "#5 coordinator: @w1 next"]);
 });
 
 test("a wake for a post an idle worker already read parks it again without a turn", async (t) => {
@@ -1405,6 +1476,7 @@ test("spawn brief longer than MAX_POST_CHARS is posted to the board untruncated 
 
   await add(harness, { name: "w2", brief: "helper" });
   await idle(harness, "w2");
+  await awaitSilentNotice(harness.swarmDir, "w2");
 
   const longBrief = `${"x".repeat(2400)} end @w2`;
   const added = await add(harness, { name: "w1", brief: longBrief });
@@ -1412,11 +1484,11 @@ test("spawn brief longer than MAX_POST_CHARS is posted to the board untruncated 
 
   assert.deepEqual(added.members[0]?.briefWarnings, []);
   const posts = await readBoardFile(harness.swarmDir);
-  assert.equal(posts[1]?.text, `@w1 ${longBrief}`);
-  assert.deepEqual(posts[1]?.mentions, ["w1", "w2"]);
+  assert.equal(posts[2]?.text, `@w1 ${longBrief}`);
+  assert.deepEqual(posts[2]?.mentions, ["w1", "w2"]);
   assert.equal(
     harness.prompts.get("w1")?.[0]?.text,
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#2 coordinator: ${longBrief}`,
+    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#3 coordinator: ${longBrief}`,
   );
 });
 

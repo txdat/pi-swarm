@@ -3,7 +3,13 @@ import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { createSpawnHarness, idle, readBoardFile, type SpawnHarness } from "./spawn-fixture.ts";
+import {
+  awaitSilentNotice,
+  createSpawnHarness,
+  idle,
+  readBoardFile,
+  type SpawnHarness,
+} from "./spawn-fixture.ts";
 
 const boundTool = (harness: SpawnHarness, member: string, name: string): ToolDefinition => {
   const tool = (harness.tools.get(member) ?? []).find((entry) => entry.name === name);
@@ -88,6 +94,7 @@ test("two workers share a byte-identical system prompt while identity sits in ea
     workspace: "inherit",
   });
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await harness.actions.add("coordinator", {
     name: "w2",
     brief: "other work",
@@ -117,14 +124,18 @@ test("two workers share a byte-identical system prompt while identity sits in ea
   );
   assert.equal(
     harness.prompts.get("w2")?.[0]?.text,
-    `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#2 coordinator: other work`,
+    `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#3 coordinator: other work`,
   );
 });
 
 test("tools return compact text outputs for post_message, read_board, swarm_wait, and swarm", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("ready")]);
+  // The worker parks itself, so no silent-worker notice lands among the posts below.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
+    fauxAssistantMessage("ready"),
+  ]);
 
   const addText = await callTool(harness, "coordinator", "swarm", {
     action: "add",

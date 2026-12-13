@@ -187,8 +187,11 @@ test("two mentions sharing one free slot open one revival and refuse the other",
 
   await harness.runtime.post("coordinator", "@w1 @w2 wake up");
   const notice = await waitFor(
-    () => readBoardFile(harness.swarmDir).then((posts) => posts.at(-1)),
-    (post) => post?.text.includes("was not revived") === true,
+    () =>
+      readBoardFile(harness.swarmDir).then((posts) =>
+        posts.find((post) => post.text.includes("was not revived")),
+      ),
+    (post) => post !== undefined,
     "the cap notice",
   );
   assert.ok(notice !== undefined);

@@ -332,6 +332,18 @@ export async function waitFor<T>(
   }
 }
 
+/** Waits for the notice a worker's runtime posts when it settles idle without ever having posted. */
+export const awaitSilentNotice = (swarmDir: string, name: string): Promise<BoardPost> =>
+  waitFor(
+    async () =>
+      (await readBoardFile(swarmDir)).find(
+        (post) =>
+          post.member === name && post.text.includes(`worker "${name}" ended its turn without`),
+      ),
+    (post) => post !== undefined,
+    `the silent-worker notice of "${name}"`,
+  ) as Promise<BoardPost>;
+
 const parseBoardLines = (contents: string): BoardPost[] =>
   contents
     .split("\n")

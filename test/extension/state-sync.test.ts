@@ -6,7 +6,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import type { SwarmPanel } from "../../src/ui/panel.ts";
-import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
+import { awaitSilentNotice, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 import {
   boardLine,
   coordinator,
@@ -577,6 +577,7 @@ test("restore wake with >25 unread posts surfaces omitted-posts hint for worker 
     model: harness.modelRef,
   });
   await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
   const w1SessionFile = harness.sessionFor("w1").sessionFile;
   await first.emit("session_shutdown", { reason: "reload" });
 
@@ -610,7 +611,11 @@ test("restore wake with >25 unread posts surfaces omitted-posts hint for worker 
   }
   await writeFile(path.join(harness.swarmDir, "board.jsonl"), boardFile(lines));
 
-  harness.respond([fauxAssistantMessage("caught up")]);
+  // w1 parks itself, so no silent-worker notice joins the coordinator's capped burst.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
+    fauxAssistantMessage("caught up"),
+  ]);
   const second = await harness.start({ sessionId: harness.sessionId });
   await waitFor(
     () => (harness.prompts.get("w1") ?? []).length,
