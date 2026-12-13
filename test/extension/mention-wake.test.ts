@@ -3,7 +3,13 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { readBoardFile, toolResults, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
+import {
+  awaitSilentNotice,
+  readBoardFile,
+  toolResults,
+  transcriptText,
+  waitFor,
+} from "../runtime/spawn-fixture.ts";
 import {
   createExtensionHarness,
   type ExtensionHarness,
@@ -80,6 +86,7 @@ test("a mention wakes a live worker that ended its turn without parking", async 
     model: harness.modelRef,
   });
   await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
 
   const idle = await idleRow(instance, "w1");
   assert.equal(idle.readSeq, 1);
@@ -97,7 +104,7 @@ test("a mention wakes a live worker that ended its turn without parking", async 
   );
   assert.deepEqual(promptsFor(harness, "w1"), [
     briefPrompt(harness, "w1", 1, "do the first job"),
-    "#2 coordinator: @w1 do the second job",
+    "#3 coordinator: @w1 do the second job",
   ]);
   await harness.sessionFor("w1").waitForIdle();
 
@@ -105,7 +112,7 @@ test("a mention wakes a live worker that ended its turn without parking", async 
   assert.equal(countIn(transcriptText(session, "user"), "do the second job"), 1);
   const taken = await waitFor(
     () => boardRow(instance, "w1"),
-    (row) => row.state === "waiting" && row.readSeq >= 2,
+    (row) => row.state === "waiting" && row.readSeq >= 3,
     "the delivered row of the woken worker",
   );
   assert.equal(taken.parkedOn, taken.readSeq);
@@ -114,7 +121,11 @@ test("a mention wakes a live worker that ended its turn without parking", async 
 test("the post observer does not hand a post back to the member that wrote it", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("acknowledged")]);
+  // w1 parks itself, so no silent-worker notice reaches the coordinator.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
+    fauxAssistantMessage("acknowledged"),
+  ]);
   const instance = await harness.start();
   await instance.call("swarm", {
     action: "add",
@@ -277,6 +288,7 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
     model: harness.modelRef,
   });
   await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await first.emit("session_shutdown", { reason: "reload" });
   const second = await harness.start({ sessionId: harness.sessionId });
   assert.equal((await boardRow(second, "w1")).state, "stopped");
@@ -297,7 +309,7 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
   // to this same reopen; its durable line is that proof.
   await waitFor(
     () => readBoardFile(harness.swarmDir),
-    (posts) => posts.some((post) => post.seq === 3),
+    (posts) => posts.some((post) => post.seq === 4),
     "the post that lands inside the revival window",
   );
 
@@ -305,9 +317,9 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
   const reviving = await revivingP;
   const inside = await insideP;
   assert.deepEqual(reviving.warnings, []);
-  assert.equal(reviving.seq, 2);
+  assert.equal(reviving.seq, 3);
   assert.deepEqual(inside.warnings, []);
-  assert.equal(inside.seq, 3);
+  assert.equal(inside.seq, 4);
   await waitFor(
     () => harness.sessionsFor("w1").length,
     (count) => count === 2,
@@ -322,7 +334,7 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
   await harness.sessionFor("w1").waitForIdle();
   await waitFor(
     () => boardRow(second, "w1"),
-    (row) => row.state === "waiting" && row.readSeq >= 3,
+    (row) => row.state === "waiting" && row.readSeq >= 4,
     "the delivered row of the revived worker",
   );
 
@@ -330,8 +342,8 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
   // landed while its revival ran. The post inside the window is not dropped and not sent twice.
   assert.deepEqual(promptsFor(harness, "w1"), [
     briefPrompt(harness, "w1", 1, "work"),
-    "#2 coordinator: @w1 resume the plan",
-    "#3 coordinator: @w1 and then the second part",
+    "#3 coordinator: @w1 resume the plan",
+    "#4 coordinator: @w1 and then the second part",
   ]);
   const revived = harness.sessionFor("w1");
   assert.equal(countIn(transcriptText(revived, "user"), "resume the plan"), 1);
@@ -341,7 +353,7 @@ test("a mention posted while a stopped worker's revival runs is delivered once i
     "back on it",
     "second part done",
   ]);
-  assert.equal((await boardRow(second, "w1")).parkedOn, 3);
+  assert.equal((await boardRow(second, "w1")).parkedOn, 4);
 });
 
 test("an @all post wakes each live member once", async (t) => {
@@ -355,21 +367,23 @@ test("an @all post wakes each live member once", async (t) => {
     brief: "first",
     model: harness.modelRef,
   });
+  await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await instance.call("swarm", {
     action: "add",
     name: "w2",
     brief: "second",
     model: harness.modelRef,
   });
-  await harness.sessionFor("w1").waitForIdle();
   await harness.sessionFor("w2").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w2");
 
   const first = await idleRow(instance, "w1");
   const second = await idleRow(instance, "w2");
   assert.equal(first.readSeq, 1);
-  assert.equal(second.readSeq, 2);
+  assert.equal(second.readSeq, 3);
   assert.deepEqual(promptsFor(harness, "w1"), [briefPrompt(harness, "w1", 1, "first")]);
-  assert.deepEqual(promptsFor(harness, "w2"), [briefPrompt(harness, "w2", 2, "second")]);
+  assert.deepEqual(promptsFor(harness, "w2"), [briefPrompt(harness, "w2", 3, "second")]);
 
   harness.respond([fauxAssistantMessage("looked"), fauxAssistantMessage("looked")]);
   const receipt = await post(instance, "@all take a look");
@@ -382,22 +396,22 @@ test("an @all post wakes each live member once", async (t) => {
   );
   assert.deepEqual(promptsFor(harness, "w1"), [
     briefPrompt(harness, "w1", 1, "first"),
-    "#3 coordinator: @all take a look",
+    "#5 coordinator: @all take a look",
   ]);
   assert.deepEqual(promptsFor(harness, "w2"), [
-    briefPrompt(harness, "w2", 2, "second"),
-    "#3 coordinator: @all take a look",
+    briefPrompt(harness, "w2", 3, "second"),
+    "#5 coordinator: @all take a look",
   ]);
   await harness.sessionFor("w1").waitForIdle();
   await harness.sessionFor("w2").waitForIdle();
 
   const woken = await waitFor(
     () => boardRow(instance, "w2"),
-    (row) => row.readSeq >= 3,
+    (row) => row.readSeq >= 5,
     "the delivered row of the visible member",
   );
-  assert.ok(woken.readSeq >= 3);
-  assert.ok((await boardRow(instance, "w1")).readSeq >= 3);
+  assert.ok(woken.readSeq >= 5);
+  assert.ok((await boardRow(instance, "w1")).readSeq >= 5);
 });
 
 test("a mention of a killed member still warns and wakes the live member beside it", async (t) => {
@@ -434,17 +448,17 @@ test("a mention of a killed member still warns and wakes the live member beside 
   );
   assert.deepEqual(promptsFor(harness, "w1"), [
     briefPrompt(harness, "w1", 1, "first"),
-    "#3 coordinator: @w1 @w2 please continue",
+    `#${receipt.seq} coordinator: @w1 @w2 please continue`,
   ]);
   assert.equal(promptsFor(harness, "w2").length, 1);
   await harness.sessionFor("w1").waitForIdle();
 
   const row = await waitFor(
     () => boardRow(instance, "w1"),
-    (entry) => entry.readSeq >= 3,
+    (entry) => entry.readSeq >= receipt.seq,
     "the delivered row beside the killed member",
   );
-  assert.ok(row.readSeq >= 3);
+  assert.ok(row.readSeq >= receipt.seq);
   const view = parseStatus(await instance.call("read_board", { status: true }));
   assert.equal(view.killedCount, 1);
   assert.equal(
@@ -602,7 +616,13 @@ test("a mention posted while a failed revival runs is reported instead of droppe
 test("rapid sibling @coordinator posts coalesce into a single swarm_wake sendMessage", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("ready-1"), fauxAssistantMessage("ready-2")]);
+  // Each worker parks itself, so no silent-worker notice reaches the coordinator under test.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
+    fauxAssistantMessage("ready-1"),
+    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
+    fauxAssistantMessage("ready-2"),
+  ]);
   const instance = await harness.start();
   await instance.call("swarm", { action: "add", name: "w1", brief: "s1", model: harness.modelRef });
   await harness.sessionFor("w1").waitForIdle();
@@ -688,7 +708,13 @@ test("a @coordinator post between flushCoordinatorWake and agent_start is never 
 test("mid-turn read_board or swarm_wait suppresses redundant swarm_wake follow-ups at agent_settled", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("ready-1"), fauxAssistantMessage("ready-2")]);
+  // Each worker parks itself, so no silent-worker notice reaches the coordinator under test.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
+    fauxAssistantMessage("ready-1"),
+    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
+    fauxAssistantMessage("ready-2"),
+  ]);
   const instance = await harness.start();
   await instance.call("swarm", { action: "add", name: "w1", brief: "s1", model: harness.modelRef });
   await harness.sessionFor("w1").waitForIdle();

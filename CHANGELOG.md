@@ -10,6 +10,12 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-13
+
+### Fixed
+
+- **A worker that ends without posting no longer stalls its spawner silently:** a worker's reply reaches no one, so a worker that settled after its brief without ever calling `post_message` left its spawner parked on a result that never came, with nothing on the board to show why. The runtime now posts one notice for such a worker, `@<spawner> worker "<name>" ended its turn without posting a result …`, which wakes the spawner. It fires once per worker, never for a worker that parked itself with `swarm_wait` or for `monitor`/`monitor-N`. The worker system prompt now says replies reach no one and that results go on the board even when a brief asks for a final answer. ([#142](https://github.com/txdat/pi-swarm/issues/142))
+
 ## [0.3.9] - 2026-12-12
 
 ### Added

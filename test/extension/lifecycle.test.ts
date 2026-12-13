@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { COORDINATOR_SWARM_GUARD } from "../../src/extension/index.ts";
-import { transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
+import { awaitSilentNotice, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 import {
   boardLine,
   coordinator,
@@ -152,6 +152,7 @@ test("a reload restores the board, the roster, and the stopped transitions", asy
   const first = await harness.start();
   await spawn(first, harness.modelRef);
   await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await first.call("swarm", { action: "title", title: "T" });
   await first.emit("session_shutdown", { reason: "reload" });
 
@@ -162,12 +163,18 @@ test("a reload restores the board, the roster, and the stopped transitions", asy
   assert.equal(restored.members.find((entry) => entry.name === "w1")?.state, "stopped");
   const posts = parsePosts(await second.call("read_board", {}));
   assert.deepEqual(
-    posts.posts.map((post) => [post.seq, post.text]),
-    [[1, "@w1 work"]],
+    posts.posts.map((post) => [post.seq, post.member]),
+    [
+      [1, "coordinator"],
+      [2, "w1"],
+    ],
   );
+  assert.equal(posts.posts[0]?.text, "@w1 work");
+  assert.match(posts.posts[1]?.text ?? "", /^@coordinator worker "w1" ended its turn without/);
   assert.equal(harness.sessionsFor("w1").length, 1);
   const view = parseStatus(await second.call("read_board", { status: true }));
-  assert.equal(view.members.find((entry) => entry.name === "coordinator")?.parkedOn, 0);
+  // The coordinator was handed w1's notice, so it restores parked after it.
+  assert.equal(view.members.find((entry) => entry.name === "coordinator")?.parkedOn, 2);
   assert.equal(view.members.find((entry) => entry.name === "w1")?.parkedOn, 1);
 });
 
@@ -178,6 +185,7 @@ test("a mention after a reload revives a stopped worker with its history", async
   const first = await harness.start();
   await spawn(first, harness.modelRef);
   await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
   const firstSession = harness.sessionFor("w1");
   await first.emit("session_shutdown", { reason: "reload" });
   const second = await harness.start({ sessionId: harness.sessionId });
@@ -205,12 +213,12 @@ test("a mention after a reload revives a stopped worker with its history", async
   assert.equal(revived.sessionFile, firstSession.sessionFile);
   assert.deepEqual(transcriptText(revived, "user"), [
     `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: work`,
-    "#2 coordinator: @w1 resume the plan",
+    "#3 coordinator: @w1 resume the plan",
   ]);
   assert.deepEqual(transcriptText(revived, "assistant"), ["acknowledged", "back on it"]);
   const dispatched = harness.prompts.get("w1") ?? [];
   assert.equal(dispatched.length, 2);
-  assert.deepEqual(dispatched[1].text, "#2 coordinator: @w1 resume the plan");
+  assert.deepEqual(dispatched[1].text, "#3 coordinator: @w1 resume the plan");
   assert.equal(
     (dispatched[1].options as { expandPromptTemplates?: boolean }).expandPromptTemplates,
     false,
@@ -390,15 +398,16 @@ test("headless mode makes no UI calls while tools stay operational", async (t) =
   const instance = await harness.start({ mode: "json" });
   await spawn(instance, harness.modelRef);
   await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
   const receipt = parsePost(await instance.call("post_message", { text: "hello" }));
   const posts = parsePosts(await instance.call("read_board", {}));
   await instance.emit("session_shutdown", { reason: "reload" });
 
-  assert.equal(receipt.seq, 2);
+  assert.equal(receipt.seq, 3);
   assert.deepEqual(receipt.warnings, []);
   assert.deepEqual(
     posts.posts.map((post) => post.seq),
-    [1, 2],
+    [1, 2, 3],
   );
   assert.deepEqual(instance.uiCalls.notify, []);
   assert.deepEqual(instance.uiCalls.setWidget, []);
@@ -578,7 +587,11 @@ test("a mention dispatched to the settle park is not handed over again at the ne
 test("a settle never replaces an explicit swarm_wait with mentions_only false", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("acknowledged")]);
+  // w1 parks itself, so no silent-worker notice wakes the coordinator under test.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
+    fauxAssistantMessage("acknowledged"),
+  ]);
   const instance = await harness.start();
   await spawn(instance, harness.modelRef, "w1");
   await harness.sessionFor("w1").waitForIdle();

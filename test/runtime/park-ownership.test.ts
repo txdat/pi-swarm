@@ -6,6 +6,7 @@ import { readRoster } from "./fixture.ts";
 import {
   addWorker,
   awaitRow,
+  awaitSilentNotice,
   createSpawnHarness,
   idle,
   row,
@@ -27,6 +28,7 @@ const settledWorker = async (harness: SpawnHarness): Promise<void> => {
   harness.respond([fauxAssistantMessage("standing by")]);
   await addWorker(harness, { name: "w1", brief: "stand by" });
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
 };
 
@@ -50,12 +52,12 @@ test("a live member's reported park is the board's, never the roster's copy", as
   const boardUpdated = boardRow(harness, "w1");
   assert.deepEqual(park, {
     status: "parked",
-    since: 1,
+    since: 2,
     mentionsOnly: false,
-    note: "since clamped from 5 to board head 1",
+    note: "since clamped from 5 to board head 2",
   });
   for (const reported of [updated, boardUpdated]) {
-    assert.equal(reported.parkedOn, 1);
+    assert.equal(reported.parkedOn, 2);
     assert.equal(reported.parkedMode, "anything");
   }
 });

@@ -4,7 +4,7 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path";
 import test from "node:test";
 import { WorkspaceManager } from "../../src/workspace/workspace-manager.ts";
-import { worktrees } from "../runtime/spawn-fixture.ts";
+import { awaitSilentNotice, worktrees } from "../runtime/spawn-fixture.ts";
 import {
   coordinator,
   createExtensionHarness,
@@ -311,6 +311,7 @@ test("a reload keeps the session directory the next start restores, and its quit
   const first = await harness.start();
   await first.call("swarm", { action: "add", name: "w1", brief: "work", model: harness.modelRef });
   await harness.sessionFor("w1").waitForIdle();
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await first.call("swarm", { action: "title", title: "T" });
 
   await first.emit("session_shutdown", { reason: "reload" });
@@ -321,9 +322,13 @@ test("a reload keeps the session directory the next start restores, and its quit
   assert.equal(restored.members.find((entry) => entry.name === "w1")?.state, "stopped");
   const posts = parsePosts(await second.call("read_board", {}));
   assert.deepEqual(
-    posts.posts.map((post) => [post.seq, post.text]),
-    [[1, "@w1 work"]],
+    posts.posts.map((post) => [post.seq, post.member]),
+    [
+      [1, "coordinator"],
+      [2, "w1"],
+    ],
   );
+  assert.equal(posts.posts[0]?.text, "@w1 work");
   assert.equal(harness.sessionsFor("w1").length, 1);
   assert.match(await readFile(path.join(harness.swarmDir, "board.jsonl"), "utf8"), /@w1 work/);
 

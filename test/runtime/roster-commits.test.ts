@@ -6,6 +6,7 @@ import { readRoster } from "./fixture.ts";
 import {
   addWorker,
   awaitRow,
+  awaitSilentNotice,
   createSpawnHarness,
   idle,
   type RosterCommit,
@@ -89,6 +90,7 @@ test("0 roster.json writes occur across working <-> waiting, park, and wake cycl
   harness.respond([fauxAssistantMessage("standing by")]);
   await addWorker(harness, { name: "w1", brief: "stand by" });
   await idle(harness, "w1");
+  await awaitSilentNotice(harness.swarmDir, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
 
   harness.clearCommits();
@@ -105,7 +107,7 @@ test("0 roster.json writes occur across working <-> waiting, park, and wake cycl
     "w1 prompted",
   );
   await idle(harness, "w1");
-  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 2);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 3);
 
   assert.deepEqual(harness.commits, []);
   const stored = await storedRow(harness, "w1");
@@ -115,7 +117,7 @@ test("0 roster.json writes occur across working <-> waiting, park, and wake cycl
   const board = boardRow(harness, "w1");
   const status = await row(harness, "w1");
   for (const reported of [board, status]) {
-    assert.equal(reported.parkedOn, 2);
+    assert.equal(reported.parkedOn, 3);
     assert.equal(reported.parkedMode, "mentions");
   }
 });
