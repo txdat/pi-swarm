@@ -22,7 +22,7 @@ A standalone, thin [Pi](https://pi.dev) package adapting Antigravity's (`agy`) n
 The package ships plain ESM JavaScript in `dist/`, built from `src/`; `package.json` points `pi.extensions` at `./dist/extension/index.js`.
 
 ```sh
-# Local checkout — `npm install` runs the build (prepare), or run it explicitly
+# Local checkout — `npm install` installs the typecheck SDK into devtools/ and runs the build (prepare)
 npm install
 npm run build
 pi install .
@@ -31,7 +31,7 @@ pi install .
 pi -e .
 ```
 
-npm sources publish `dist/` through `prepack`, and git sources build it through `prepare`, so no extra step is needed there. After editing `src/`, run `npm run build` again before `pi install .`, `pi -e .`, or `/reload`.
+npm sources publish `dist/` and git sources build it, both through `prepare`, so no extra step is needed there. The Pi packages are optional peers that the host provides: they are never installed into this package's `node_modules`, where they would shadow the host's own copy. The SDK that typecheck and tests use lives in `devtools/node_modules` instead (`npm run devtools`). After editing `src/`, run `npm run build` again before `pi install .`, `pi -e .`, or `/reload`.
 
 ## Usage
 
