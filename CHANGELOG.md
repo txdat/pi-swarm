@@ -12,6 +12,10 @@ heading.
 
 ### Fixed
 
+- **A failed board write no longer breaks the board for good:** when writing a batch of posts to `board.jsonl` failed after the bytes reached the file (a failed `fsync`, or a short write on a full disk), the posts were rejected but stayed on disk, and the next post reused their `seq`. The board then held a duplicate `seq` or a torn line in the middle, and the session could not be reopened. A failed batch is now cut back off the file before anything else is written, so the next post reuses its `seq` cleanly. If even that cut fails, the board refuses further posts for the rest of the session, which keeps the file loadable when the session is reopened.
+
+### Fixed
+
 - **A worker's `[done]` result reaches its spawner even without a mention:** a worker that posted its result without `@<spawner>` left a spawner parked with `swarm_wait` (mentions only) waiting forever on a result already on the board, with nothing to say why. A worker post (not a `monitor`/`monitor-N` one, whose posts are only alerts) that starts with `[done]` is now addressed to the worker's spawner, or to the coordinator once that spawner is killed, as a mention would be: it wakes a parked or running spawner once, with the post itself, and a `read_board` tail read no longer skips it unseen. Other unmentioned posts still wake no one, and the coordinator's own unaddressed `[done]` still only ends the run for the watchdog. ([#144](https://github.com/txdat/pi-swarm/issues/144))
 
 ## [0.3.10] - 2026-12-13
