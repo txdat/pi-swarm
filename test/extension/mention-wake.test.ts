@@ -550,6 +550,41 @@ test("a mention of the coordinator wakes it without a warning", async (t) => {
   assert.equal(instance.pi.sent.length, 1);
 });
 
+test("a worker's [done] result without a mention wakes the parked coordinator once (#144)", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([
+      fauxToolCall("post_message", { text: "[done] review-feature pr2.spec.md: NEEDS CHANGES" }),
+    ]),
+    fauxAssistantMessage("posted"),
+  ]);
+  const instance = await harness.start();
+  await instance.call("swarm_wait", { since: 0 });
+  await instance.call("swarm", {
+    action: "add",
+    name: "plan-reviewer",
+    brief: "review pr2",
+    model: harness.modelRef,
+  });
+
+  await waitFor(
+    () => instance.pi.sent.length,
+    (count) => count === 1,
+    "the coordinator wake",
+  );
+  await harness.sessionFor("plan-reviewer").waitForIdle();
+  await idleRow(instance, "plan-reviewer");
+
+  const [wake] = instance.pi.sent;
+  assert.equal(wake.message.customType, "swarm_wake");
+  assert.equal(
+    wake.message.content,
+    "#2 plan-reviewer: [done] review-feature pr2.spec.md: NEEDS CHANGES",
+  );
+  assert.equal(instance.pi.sent.length, 1);
+});
+
 test("a mention posted while a failed revival runs is reported instead of dropped", async (t) => {
   // The same window, but the reopen throws once it is let through: both mentions were handed to a
   // revival that could not deliver them, so both receipts must say so instead of looking delivered.

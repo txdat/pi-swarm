@@ -7,7 +7,7 @@ import {
   truncate,
 } from "node:fs/promises";
 import path from "node:path";
-import { matchesNumberedGroup } from "../runtime/names.ts";
+import { isMonitorName, matchesNumberedGroup } from "../runtime/names.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 
 /**
@@ -845,14 +845,15 @@ export class BoardStore {
    * spawned. A worker's leading `[done]` post goes to its spawner even without a mention, since a
    * result that mentions no one would otherwise leave the spawner parked forever (#144). It goes to
    * the coordinator once the spawner is killed, as the runtime's own notices do. The coordinator
-   * has no spawner, so its unaddressed `[done]` still only ends the run for the watchdog.
+   * has no spawner, so its unaddressed `[done]` still only ends the run for the watchdog, and a
+   * monitor posts only alerts, so its `[done]` addresses no one, as in the runtime's notices.
    */
   #addresses(name: string, post: BoardPost, members: () => readonly BoardMember[]): boolean {
     if (name === post.member) return false;
     if (post.mentions.some((token) => token === "all" || matchesMentionToken(token, name))) {
       return true;
     }
-    if (!DONE_PREFIX.test(post.text.trim())) return false;
+    if (isMonitorName(post.member) || !DONE_PREFIX.test(post.text.trim())) return false;
     const roster = members();
     const spawner = roster.find((member) => member.name === post.member)?.spawner ?? null;
     if (spawner === null) return false;

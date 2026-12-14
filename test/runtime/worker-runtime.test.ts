@@ -711,6 +711,49 @@ test("a worker that posts its result, or parks itself, sends no silent-worker no
   );
 });
 
+test("a helper's unmentioned [done] result wakes its parked spawner once, with the post (#144)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator on it" })]),
+    fauxAssistantMessage("ok"),
+  ]);
+  await add(harness, { name: "w1", brief: "lead" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn !== null);
+
+  // The helper's turn and w1's wake turn may interleave, so their closing steps are identical.
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] helper result" })]),
+    fauxAssistantMessage("ok"),
+    fauxAssistantMessage("ok"),
+  ]);
+  await harness.actions.add("w1", { name: "h1", brief: "help", model: MODEL });
+  await idle(harness, "h1");
+  const result = await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.member === "h1"),
+    "the helper's result",
+  ).then((posts) => posts.find((post) => post.member === "h1"));
+  assert.ok(result !== undefined);
+  assert.deepEqual(result.mentions, []);
+
+  await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn !== null);
+  await idle(harness, "w1");
+  const w1 = harness.sessions.get("w1");
+  assert.ok(w1 !== undefined);
+  const delivered = transcriptText(w1, "user").filter((text) =>
+    text.includes(`#${result.seq} h1: [done] helper result`),
+  );
+  assert.equal(delivered.length, 1);
+  const posts = await readBoardFile(harness.swarmDir);
+  assert.equal(
+    posts.some((post) => post.text.includes("without posting a result")),
+    false,
+  );
+});
+
 test("a failure report over MAX_POST_CHARS keeps its full text in a note", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);

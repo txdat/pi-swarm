@@ -367,3 +367,22 @@ test("an over-limit [done] post moved to a note still wakes the spawner", async 
   );
   assert.match(fx.wakes[0].posts[0].text, /^\[done\] read /);
 });
+
+test("a monitor's [done] post wakes no one, while its mentions still do", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator({ state: "waiting" }), member("monitor"), member("monitor-2")],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  store.wait({ member: "coordinator", since: 0 });
+
+  await store.postMessage({ member: "monitor", text: "[done] nothing stalled" });
+  await store.postMessage({ member: "monitor-2", text: "[done] nothing stalled" });
+  assert.equal(fx.wakes.length, 0);
+
+  await store.postMessage({ member: "monitor", text: "[done] @coordinator w1 stalled since #3" });
+  assert.deepEqual(
+    fx.wakes.map((wake) => wake.member),
+    ["coordinator"],
+  );
+});
