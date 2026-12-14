@@ -10,6 +10,8 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-14
+
 ### Fixed
 
 - **pi-swarm now runs on the host Pi's own SDK, and starts faster:** `npm install` installed the Pi packages (declared as peers) into this package's `node_modules`, where they took precedence over the copies the host Pi provides. The extension then loaded a second, older SDK (1.8.0 on a 1.10.0 host), which added about 450 ms to Pi's startup and ran workers on different module instances than the host. The peers are now optional, so npm no longer installs them, and the SDK used for typecheck and tests moved to `devtools/node_modules`. With pi-swarm loaded, `pi --mode rpc` now starts in about 295 ms instead of 732 ms.
