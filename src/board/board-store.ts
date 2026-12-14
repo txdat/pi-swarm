@@ -135,6 +135,7 @@ const TRUNCATED_MARKER = "...[truncated]";
 const DEFAULT_SINCE_LIMIT = 50;
 const DEFAULT_TAIL_LIMIT = 20;
 const DONE_PREFIX = /^\[done\](?:\s|$)/;
+const COORDINATOR = "coordinator";
 const MENTION = /(?<![A-Za-z0-9_.%+\\/@-])@([a-z0-9][a-z0-9_-]*)/g;
 const FENCE = /^[ \t]*(`{3,}|~{3,})/;
 
@@ -399,9 +400,7 @@ export class BoardStore {
 
   /** What an anything-mode park at `since` would deliver, without parking or marking it read. */
   fromOthers(member: string, since: number): BoardPost[] {
-    return this.#posts
-      .slice(this.#firstIndexAfter(since))
-      .filter((post) => this.#wakes(member, false, post));
+    return this.#posts.slice(this.#firstIndexAfter(since)).filter((post) => post.member !== member);
   }
 
   /** One post by seq, without marking it read for anyone. */
@@ -427,9 +426,11 @@ export class BoardStore {
     seen: ReadonlySet<number> = new Set(),
   ): void {
     let cursor = this.#readSeq.get(member) ?? 0;
+    const members = this.#lazyMembers();
     for (let index = this.#firstIndexAfter(cursor); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
-      if (post.seq > highest || (!seen.has(post.seq) && this.#mentions(member, post))) break;
+      if (post.seq > highest || (!seen.has(post.seq) && this.#addresses(member, post, members)))
+        break;
       cursor = post.seq;
     }
     this.advanceReadSeq(member, cursor);
@@ -474,9 +475,10 @@ export class BoardStore {
     const since = Math.min(requested, head);
     const clamped = requested > since;
     const unread: BoardPost[] = [];
+    const members = this.#lazyMembers();
     for (let index = this.#firstIndexAfter(since); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
-      if (!this.#wakes(input.member, mentionsOnly, post)) continue;
+      if (!this.#wakes(input.member, mentionsOnly, post, members)) continue;
       unread.push(post);
     }
     if (unread.length > 0) {
@@ -765,6 +767,7 @@ export class BoardStore {
     warnings: string[][],
   ): void {
     const woken = new Set<string>();
+    const roster = (): readonly BoardMember[] => members;
     const wake = (
       name: string,
       delivered: BoardPost[],
@@ -781,7 +784,8 @@ export class BoardStore {
     for (const [name, subscription] of [...this.#waits]) {
       const matches = posts.filter(
         (post) =>
-          post.seq > subscription.since && this.#wakes(name, subscription.mentionsOnly, post),
+          post.seq > subscription.since &&
+          this.#wakes(name, subscription.mentionsOnly, post, roster),
       );
       if (matches.length === 0) continue;
       this.#waits.delete(name);
@@ -800,14 +804,29 @@ export class BoardStore {
         if ((member.state !== "working" && member.state !== "waiting") || woken.has(member.name)) {
           continue;
         }
-        if (this.#mentions(member.name, posts[index])) wake(member.name, [posts[index]], index);
+        if (this.#addresses(member.name, posts[index], roster))
+          wake(member.name, [posts[index]], index);
       }
     }
   }
 
   /** Whether `post` ends `name`'s park or wait. A member's own post never does. */
-  #wakes(name: string, mentionsOnly: boolean, post: BoardPost): boolean {
-    return mentionsOnly ? this.#mentions(name, post) : name !== post.member;
+  #wakes(
+    name: string,
+    mentionsOnly: boolean,
+    post: BoardPost,
+    members: () => readonly BoardMember[],
+  ): boolean {
+    return mentionsOnly ? this.#addresses(name, post, members) : name !== post.member;
+  }
+
+  /** The member list, read at most once per scan and only if a `[done]` post needs its lineage. */
+  #lazyMembers(): () => readonly BoardMember[] {
+    let members: readonly BoardMember[] | undefined;
+    return () => {
+      members ??= this.members();
+      return members;
+    };
   }
 
   #firstIndexAfter(since: number): number {
@@ -821,8 +840,23 @@ export class BoardStore {
     return low;
   }
 
-  #mentions(name: string, post: BoardPost): boolean {
+  /**
+   * Whether `post` is addressed to `name`: by a mention, or as the result of a worker `name`
+   * spawned. A worker's leading `[done]` post goes to its spawner even without a mention, since a
+   * result that mentions no one would otherwise leave the spawner parked forever (#144). It goes to
+   * the coordinator once the spawner is killed, as the runtime's own notices do. The coordinator
+   * has no spawner, so its unaddressed `[done]` still only ends the run for the watchdog.
+   */
+  #addresses(name: string, post: BoardPost, members: () => readonly BoardMember[]): boolean {
     if (name === post.member) return false;
-    return post.mentions.some((token) => token === "all" || matchesMentionToken(token, name));
+    if (post.mentions.some((token) => token === "all" || matchesMentionToken(token, name))) {
+      return true;
+    }
+    if (!DONE_PREFIX.test(post.text.trim())) return false;
+    const roster = members();
+    const spawner = roster.find((member) => member.name === post.member)?.spawner ?? null;
+    if (spawner === null) return false;
+    const live = roster.find((member) => member.name === spawner)?.state !== "killed";
+    return name === (live ? spawner : COORDINATOR);
   }
 }

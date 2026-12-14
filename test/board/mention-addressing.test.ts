@@ -246,3 +246,124 @@ test("unified wake routing notifies working and waiting members on mention once 
     ["coordinator", "bob"],
   );
 });
+
+test("a worker's [done] post addresses its spawner even without a mention (#144)", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator({ state: "waiting" }),
+      member("reviewer", { state: "working" }),
+      member("helper", { state: "working", spawner: "reviewer", depth: 2 }),
+      member("sibling", { state: "waiting" }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  store.wait({ member: "coordinator", since: 0 });
+  store.wait({ member: "sibling", since: 0 });
+
+  // A nested helper's result goes to the worker that spawned it, which is working: it is queued.
+  await store.postMessage({ member: "helper", text: "[done] checked pr2" });
+  assert.deepEqual(
+    fx.wakes.map((wake) => [wake.member, wake.posts.map((post) => post.seq)]),
+    [["reviewer", [1]]],
+  );
+
+  // The reviewer's result wakes its parked mentions-only spawner, and no one else.
+  fx.wakes.length = 0;
+  await store.postMessage({ member: "reviewer", text: "[done] review pr2.spec.md: NEEDS CHANGES" });
+  assert.deepEqual(
+    fx.wakes.map((wake) => [wake.member, wake.posts.map((post) => post.seq)]),
+    [["coordinator", [2]]],
+  );
+  assert.equal(store.isParked("coordinator"), false);
+  assert.equal(store.isParked("sibling"), true);
+});
+
+test("a [done] post that also mentions its spawner wakes it once", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator({ state: "waiting" }), member("w1")],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  store.wait({ member: "coordinator", since: 0 });
+
+  await store.postMessage({ member: "w1", text: "[done] @coordinator shipped" });
+  assert.deepEqual(
+    fx.wakes.map((wake) => wake.member),
+    ["coordinator"],
+  );
+});
+
+test("only a leading [done] from a worker addresses: progress, look-alikes, and the coordinator's [done] do not", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator({ state: "waiting" }), member("w1", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  store.wait({ member: "coordinator", since: 0 });
+  store.wait({ member: "w1", since: 0 });
+
+  await store.postMessage({ member: "w1", text: "progress: halfway, not [done] yet" });
+  await store.postMessage({ member: "w1", text: "[done]: no space after the tag" });
+  await store.postMessage({ member: "w1", text: "[DONE] wrong case" });
+  // The coordinator has no spawner: its unaddressed [done] still only ends the run.
+  await store.postMessage({ member: "coordinator", text: "[done] all landed" });
+
+  assert.deepEqual(fx.wakes, []);
+  assert.equal(store.isParked("coordinator"), true);
+  assert.equal(store.isParked("w1"), true);
+});
+
+test("a [done] post from a helper whose spawner was killed goes to the coordinator", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator({ state: "waiting" }),
+      member("lead", { state: "killed" }),
+      member("helper", { spawner: "lead", depth: 2 }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  store.wait({ member: "coordinator", since: 0 });
+
+  await store.postMessage({ member: "helper", text: "[done] orphaned result" });
+  assert.deepEqual(
+    fx.wakes.map((wake) => wake.member),
+    ["coordinator"],
+  );
+});
+
+test("a spawner waiting after its worker's [done] gets it at once, and a read cannot skip it", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("w1")],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  await store.postMessage({ member: "w1", text: "[done] result" });
+  await store.postMessage({ member: "w1", text: "unrelated chatter" });
+
+  // A tail read up to the head leaves the cursor before the unseen result, as for a mention.
+  store.advanceReadUntilMention("coordinator", 2);
+  assert.equal(store.counters("coordinator").readSeq, 0);
+
+  const result = store.wait({ member: "coordinator" });
+  assert.equal(result.status, "unread");
+  assert.deepEqual(result.status === "unread" ? result.posts.map((post) => post.seq) : [], [1]);
+});
+
+test("an over-limit [done] post moved to a note still wakes the spawner", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator({ state: "waiting" }), member("w1")],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  store.wait({ member: "coordinator", since: 0 });
+
+  await store.postMessage({ member: "w1", text: `[done] ${"x".repeat(2100)}` });
+  assert.deepEqual(
+    fx.wakes.map((wake) => wake.member),
+    ["coordinator"],
+  );
+  assert.match(fx.wakes[0].posts[0].text, /^\[done\] read /);
+});
