@@ -742,14 +742,20 @@ export class BoardStore {
     } catch (error) {
       throw new Error(`board write failed: ${detail(error)}`, { cause: error });
     }
+    const bytes = Buffer.from(chunk, "utf8");
     try {
-      await handle.write(chunk);
+      // One write may return short (a disk filling mid-chunk); finishing it surfaces the real error.
+      for (let written = 0; written < bytes.length; ) {
+        const { bytesWritten } = await handle.write(bytes, written, bytes.length - written);
+        if (bytesWritten <= 0) throw new Error(`write made no progress at byte ${written}`);
+        written += bytesWritten;
+      }
       await handle.sync();
     } catch (error) {
       await this.#rollBack(handle, error);
       throw new Error(`board write failed: ${detail(error)}`, { cause: error });
     }
-    this.#committedBytes += Buffer.byteLength(chunk, "utf8");
+    this.#committedBytes += bytes.length;
   }
 
   async #openAppendHandle(): Promise<FileHandle> {
