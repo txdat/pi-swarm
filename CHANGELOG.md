@@ -10,7 +10,11 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-14
+
 ### Fixed
+
+- **pi-swarm now runs on the host Pi's own SDK, and starts faster:** `npm install` installed the Pi packages (declared as peers) into this package's `node_modules`, where they took precedence over the copies the host Pi provides. The extension then loaded a second, older SDK (1.8.0 on a 1.10.0 host), which added about 450 ms to Pi's startup and ran workers on different module instances than the host. The peers are now optional, so npm no longer installs them, and the SDK used for typecheck and tests moved to `devtools/node_modules`. With pi-swarm loaded, `pi --mode rpc` now starts in about 295 ms instead of 732 ms.
 
 - **A failed board write no longer breaks the board for good:** when writing a batch of posts to `board.jsonl` failed after the bytes reached the file (a failed `fsync`, or a disk that filled mid-write), the posts were rejected but stayed on disk, and the next post reused their `seq`. The board then held a duplicate `seq` or a torn line in the middle, and the session could not be reopened. A failed batch is now cut back off the file before anything else is written, so the next post reuses its `seq` cleanly, and a write that returns short is continued rather than committed torn. If even that cut fails, the board refuses further posts for the rest of the session, which keeps the file loadable when the session is reopened.
 - **A worker's `[done]` result reaches its spawner even without a mention:** a worker that posted its result without `@<spawner>` left a spawner parked with `swarm_wait` (mentions only) waiting forever on a result already on the board, with nothing to say why. A worker post (not a `monitor`/`monitor-N` one, whose posts are only alerts) that starts with `[done]` is now addressed to the worker's spawner, or to the coordinator once that spawner is killed, as a mention would be: it wakes a parked or running spawner once, with the post itself, and a `read_board` tail read no longer skips it unseen. Other unmentioned posts still wake no one, and the coordinator's own unaddressed `[done]` still only ends the run for the watchdog. ([#144](https://github.com/txdat/pi-swarm/issues/144))

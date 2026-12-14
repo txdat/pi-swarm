@@ -1,0 +1,12 @@
+{
+  "name": "pi-swarm-devtools",
+  "private": true,
+  "description": "Pi SDK copies for typecheck and tests only. Kept outside the runtime resolution path of dist/ so the host Pi's aliased modules win at runtime.",
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "typebox": "1.3.27"
+  }
+}

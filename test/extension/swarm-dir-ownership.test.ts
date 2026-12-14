@@ -46,7 +46,15 @@ test("a claim left by a dead process is taken over and released on shutdown", as
 const claimant = async (agentDir: string, mode: string, removalDelay = 0) => {
   const child = spawn(
     process.execPath,
-    [path.join(import.meta.dirname, "claim-child.ts"), agentDir, "s1", mode, `${removalDelay}`],
+    [
+      "--import",
+      path.join(import.meta.dirname, "..", "devtools-resolve.mjs"),
+      path.join(import.meta.dirname, "claim-child.ts"),
+      agentDir,
+      "s1",
+      mode,
+      `${removalDelay}`,
+    ],
     { stdio: ["pipe", "pipe", "inherit"] },
   );
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();

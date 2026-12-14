@@ -11,7 +11,18 @@
     "erasableSyntaxOnly": true,
     "allowImportingTsExtensions": true,
     "isolatedModules": true,
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "paths": {
+      "@earendil-works/pi-agent-core": [
+        "./devtools/node_modules/@earendil-works/pi-agent-core/dist/index.d.ts"
+      ],
+      "@earendil-works/pi-ai": ["./devtools/node_modules/@earendil-works/pi-ai/dist/index.d.ts"],
+      "@earendil-works/pi-coding-agent": [
+        "./devtools/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"
+      ],
+      "@earendil-works/pi-tui": ["./devtools/node_modules/@earendil-works/pi-tui/dist/index.d.ts"],
+      "typebox": ["./devtools/node_modules/typebox/build/index.d.mts"]
+    }
   },
   "include": ["src", "test"]
 }
