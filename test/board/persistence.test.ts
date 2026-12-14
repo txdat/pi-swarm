@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { chmod, type FileHandle, open, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import { test } from "node:test";
@@ -22,6 +22,34 @@ function isOpenFailure(error: unknown): boolean {
   assert.ok(code === "EACCES" || code === "EPERM", `unexpected cause code: ${code}`);
   return true;
 }
+
+type HandleMethod = "write" | "sync" | "truncate";
+type WriteBuffer = (buffer: Uint8Array, offset: number, length: number) => Promise<unknown>;
+
+/**
+ * Makes the next call of one `FileHandle` method, on any handle, run `fault` instead; later calls
+ * run the real method again. Restored when the test ends.
+ */
+async function failNext(
+  t: TestContext,
+  method: HandleMethod,
+  fault: (real: FileHandle[HandleMethod], handle: FileHandle, args: unknown[]) => Promise<unknown>,
+): Promise<void> {
+  const probe = await open(new URL(import.meta.url), "r");
+  const proto = Object.getPrototypeOf(probe) as Record<HandleMethod, FileHandle[HandleMethod]>;
+  await probe.close();
+  const real = proto[method];
+  t.after(() => {
+    proto[method] = real;
+  });
+  proto[method] = function (this: FileHandle, ...args: unknown[]) {
+    proto[method] = real;
+    return fault(real, this, args);
+  } as never;
+}
+
+const ioError = (code: string): NodeJS.ErrnoException =>
+  Object.assign(new Error(`${code}: simulated`), { code });
 
 function assertDescriptors(t: TestContext, counted: number | undefined, expected: number): void {
   if (counted === undefined) {
@@ -448,6 +476,154 @@ test("first post_message on a fresh non-existent swarmDir creates the directory 
     ["first"],
   );
   await rm(nested, { recursive: true, force: true });
+});
+
+test("a batch whose fsync fails is rolled back, so its seq is reused cleanly and the board reopens", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  assert.equal((await store.postMessage({ member: "coordinator", text: "one" })).seq, 1);
+  store.wait({ member: "bob", since: 1 });
+
+  await failNext(t, "sync", async () => {
+    throw ioError("EIO");
+  });
+  await assert.rejects(store.postMessage({ member: "coordinator", text: "@bob two" }), {
+    message: /^board write failed: EIO/,
+  });
+  assert.deepEqual(fx.wakes, []);
+  assert.deepEqual(
+    (await readLines(fx.boardFile)).map((line) => [line.seq, line.text]),
+    [[1, "one"]],
+  );
+
+  assert.equal((await store.postMessage({ member: "coordinator", text: "@bob three" })).seq, 2);
+  assert.deepEqual(
+    (await readLines(fx.boardFile)).map((line) => [line.seq, line.text]),
+    [
+      [1, "one"],
+      [2, "@bob three"],
+    ],
+  );
+  const reopened = await fx.open();
+  assert.deepEqual(
+    reopened.readPosts({ member: "coordinator" }).posts.map((post) => [post.seq, post.text]),
+    [
+      [1, "one"],
+      [2, "@bob three"],
+    ],
+  );
+});
+
+test("a batch written only in part is rolled back, so no torn line is left mid-file", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  assert.equal((await store.postMessage({ member: "coordinator", text: "one" })).seq, 1);
+
+  await failNext(t, "write", async (real, handle, args) => {
+    const chunk = String(args[0]);
+    await (real as FileHandle["write"]).call(handle, chunk.slice(0, chunk.length / 2));
+    throw ioError("ENOSPC");
+  });
+  await assert.rejects(store.postMessage({ member: "coordinator", text: "two" }), {
+    message: /^board write failed: ENOSPC/,
+  });
+  assert.equal((await readFile(fx.boardFile, "utf8")).split("\n").length, 2);
+
+  assert.equal((await store.postMessage({ member: "coordinator", text: "three" })).seq, 2);
+  const reopened = await fx.open();
+  assert.deepEqual(
+    reopened.readPosts({ member: "coordinator" }).posts.map((post) => [post.seq, post.text]),
+    [
+      [1, "one"],
+      [2, "three"],
+    ],
+  );
+});
+
+test("a write that returns short on a full disk is finished or rolled back, never committed torn", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  assert.equal((await store.postMessage({ member: "coordinator", text: "one" })).seq, 1);
+  store.wait({ member: "bob", since: 1 });
+
+  // The disk fills mid-chunk: the write returns a short count, and the next write fails.
+  await failNext(t, "write", async (real, handle, args) => {
+    const data = Buffer.from(args[0] as string | Uint8Array);
+    await failNext(t, "write", async () => {
+      throw ioError("ENOSPC");
+    });
+    return (real as WriteBuffer).call(handle, data, 0, Math.floor(data.length / 2));
+  });
+  await assert.rejects(store.postMessage({ member: "coordinator", text: "@bob two" }), {
+    message: /^board write failed: ENOSPC/,
+  });
+  assert.deepEqual(fx.wakes, []);
+  assert.equal(
+    await readFile(fx.boardFile, "utf8"),
+    `${JSON.stringify((await readLines(fx.boardFile))[0])}\n`,
+  );
+
+  // A short count with room left is simply continued.
+  await failNext(t, "write", async (real, handle, args) => {
+    const data = Buffer.from(args[0] as string | Uint8Array);
+    return (real as WriteBuffer).call(handle, data, 0, Math.floor(data.length / 2));
+  });
+  assert.equal((await store.postMessage({ member: "coordinator", text: "@bob three" })).seq, 2);
+  const reopened = await fx.open();
+  assert.deepEqual(
+    reopened.readPosts({ member: "coordinator" }).posts.map((post) => [post.seq, post.text]),
+    [
+      [1, "one"],
+      [2, "@bob three"],
+    ],
+  );
+});
+
+test("a failed append that cannot be rolled back stops further writes, and the board still reopens", async (t) => {
+  const fx = await createBoardFixture();
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  assert.equal((await store.postMessage({ member: "coordinator", text: "one" })).seq, 1);
+
+  await failNext(t, "sync", async () => {
+    throw ioError("EIO");
+  });
+  await failNext(t, "truncate", async () => {
+    throw ioError("EROFS");
+  });
+  await assert.rejects(store.postMessage({ member: "coordinator", text: "two" }), {
+    message: /^board write failed: EIO/,
+  });
+  // Nothing may follow the batch that could not be removed, or a later batch would reuse its seq.
+  await assert.rejects(store.postMessage({ member: "coordinator", text: "three" }), {
+    message: /^board write failed: .*could not be rolled back.*EROFS/,
+  });
+  assert.deepEqual(
+    (await readLines(fx.boardFile)).map((line) => line.seq),
+    [1, 2],
+  );
+  assert.deepEqual(
+    store.readPosts({ member: "coordinator" }).posts.map((post) => post.seq),
+    [1],
+  );
+
+  // The unremoved batch sits at the tail, where a reopen can always load it.
+  const reopened = await fx.open();
+  assert.deepEqual(
+    reopened.readPosts({ member: "coordinator" }).posts.map((post) => [post.seq, post.text]),
+    [
+      [1, "one"],
+      [2, "two"],
+    ],
+  );
+  assert.equal((await reopened.postMessage({ member: "coordinator", text: "four" })).seq, 3);
 });
 
 test("group-commit coalesces concurrent posts into one durable write before dispatching wakes", async (t) => {

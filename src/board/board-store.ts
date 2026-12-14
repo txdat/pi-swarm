@@ -293,6 +293,10 @@ export class BoardStore {
   #posts: BoardPost[] = [];
   #nextSeq = 1;
   #appendHandle: FileHandle | undefined;
+  /** Bytes of `board.jsonl` that hold committed posts, as seen through `#appendHandle`. */
+  #committedBytes = 0;
+  /** Set once a failed batch could not be removed; every later batch is refused with it. */
+  #appendFailure: Error | undefined;
   #queue: Promise<void> = Promise.resolve();
   #pendingWrites: PendingPost[] = [];
   #flushScheduled = false;
@@ -679,6 +683,7 @@ export class BoardStore {
     });
     const chunk = posts.map((post) => `${JSON.stringify(post)}\n`).join("");
     try {
+      if (this.#appendFailure !== undefined) throw this.#appendFailure;
       // Notes land first, so after a process crash a committed stub never points at a missing file
       // (the directory entry is not fsynced, so a power loss may still lose it). A failed append leaves
       // `#nextSeq` unchanged, and the next post at that seq overwrites the orphaned note.
@@ -731,15 +736,61 @@ export class BoardStore {
   }
 
   async #appendChunk(chunk: string): Promise<void> {
+    let handle: FileHandle;
     try {
-      if (this.#appendHandle === undefined) {
-        await mkdir(path.dirname(this.boardFile), { recursive: true });
-        this.#appendHandle = await openFile(this.boardFile, "a");
-      }
-      await this.#appendHandle.write(chunk);
-      await this.#appendHandle.sync();
+      handle = await this.#openAppendHandle();
     } catch (error) {
       throw new Error(`board write failed: ${detail(error)}`, { cause: error });
+    }
+    const bytes = Buffer.from(chunk, "utf8");
+    try {
+      // One write may return short (a disk filling mid-chunk); finishing it surfaces the real error.
+      for (let written = 0; written < bytes.length; ) {
+        const { bytesWritten } = await handle.write(bytes, written, bytes.length - written);
+        if (bytesWritten <= 0) throw new Error(`write made no progress at byte ${written}`);
+        written += bytesWritten;
+      }
+      await handle.sync();
+    } catch (error) {
+      await this.#rollBack(handle, error);
+      throw new Error(`board write failed: ${detail(error)}`, { cause: error });
+    }
+    this.#committedBytes += bytes.length;
+  }
+
+  async #openAppendHandle(): Promise<FileHandle> {
+    if (this.#appendHandle !== undefined) return this.#appendHandle;
+    await mkdir(path.dirname(this.boardFile), { recursive: true });
+    const handle = await openFile(this.boardFile, "a");
+    try {
+      this.#committedBytes = (await handle.stat()).size;
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw error;
+    }
+    this.#appendHandle = handle;
+    return handle;
+  }
+
+  /**
+   * A failed batch may be on disk in whole or in part (a failed fsync, a short write), yet its posts
+   * are rejected and the next batch takes the same seqs. Cut the file back to its committed bytes
+   * before anything else lands, or the board would hold a duplicate seq or a torn line mid-file and
+   * refuse to open. If the cut fails, refuse every later batch instead: the leftover then stays the
+   * file's tail, which a reopen loads (whole lines) or truncates (a torn line).
+   */
+  async #rollBack(handle: FileHandle, cause: unknown): Promise<void> {
+    this.#appendHandle = undefined;
+    try {
+      await handle.truncate(this.#committedBytes);
+      await handle.sync();
+    } catch (error) {
+      this.#appendFailure = new Error(
+        `board write failed: ${path.basename(this.boardFile)} could not be rolled back after a failed append (${detail(cause)}): ${detail(error)}; reopen the session to continue`,
+        { cause: error },
+      );
+    } finally {
+      await handle.close().catch(() => undefined);
     }
   }
 
