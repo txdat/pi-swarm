@@ -28,7 +28,13 @@ test("a note is expanded for the member it names, and only as a copy", async (t)
   assert.equal(formatPostLine(mine), `#1 coordinator: ${text}`);
   assert.equal(stored.body, undefined);
   assert.match(stored.text, /^@w1 read /);
-  assert.equal((await readLines(fx.boardFile))[0].body, undefined);
+  const [line] = await readLines(fx.boardFile);
+  assert.equal(line.body, undefined);
+  assert.equal(line.noteChars, text.length);
+
+  // A stub from a board written before `noteChars` existed is never read.
+  const { noteChars: _, ...legacy } = stored;
+  assert.equal(store.expandForDelivery("w1", [legacy])[0], legacy);
 
   // A member the post does not name keeps the stub.
   assert.equal(store.expandForDelivery("w2", [stored])[0], stored);

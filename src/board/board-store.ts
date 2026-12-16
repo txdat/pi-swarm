@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import {
   appendFile,
   type FileHandle,
@@ -40,6 +40,8 @@ export interface BoardPost {
   member: string;
   text: string;
   mentions: string[];
+  /** On a stub only: the length of the text its note holds, so delivery decides without the file. */
+  noteChars?: number;
   /**
    * The whole text of a post moved to a note, set only on the copy `expandForDelivery` hands its
    * addressee; never stored on the board.
@@ -244,13 +246,11 @@ const noteStub = (text: string, mentions: readonly string[], file: string): stri
 export const formatPostLine = (post: Pick<BoardPost, "seq" | "member" | "text" | "body">): string =>
   `#${post.seq} ${post.member}: ${post.body ?? clampText(post.text)}`;
 
-/** A note's whole text, or `undefined` when it is missing, unreadable, or over `limit` chars. */
-const readNote = (file: string, limit: number): string | undefined => {
+/** A note's whole text, or `undefined` when it is missing, unreadable, or not `chars` long. */
+const readNote = (file: string, chars: number): string | undefined => {
   try {
-    // A UTF-16 unit takes at most 3 UTF-8 bytes, so a larger file cannot fit `limit` chars.
-    if (statSync(file).size > limit * 3) return undefined;
     const text = readFileSync(file, "utf8");
-    return text.length <= limit ? text : undefined;
+    return text.length === chars ? text : undefined;
   } catch {
     return undefined;
   }
@@ -308,6 +308,7 @@ const toBoardPost = (raw: Partial<BoardPost> & { seq: number }): BoardPost => ({
   member: String(raw.member ?? ""),
   text: String(raw.text ?? ""),
   mentions: Array.isArray(raw.mentions) ? raw.mentions.map(String) : [],
+  ...(typeof raw.noteChars === "number" ? { noteChars: raw.noteChars } : {}),
 });
 
 /**
@@ -448,19 +449,24 @@ export class BoardStore {
    * `posts` for delivery to `member`: a post moved to a note and addressed to `member` by name (not
    * `@all` or `@<prefix>`), or as a worker's `[done]` result to its spawner, comes back as a copy
    * carrying the note's whole text, so it needs no `read`. A note over `MAX_DELIVERED_POST_CHARS`,
-   * past the `MAX_DELIVERED_TOTAL_CHARS` budget (in order), or unreadable stays the stub; the
+   * past the `MAX_DELIVERED_TOTAL_CHARS` budget (in order), unreadable, or written before
+   * `noteChars` existed stays the stub; the
    * stored posts are never changed.
    */
   expandForDelivery(member: string, posts: readonly BoardPost[]): BoardPost[] {
     const members = this.#lazyMembers();
     let budget = MAX_DELIVERED_TOTAL_CHARS;
     return posts.map((post) => {
-      const file = path.join(this.notesDir, `${post.seq}.md`);
-      // The stub is exactly what `#flushBatch` wrote for this seq, so the path is built, never parsed.
-      if (!post.text.endsWith(` read ${file}`) || !this.#addressesByName(member, post, members)) {
+      const chars = post.noteChars;
+      if (
+        chars === undefined ||
+        chars > Math.min(MAX_DELIVERED_POST_CHARS, budget) ||
+        !this.#addressesByName(member, post, members)
+      ) {
         return post;
       }
-      const body = readNote(file, Math.min(MAX_DELIVERED_POST_CHARS, budget));
+      // The path is built from the seq as `#flushBatch` wrote it, never parsed from the post.
+      const body = readNote(path.join(this.notesDir, `${post.seq}.md`), chars);
       if (body === undefined) return post;
       budget -= body.length;
       return { ...post, body };
@@ -721,7 +727,7 @@ export class BoardStore {
     const ts = new Date().toISOString();
     const notes: { file: string; text: string }[] = [];
     const posts: BoardPost[] = batch.map((entry) => {
-      const post = {
+      const post: BoardPost = {
         seq: seq++,
         ts,
         member: entry.member,
@@ -732,6 +738,7 @@ export class BoardStore {
         const file = path.join(this.notesDir, `${post.seq}.md`);
         notes.push({ file, text: entry.text });
         post.text = noteStub(entry.text, entry.mentions, file);
+        post.noteChars = entry.text.length;
       }
       return post;
     });
