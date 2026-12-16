@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createAgentSession } from "@earendil-works/pi-coding-agent";
@@ -427,4 +427,54 @@ test("a mention accepted before the marker is written still clears it", async (t
   await added;
   await marker.drained();
   assert.equal(harness.roster.get("w1")?.unbriefedSeq, undefined);
+});
+
+test("a kill during a revival removes the workspace only after the reopen settles (F39)", async (t) => {
+  let release: () => void = () => undefined;
+  let blocking = false;
+  let workspace = "";
+  let cwdWhenResumed: boolean | undefined;
+  let held = false;
+  const present = (target: string) =>
+    stat(target).then(
+      () => true,
+      () => false,
+    );
+  const harness = await createSpawnHarness({
+    createSession: async (request) => {
+      if (blocking) {
+        await new Promise<void>((done) => {
+          release = done;
+          held = true;
+        });
+        cwdWhenResumed = await present(workspace);
+      }
+      return createAgentSession(request.options);
+    },
+  });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ok"), fauxAssistantMessage("ok")]);
+  await addWorker(harness, { name: "w1", brief: "b", workspace: "share" });
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  workspace = harness.roster.get("w1")?.workspaceRecord?.path ?? "";
+  await reload(harness, ["w1"]);
+  blocking = true;
+
+  const mention = harness.actions.post("coordinator", "@w1 resume").catch(() => undefined);
+  await waitFor(
+    () => held,
+    (value) => value,
+    "the blocked reopen",
+  );
+  const killing = harness.runtime.kill("w1");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(await present(workspace), true, "the workspace stays while the reopen runs");
+  release();
+
+  const killed = await killing;
+  await mention;
+  assert.equal(cwdWhenResumed, true);
+  assert.equal(killed.workspace.status, "cleaned");
+  assert.equal(await present(workspace), false);
+  assert.equal(harness.roster.get("w1")?.status, "killed");
 });

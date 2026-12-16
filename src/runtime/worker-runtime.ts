@@ -630,6 +630,11 @@ export class WorkerRuntime {
       .filter((helper) => helper.spawner === name && helper.status !== "killed")
       .map((helper) => helper.name);
 
+    // A revival still opening a session in the workspace disposes it once it sees the kill; the
+    // workspace is removed only after that, never under a session being created.
+    const revival = this.#revivals.get(name);
+    if (revival !== undefined && !revival.done) await revival.outcome.catch(() => undefined);
+
     let cleanup: CleanupResult = { status: "noop" };
     if (record !== null && !starting) {
       cleanup = await this.#workspace.cleanup(name, record);
