@@ -166,6 +166,12 @@ export class WorkspaceManager {
       );
     }
 
+    if (!(await this.resolvesInside(container, target))) {
+      throw new WorkspaceError(
+        `the ${mode} container ${container} resolves outside the swarm directory ${this.swarmDir}`,
+      );
+    }
+
     const { parentTopLevel, mainRepoRoot, headSha } = await repositoryWithHead(parentCwd, mode);
     const repoRoot = mode === "share" ? mainRepoRoot : parentTopLevel;
     // A retried name finds the workspace of an earlier call here. That workspace is not this
@@ -316,7 +322,7 @@ export class WorkspaceManager {
     mode: WorkspaceMode,
     target: string,
   ): Promise<void> {
-    if (!within(container, target)) return;
+    if (!within(container, target) || !(await this.resolvesInside(container, target))) return;
     await rm(target, { recursive: true, force: true }).catch(() => undefined);
     if (mode === "share") await git(repoRoot, ["worktree", "prune"]).catch(() => undefined);
   }

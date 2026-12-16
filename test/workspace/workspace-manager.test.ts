@@ -445,3 +445,33 @@ test("a container symlinked out of the swarm directory deletes nothing", async (
   assert.deepEqual(result, { status: "noop" });
   assert.equal(await readText(path.join(outside, "w1", "keep.txt")), "keep");
 });
+
+test("a share or branch container symlinked out of the swarm directory creates nothing (F38)", async (t) => {
+  const fixture = await createWorkspaceFixture();
+  t.after(fixture.cleanup);
+  const outside = path.join(fixture.base, "outside");
+  await mkdir(path.join(outside, "worktrees"), { recursive: true });
+  await mkdir(path.join(outside, "clones"), { recursive: true });
+  await mkdir(fixture.swarmDir);
+  await symlink(path.join(outside, "worktrees"), path.join(fixture.swarmDir, "worktrees"));
+  await symlink(path.join(outside, "clones"), path.join(fixture.swarmDir, "clones"));
+
+  for (const [mode, container] of [
+    ["share", "worktrees"],
+    ["branch", "clones"],
+  ] as const) {
+    let planned = false;
+    await assert.rejects(
+      fixture.manager.prepareWithWarnings(`w-${mode}`, mode, fixture.repo, async () => {
+        planned = true;
+      }),
+      WorkspaceError,
+    );
+    assert.equal(planned, false);
+    assert.deepEqual(await listDir(path.join(outside, container)), []);
+  }
+  assert.deepEqual(
+    (await worktreeEntries(fixture.repo)).map((entry) => entry.path),
+    [fixture.repo],
+  );
+});
