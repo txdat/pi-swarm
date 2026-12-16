@@ -53,7 +53,7 @@ Write this once workers are added, and update it if workers or goals change:
 
 The overlay renders one header line (`Swarm: <title> · <n> working · <n> waiting · #<seq>`), `Goal: <goal.title> — <goal.line>`, and each `Outcome: <threads[].title> — <threads[].goal>` group with member rows (`state mark`, `name`, elided `model`, `state`, and `tasks` summary), plus `Unassigned` for remaining members (use `swarm(status)` / `read_board({ status: true })` for full workspace paths and cursors). Below the roster, it prints the last six board posts (`#<seq> <member>: <text>`) and up to two `Screenshot:` lines per post.
 
-If `plan.json` is missing or malformed, or written in the previous `goal` string + `tasks` array form is malformed, the overlay falls back to a flat roster. Press `r` inside `/swarm` to force a fresh read of `plan.json`.
+If `plan.json` is missing, malformed, or written in the previous `goal` string + `tasks` array form, the overlay falls back to a flat roster. Press `r` inside `/swarm` to force a fresh read of `plan.json`.
 
 ## Reading a worker's transcript
 

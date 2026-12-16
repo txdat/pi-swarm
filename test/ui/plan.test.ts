@@ -309,7 +309,10 @@ test("the swarm-pane skill's plan.json section teaches agy's document", async ()
     assert.ok(section.includes(field), `the plan.json section does not name ${field}`);
   }
   assert.match(section, /tasks` list names it/);
-  assert.match(section, /previous `goal` string \+ `tasks` array form is malformed/);
+  assert.match(
+    section,
+    /missing, malformed, or written in the previous `goal` string \+ `tasks` array form, the overlay falls back/,
+  );
 });
 
 test("parsePlan rejects a container that is present as null", () => {
