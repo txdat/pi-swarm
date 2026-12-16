@@ -137,6 +137,11 @@ interface LiveWorker {
   unbriefed: boolean;
   failing: boolean;
   disposed: boolean;
+  /**
+   * The spawn still has a kill check ahead of it, so a kill leaves the workspace removal to that
+   * check; cleared, synchronously, once the last check has passed.
+   */
+  spawnChecks?: boolean;
 }
 
 interface Revival {
@@ -469,6 +474,7 @@ export class WorkerRuntime {
       unbriefed: false,
       failing: false,
       disposed: false,
+      spawnChecks: true,
     };
     live.unsubscribe = this.#observe(input.name, session);
     this.#live.set(input.name, live);
@@ -534,6 +540,7 @@ export class WorkerRuntime {
       });
 
       if (!stillLive()) await abandon();
+      live.spawnChecks = false;
 
       // Catch any mention that landed in the spawn window before the brief was posted.
       const window = this.#board.wait({
@@ -612,7 +619,10 @@ export class WorkerRuntime {
     if (member.status === "killed") throw new Error(`member "${name}" is already killed`);
 
     const record = member.workspaceRecord;
-    const starting = this.#starting.has(name) && !this.#live.has(name);
+    // A spawn that will still see this kill removes its own workspace: one owner per removal.
+    const spawning = this.#live.get(name);
+    const starting =
+      this.#starting.has(name) && (spawning === undefined || spawning.spawnChecks === true);
 
     this.#board.unregisterWait(name);
     const live = this.#live.get(name);

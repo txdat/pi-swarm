@@ -261,3 +261,45 @@ test("a shutdown while a spawn prepares its workspace opens no session for it (F
   assert.equal(harness.roster.get("w1"), undefined);
   assert.deepEqual(await worktrees(harness.repo), []);
 });
+
+test("a kill during a batch spawn's brief wait removes the workspace once (F49)", async (t) => {
+  let open: () => void = () => undefined;
+  const held = new Promise<void>((done) => {
+    open = done;
+  });
+  const harness = await createSpawnHarness({
+    beforeSession: async (name) => {
+      if (name === "b-1") await held;
+    },
+  });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ok")]);
+  const cleanups: string[] = [];
+  const cleanup = harness.workspace.cleanup.bind(harness.workspace);
+  harness.workspace.cleanup = async (name, record) => {
+    const result = await cleanup(name, record);
+    cleanups.push(`${name}:${result.status}`);
+    return result;
+  };
+
+  const added = harness.actions.add("coordinator", {
+    name: "b",
+    n: 2,
+    brief: "b",
+    model: harness.models[0],
+    workspace: "share",
+  });
+  await waitFor(
+    () => harness.sessions.has("b-2"),
+    (value) => value,
+    "b-2's session",
+  );
+  await harness.runtime.kill("b-2");
+  open();
+  await added.catch(() => undefined);
+
+  assert.deepEqual(cleanups, ["b-2:cleaned"]);
+  const row = harness.roster.get("b-2");
+  assert.equal(row?.status, "killed");
+  assert.equal(row?.workspaceRecord?.cleanupPending, false);
+});

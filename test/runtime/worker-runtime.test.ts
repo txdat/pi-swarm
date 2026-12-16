@@ -406,8 +406,8 @@ test("a kill during spawn that leaves cleanup_pending persists the flag for retr
   t.after(harness.cleanup);
 
   const originalCleanup = harness.workspace.cleanup.bind(harness.workspace);
-  // Both removals fail: the kill's own, and the abandoned spawn's.
-  let failures = 2;
+  // The one removal fails: the abandoned spawn's, which owns it (the kill leaves it to the spawn).
+  let failures = 1;
   harness.workspace.cleanup = async (name, record) => {
     if (failures > 0 && name === "w1") {
       failures -= 1;
