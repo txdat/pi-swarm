@@ -733,6 +733,8 @@ export class SwarmSession {
     if (key === "" || key === "." || key === "..") return;
     try {
       let pending = false;
+      // Managed workspaces this quit leaves gone: if the directory must stay, their rows say so.
+      const gone: RosterMember[] = [];
       for (const member of this.roster.members()) {
         const record = member.workspaceRecord;
         if (record === null) continue;
@@ -740,11 +742,17 @@ export class SwarmSession {
           try {
             await stat(record.path);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+              if (record.managed) gone.push(member);
+              continue;
+            }
           }
         }
         const cleaned = await this.workspace.cleanup(member.name, record);
-        if (cleaned.status !== "cleanup_pending") continue;
+        if (cleaned.status !== "cleanup_pending") {
+          if (record.managed && cleaned.status === "cleaned") gone.push(member);
+          continue;
+        }
         pending = true;
         // Persisted so the next open retries the removal.
         await this.roster.update(member.name, {
@@ -752,7 +760,18 @@ export class SwarmSession {
           workspaceRecord: { ...record, cleanupPending: true },
         });
       }
-      if (!pending) await rm(this.swarmDir, { recursive: true, force: true });
+      if (!pending) {
+        await rm(this.swarmDir, { recursive: true, force: true });
+        return;
+      }
+      // The kept directory reopens later: a member whose workspace is gone cannot be revived.
+      for (const member of gone) {
+        if (member.status === "killed" || member.workspaceRecord === null) continue;
+        await this.roster.update(member.name, {
+          status: "killed",
+          workspaceRecord: { ...member.workspaceRecord, cleanupPending: false },
+        });
+      }
     } catch {
       // Teardown is best effort.
     }

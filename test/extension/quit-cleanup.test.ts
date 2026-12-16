@@ -391,13 +391,18 @@ test("a pending workspace behind an already-removed one still lets the later qui
   assert.ok((await stat(w2.path)).isDirectory());
   assert.deepEqual(await worktrees(harness.repo), [w2.path]);
   const kept = await readRoster(harness.swarmDir);
-  assert.equal(row(kept, "w1").status, row(before, "w1").status);
-  assert.deepEqual(row(kept, "w1").workspaceRecord, row(before, "w1").workspaceRecord);
+  // F40: the kept directory reopens later, and `w1`'s workspace is gone, so it is not revivable.
+  assert.equal(row(kept, "w1").status, "killed");
+  assert.deepEqual(row(kept, "w1").workspaceRecord, {
+    ...row(before, "w1").workspaceRecord,
+    cleanupPending: false,
+  });
   assert.equal(row(kept, "w2").status, "killed");
   assert.equal(row(kept, "w2").workspaceRecord?.cleanupPending, true);
 
   await git(harness.repo, ["worktree", "unlock", w2.path]);
   const second = await harness.start({ sessionId: harness.sessionId });
+  assert.equal(second.activeTools().includes("read_board"), false);
   await second.emit("session_shutdown", { reason: "quit" });
 
   // `w1`'s already-removed record reported nothing, so that quit reached and removed `w2`.
