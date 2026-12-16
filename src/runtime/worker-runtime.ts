@@ -876,6 +876,22 @@ export class WorkerRuntime {
       }
       return;
     }
+    if (event.type === "compaction_end") {
+      // Compaction's summary call is billed like an assistant step, but its usage
+      // never appears in agent_end messages, so forward it from here instead.
+      const usage = event.result?.usage;
+      const model = this.#live.get(name)?.session.model;
+      if (usage !== undefined && model !== undefined) {
+        this.#options.recordUsage?.({
+          kind: "subagent",
+          provider: model.provider,
+          model: model.id,
+          usage,
+          note: name,
+        });
+      }
+      return;
+    }
     if (event.type !== "agent_settled") return;
 
     const live = this.#live.get(name);

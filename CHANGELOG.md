@@ -10,6 +10,12 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-16
+
+### Fixed
+
+- **A worker's compaction cost is now counted in the coordinator's totals:** compacting a worker's context makes a billed model call to write the summary, but only the workers' regular replies were forwarded to the coordinator's usage records, so every compaction understated what the swarm had spent. The usage of that summary call is now forwarded too, the same way a reply's usage is.
+
 ## [0.3.11] - 2026-12-14
 
 ### Fixed

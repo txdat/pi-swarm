@@ -755,6 +755,45 @@ test("worker agent_end forwards usage for every assistant step in a multi-tool t
   );
 });
 
+test("worker compaction_end forwards subagent usage to pi.appendUsage", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  // Keep only the latest step out of compaction, so the brief turn is summarized too.
+  await writeFile(
+    path.join(harness.agentDir, "settings.json"),
+    JSON.stringify({ compaction: { reserveTokens: 1, keepRecentTokens: 1 } }),
+  );
+  harness.respond([
+    fauxAssistantMessage("acknowledged"),
+    fauxAssistantMessage("checkpoint one"),
+    fauxAssistantMessage("checkpoint two"),
+    fauxAssistantMessage("checkpoint three"),
+  ]);
+
+  const instance = await harness.start();
+  await spawn(instance, harness.modelRef);
+  const worker = harness.sessionFor("w1");
+  await worker.waitForIdle();
+  assert.equal(instance.pi.usages.length, 1);
+
+  const result = await worker.compact();
+  assert.ok(result.usage !== undefined);
+  await waitFor(
+    () => instance.pi.usages.length,
+    (length) => length === 2,
+    "compaction usage",
+  );
+  const recorded = instance.pi.usages[1];
+  assert.equal(recorded.kind, "subagent");
+  assert.equal(recorded.note, "w1");
+  assert.equal(`${recorded.provider}/${recorded.model}`, harness.modelRef);
+  assert.deepEqual(recorded.usage, result.usage);
+
+  // A compaction that fails before summarizing records nothing.
+  await assert.rejects(() => worker.compact());
+  assert.equal(instance.pi.usages.length, 2);
+});
+
 test("worker agent_end is safe when pi.appendUsage is absent", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
