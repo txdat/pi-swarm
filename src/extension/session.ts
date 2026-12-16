@@ -90,6 +90,7 @@ const boardMember = (member: RosterMember, coordinatorCwd: string) => ({
   },
   spawner: member.spawner,
   depth: member.depth,
+  ...(member.spawnSeq === undefined ? {} : { spawnSeq: member.spawnSeq }),
 });
 
 const isRunning = (pid: number): boolean => {

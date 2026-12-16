@@ -371,7 +371,12 @@ export class WorkerRuntime {
     let session: AgentSession;
     try {
       try {
-        await this.#roster.add({ name: input.name, spawner: input.caller, model: input.model });
+        await this.#roster.add({
+          name: input.name,
+          spawner: input.caller,
+          model: input.model,
+          spawnSeq: spawnStartSeq,
+        });
       } finally {
         this.#reserved.delete(input.name);
       }
@@ -953,7 +958,7 @@ export class WorkerRuntime {
     const silent =
       !isMonitorName(name) &&
       !this.#board.isParked(name) &&
-      this.#board.counters(name).lastPostSeq === 0;
+      this.#board.counters(name).lastPostSeq <= (this.#roster.get(name)?.spawnSeq ?? 0);
     this.#autoPark(name);
     if (silent) {
       await this.#report(

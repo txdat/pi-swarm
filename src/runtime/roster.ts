@@ -23,6 +23,9 @@ export interface PersistedMember {
   readSeq?: number;
   /** Board seq of a spawn brief the worker never accepted; absent once it accepts any prompt. */
   unbriefedSeq?: number;
+  /** On a reused name only: the board head when this member was added. Earlier posts under the
+   * name are its predecessor's. */
+  spawnSeq?: number;
 }
 
 export interface RosterMember extends PersistedMember {
@@ -44,6 +47,8 @@ export interface AddMemberInput {
   name: string;
   spawner: string;
   model?: string | null;
+  /** The board head now; recorded only when the name is a killed member's being reused. */
+  spawnSeq?: number;
 }
 
 export interface RosterStoreOptions {
@@ -148,6 +153,7 @@ function parseMember(raw: unknown, index: number, where: string): PersistedMembe
     parkedMode,
     ...(readSeq === undefined ? {} : { readSeq }),
     ...(isCounter(m.unbriefedSeq) ? { unbriefedSeq: m.unbriefedSeq } : {}),
+    ...(isCounter(m.spawnSeq) ? { spawnSeq: m.spawnSeq } : {}),
   };
 }
 
@@ -246,6 +252,7 @@ export class RosterStore {
           }
           draft.members.splice(existingIndex, 1);
         }
+        const reused = existingIndex >= 0 && input.spawnSeq !== undefined;
         const member: PersistedMember = {
           name: input.name,
           status: "active",
@@ -256,6 +263,7 @@ export class RosterStore {
           workspaceRecord: null,
           parkedOn: null,
           parkedMode: null,
+          ...(reused ? { spawnSeq: input.spawnSeq } : {}),
         };
         draft.members.push(member);
         return copyPersisted(member);

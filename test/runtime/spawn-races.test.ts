@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { addWorker, createSpawnHarness, type SpawnHarness, waitFor } from "./spawn-fixture.ts";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { memberTable } from "../../src/board/board-store.ts";
+import {
+  addWorker,
+  createSpawnHarness,
+  readBoardFile,
+  type SpawnHarness,
+  waitFor,
+} from "./spawn-fixture.ts";
 
 const settled = (harness: SpawnHarness, name: string) =>
   waitFor(
@@ -163,4 +170,52 @@ test("a target killed while its model is being set keeps its killed row unchange
   const row = harness.roster.get("w1");
   assert.equal(row?.status, "killed");
   assert.equal(row?.model, harness.models[0]);
+});
+
+test("a reused name starts with no posts of its own and gets the silent-worker notice (F35)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "@coordinator hi" })]),
+    fauxAssistantMessage("done"),
+  ]);
+  await addWorker(harness, { name: "w1", brief: "b" });
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.member === "w1" && post.text === "@coordinator hi"),
+    "the first w1's post",
+  );
+  await settled(harness, "w1");
+  await harness.actions.kill("coordinator", "w1");
+  const head = harness.board.head();
+
+  harness.respond([fauxAssistantMessage("silent")]);
+  await addWorker(harness, { name: "w1", brief: "again" });
+  const notice = await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) =>
+      posts.some((post) => post.seq > head && /worker "w1" ended its turn without/.test(post.text)),
+    "the silent-worker notice for the reused w1",
+  );
+  const posted = notice.find((post) => /worker "w1" ended its turn without/.test(post.text));
+  const status = await harness.actions.status("coordinator");
+  assert.equal(status.members.find((member) => member.name === "w1")?.lastPostSeq, posted?.seq);
+});
+
+test("a status row hides the posts a reused name's predecessor made (F35)", () => {
+  const member = {
+    name: "w1",
+    state: "waiting" as const,
+    model: null,
+    workspace: { mode: "inherit" as const, path: "/repo" },
+    spawner: "coordinator",
+    depth: 1,
+    spawnSeq: 5,
+  };
+  const state = { parkedOn: null, parkedMode: null, readSeq: 5, lastPostSeq: 3, lastPostTs: "t" };
+  const [row] = memberTable([member], () => state).members;
+  assert.equal(row?.lastPostSeq, 0);
+  assert.equal(row?.lastPostTs, null);
+  const [own] = memberTable([member], () => ({ ...state, lastPostSeq: 6 })).members;
+  assert.equal(own?.lastPostSeq, 6);
 });
