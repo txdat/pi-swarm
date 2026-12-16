@@ -149,6 +149,17 @@ const formatRow = (m: RosterRow): string => {
 };
 
 export const MAX_STATUS_ROWS = 40;
+/** Model refs one `swarm(models)` result lists; a host can know thousands. */
+export const MAX_MODELS_LISTED = 100;
+/** Model refs an unknown-model error suggests. */
+export const MAX_MODELS_SUGGESTED = 20;
+
+/** The first `limit` refs and a count of the rest, so a long model list stays bounded. */
+export const listModels = (models: readonly string[], limit: number, separator: string): string => {
+  const shown = models.slice(0, limit).join(separator);
+  const more = models.length - limit;
+  return more > 0 ? `${shown}${separator}… (${more} more)` : shown;
+};
 
 export const formatStatusTable = (table: SwarmStatus): string => {
   const header = `title: ${table.title ?? "(none)"} | killed: ${table.killedCount}`;
@@ -263,7 +274,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
         case "models": {
           const res = await actions.models(caller, { all: params.all === true });
           return textResult(
-            `current: ${res.current ?? "-"}${res.all ? " (all)" : ""}\n${res.models.join("\n") || "(no models)"}`,
+            `current: ${res.current ?? "-"}${res.all ? " (all)" : ""}\n${listModels(res.models, MAX_MODELS_LISTED, "\n") || "(no models)"}`,
           );
         }
         case "title": {

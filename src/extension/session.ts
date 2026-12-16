@@ -8,6 +8,8 @@ import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import {
   type AddFailedWorker,
   createWorkerTools,
+  listModels,
+  MAX_MODELS_SUGGESTED,
   type SwarmActionHandler,
   type SwarmAddInput,
   type SwarmAddResult,
@@ -244,7 +246,9 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       known.find((entry) => entry === `${provider}/${id}`),
     )?.model;
     if (bare === undefined) {
-      throw new Error(`unknown model "${ref}": choose one of ${known.join(", ")}`);
+      throw new Error(
+        `unknown model "${ref}": choose one of ${listModels(known, MAX_MODELS_SUGGESTED, ", ")}; swarm({ action: "models" }) lists them`,
+      );
     }
     return bare;
   };
