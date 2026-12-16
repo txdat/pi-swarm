@@ -10,6 +10,12 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-16
+
+### Fixed
+
+- **Re-reading the board no longer repeats a long post's full text:** `read_board` delivered an addressed note in full every time it was read, so a member that had already received it in a wake got the same text again on each later read. It now delivers a note in full only while the post is still unread, and shows the short `read <path>` line after that.
+
 ## [0.3.13] - 2026-12-16
 
 ### Changed
