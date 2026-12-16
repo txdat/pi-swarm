@@ -420,7 +420,6 @@ export const createSwarmExtension = (
     const activateOnAdd: ToolDefinition = {
       ...swarm,
       description: `${COORDINATOR_SWARM_GUARD} ${swarm.description}`,
-      promptGuidelines: COORDINATOR_GUIDELINES,
       execute: async (toolCallId, params, signal, onUpdate, ctx) => {
         const result = await swarm.execute(toolCallId, params, signal, onUpdate, ctx);
         if ((params as { action?: string }).action === "add") setActive(ctx, true);
@@ -428,7 +427,12 @@ export const createSwarmExtension = (
       },
     };
     pi.registerTool(activateOnAdd);
-    pi.registerTool({ ...postMessage, defaultActive: false });
+    // The guidelines describe a running swarm, so they ride on a board tool, which activates with it.
+    pi.registerTool({
+      ...postMessage,
+      promptGuidelines: COORDINATOR_GUIDELINES,
+      defaultActive: false,
+    });
     pi.registerTool({ ...readBoard, defaultActive: false });
     pi.registerTool({ ...swarmWait, defaultActive: false });
   };
