@@ -278,6 +278,11 @@ test("the published tarball ships the entry that pi install then loads", async (
     packed.includes(packedEntry),
     `the published tarball does not ship ${packedEntry}; it lists: ${JSON.stringify(packed)}`,
   );
+  // The maps point at src/, which is not published, so they would only weigh the tarball down.
+  assert.deepEqual(
+    packed.filter((file) => file.endsWith(".map")),
+    [],
+  );
 
   const agentDir = await freshAgentDir("installed");
   await installPackage(agentDir, repoRoot);
