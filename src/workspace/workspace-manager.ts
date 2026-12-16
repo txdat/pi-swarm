@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
@@ -77,6 +77,31 @@ const git = (cwd: string, args: readonly string[]): Promise<GitResult> =>
       reject(new Error(`git ${args.join(" ")} failed in ${cwd}: ${detail}`, { cause: error }));
     });
   });
+
+/**
+ * Whether `target` is a linked worktree of `repoRoot` whose registration is gone: its `.git` file
+ * names an admin directory inside `repoRoot` that no longer exists or no longer points back at it.
+ * Anything unreadable, or a plain directory, is not proven orphaned.
+ */
+const orphanedWorktree = async (repoRoot: string, target: string): Promise<boolean> => {
+  try {
+    const link = /^gitdir:\s*(.+?)\s*$/m.exec(await readFile(path.join(target, ".git"), "utf8"));
+    if (link === null) return false;
+    const admin = path.resolve(target, link[1]);
+    if (!within(repoRoot, admin) && !within(await realpath(repoRoot), admin)) return false;
+    const back = await readFile(path.join(admin, "gitdir"), "utf8").catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      },
+    );
+    if (back === undefined) return true;
+    const named = path.dirname(path.resolve(admin, back.trim()));
+    return named !== target && named !== (await realpath(target));
+  } catch {
+    return false;
+  }
+};
 
 interface RepoHead {
   parentTopLevel: string;
@@ -264,6 +289,13 @@ export class WorkspaceManager {
           !(await exists(path.join(repoRoot, "HEAD")))
         ) {
           return this.remove(workerName, target);
+        }
+        // Its repository forgot it (replaced at the same path, or its registration removed): only
+        // the directory is left, and only one proven to be this repository's worktree is removed.
+        if (await orphanedWorktree(repoRoot, target)) {
+          const removed = await this.remove(workerName, target);
+          await git(repoRoot, ["worktree", "prune"]).catch(() => undefined);
+          return removed;
         }
         if (!(await exists(target))) {
           try {

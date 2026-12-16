@@ -475,3 +475,41 @@ test("a share or branch container symlinked out of the swarm directory creates n
     [fixture.repo],
   );
 });
+
+test("a share worktree its replaced repository no longer lists is removed (F45)", async (t) => {
+  const fixture = await createWorkspaceFixture();
+  t.after(fixture.cleanup);
+  const record = await fixture.manager.prepare("w1", "share", fixture.repo);
+  await removeTree(fixture.repo);
+  await mkdir(fixture.repo);
+  await git(fixture.repo, ["init", "--quiet", "--initial-branch=main"]);
+
+  const result = await fixture.manager.cleanup("w1", record);
+
+  assert.deepEqual(result, { status: "cleaned" });
+  assert.equal(await exists(record.path), false);
+});
+
+test("a share worktree whose registration was removed is removed (F45)", async (t) => {
+  const fixture = await createWorkspaceFixture();
+  t.after(fixture.cleanup);
+  const record = await fixture.manager.prepare("w1", "share", fixture.repo);
+  await removeTree(path.join(fixture.repo, ".git", "worktrees"));
+
+  const result = await fixture.manager.cleanup("w1", record);
+
+  assert.deepEqual(result, { status: "cleaned" });
+  assert.equal(await exists(record.path), false);
+});
+
+test("a share worktree its repository still lists but cannot remove stays pending (F45)", async (t) => {
+  const fixture = await createWorkspaceFixture();
+  t.after(fixture.cleanup);
+  const record = await fixture.manager.prepare("w1", "share", fixture.repo);
+  await git(fixture.repo, ["worktree", "lock", record.path]);
+
+  const result = await fixture.manager.cleanup("w1", record);
+
+  assert.equal(result.status, "cleanup_pending");
+  assert.equal(await exists(record.path), true);
+});
