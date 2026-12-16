@@ -476,8 +476,10 @@ test("kill during revive disposes the reopened session and never resurrects a ki
   interceptReopen = true;
   const posting = harness.runtime.post("coordinator", "@w1 revive");
   await reopening;
-  await harness.actions.kill("coordinator", "w1");
+  // The kill waits for the reopen to see it before removing the workspace (F39).
+  const killing = harness.actions.kill("coordinator", "w1");
   releaseReopen();
+  await killing;
   await posting;
 
   assert.equal(harness.roster.get("w1")?.status, "killed");
