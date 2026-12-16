@@ -159,3 +159,39 @@ test("a compaction whose kept messages start above the read end widens the read 
   assert.equal(result.hidden, 41);
   assert.deepEqual(result.messages, whole.slice(-200));
 });
+
+test("a saved file whose entries link in a cycle is reported at once, small or large (F46)", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pi-swarm-cycle-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const entry = (id: string, parentId: string | null) =>
+    JSON.stringify({
+      type: "message",
+      id,
+      parentId,
+      timestamp: new Date(0).toISOString(),
+      message: { role: "user", content: "x".repeat(200), timestamp: 0 },
+    });
+  const header = JSON.stringify({
+    type: "session",
+    version: 3,
+    id: "s",
+    timestamp: new Date(0).toISOString(),
+    cwd: dir,
+  });
+
+  for (const count of [3, 2000]) {
+    const lines = [header];
+    for (let index = 0; index < count; index += 1) {
+      lines.push(entry(`m${index}`, index === 0 ? null : `m${index - 1}`));
+    }
+    lines.push(entry("a", "b"), entry("b", "a"));
+    const file = path.join(dir, `cycle-${count}.jsonl`);
+    await appendFile(file, `${lines.join("\n")}\n`);
+
+    const started = performance.now();
+    const result = await new TranscriptFileReader().read(file);
+    assert.ok(performance.now() - started < 500, `${count} entries took too long`);
+    assert.equal(result.kind, "empty");
+    assert.match(result.kind === "empty" ? result.reason : "", /cycle/);
+  }
+});
