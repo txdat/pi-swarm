@@ -7,6 +7,7 @@ import {
   createAgentSession,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { settleForkedLeaf } from "../../src/runtime/worker-session.ts";
 import {
   addWorker,
   awaitRow,
@@ -166,4 +167,31 @@ test("a fork of the coordinator uses the host session's file", async (t) => {
     "the coordinator's plan",
     "worker continues",
   ]);
+});
+
+test("a fork settles a parallel call left open after a sibling's result (F36)", () => {
+  const manager = SessionManager.inMemory("/tmp");
+  manager.appendMessage({ role: "user", content: "go", timestamp: Date.now() });
+  const answered = fauxToolCall("read", { path: "a" });
+  const open = fauxToolCall("swarm", { action: "add" });
+  manager.appendMessage(fauxAssistantMessage([answered, open]));
+  manager.appendMessage({
+    role: "toolResult",
+    toolCallId: answered.id,
+    toolName: "read",
+    content: [{ type: "text", text: "ok" }],
+    isError: false,
+    timestamp: Date.now(),
+  });
+
+  assert.deepEqual(settleForkedLeaf(manager), [open.id]);
+  const results = manager
+    .getBranch()
+    .flatMap((entry) =>
+      entry.type === "message" && entry.message.role === "toolResult"
+        ? [entry.message.toolCallId]
+        : [],
+    );
+  assert.deepEqual(results, [answered.id, open.id]);
+  assert.deepEqual(settleForkedLeaf(manager), []);
 });

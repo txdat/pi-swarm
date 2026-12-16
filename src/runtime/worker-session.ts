@@ -61,7 +61,11 @@ export const settleForkedLeaf = (manager: SessionManager): string[] => {
       answered.add(entry.message.toolCallId);
     }
   }
-  const trailing = [...branch].reverse().find((entry) => entry.type === "message");
+  // Parallel calls whose earlier siblings already have results end the branch with those results,
+  // so the assistant turn that made the calls is the last message before them.
+  const trailing = [...branch]
+    .reverse()
+    .find((entry) => entry.type === "message" && entry.message.role !== "toolResult");
   if (trailing?.type !== "message" || trailing.message.role !== "assistant") return [];
 
   const settled: string[] = [];
