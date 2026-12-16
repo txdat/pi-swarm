@@ -488,3 +488,16 @@ test("read_board prints the posts followed by a cap notice", async () => {
     { type: "text", text: "head: 3 | cursor: 1\n#1 w1: hi\n(capped)" },
   ]);
 });
+
+test("read_board delivers an addressed note whole once, then shows its stub on a re-read", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  const report = `@coordinator ${"q".repeat(3000)} tail-marker`;
+  await harness.board.postMessage({ member: "w1", text: report });
+
+  const first = await callTool(harness, "coordinator", "read_board", { since: 0 });
+  assert.ok(first.includes(`#1 w1: ${report}`));
+  const again = await callTool(harness, "coordinator", "read_board", { since: 0 });
+  assert.match(again, /#1 w1: @coordinator read \S+1\.md$/m);
+  assert.ok(!again.includes("tail-marker"));
+});

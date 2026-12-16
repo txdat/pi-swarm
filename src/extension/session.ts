@@ -450,10 +450,15 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     },
 
     read(caller: string, input) {
+      const { readSeq } = deps.board.counters(caller);
       const result = deps.board.readPosts({ ...input, member: caller });
-      return result.kind === "posts"
-        ? { ...result, posts: deps.board.expandForDelivery(caller, result.posts) }
-        : result;
+      if (result.kind !== "posts") return result;
+      // Only posts the caller has not read yet: a re-read must not deliver a note's text again.
+      const unread = result.posts.filter((post) => post.seq > readSeq);
+      const expanded = new Map(
+        deps.board.expandForDelivery(caller, unread).map((post) => [post.seq, post]),
+      );
+      return { ...result, posts: result.posts.map((post) => expanded.get(post.seq) ?? post) };
     },
 
     wait(caller: string, since: number | undefined, mentionsOnly?: boolean) {
