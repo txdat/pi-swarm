@@ -462,6 +462,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     },
 
     wait(caller: string, since: number | undefined, mentionsOnly?: boolean) {
+      const before = deps.board.counters(caller).readSeq;
       const result = deps.board.wait({
         member: caller,
         ...(since === undefined ? {} : { since }),
@@ -469,7 +470,13 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       });
       if (result.status === "unread") {
         const lastSeq = result.posts.at(-1)?.seq ?? 0;
-        if (lastSeq > 0) deps.board.advanceReadSeq(caller, lastSeq);
+        // A `since` past the cursor skips posts unread: the cursor may only cross that gap up to
+        // the first skipped mention, which a later wait must still deliver.
+        const skippedTo = Math.min(since ?? before, deps.board.head());
+        if (skippedTo > before) deps.board.advanceReadUntilMention(caller, skippedTo);
+        if (lastSeq > 0 && deps.board.counters(caller).readSeq >= skippedTo) {
+          deps.board.advanceReadSeq(caller, lastSeq);
+        }
       } else if (result.since > 0) {
         // A `since` past the cursor skips posts unread; a skipped mention must stay deliverable.
         deps.board.advanceReadUntilMention(caller, result.since);
