@@ -177,7 +177,13 @@ function stripCode(text: string): string {
   for (const line of text.split("\n")) {
     const open = FENCE.exec(line);
     if (fence !== undefined) {
-      if (open !== null && open[1][0] === fence.char && open[1].length >= fence.len) {
+      // A closing fence carries no info string: "```ts" inside a block is content, not its end.
+      if (
+        open !== null &&
+        open[1][0] === fence.char &&
+        open[1].length >= fence.len &&
+        line.slice(open[0].length).trim() === ""
+      ) {
         fence = undefined;
         kept.push("_");
       }
