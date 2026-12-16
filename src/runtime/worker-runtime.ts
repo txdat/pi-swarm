@@ -185,6 +185,8 @@ export class WorkerRuntime {
   readonly #reserved = new Set<string>();
   /** Names whose spawn is still creating its workspace and session, which that spawn cleans up. */
   readonly #starting = new Set<string>();
+  /** In-flight spawns per caller: a killed caller's name is not reused until they settle. */
+  readonly #spawning = new Map<string, number>();
   readonly #handlers = new Set<Promise<void>>();
   #closed = false;
 
@@ -311,7 +313,13 @@ export class WorkerRuntime {
       released = true;
       input.briefOrder?.release();
     };
-    const run = this.#startSpawn(input, releaseTurn).finally(releaseTurn);
+    this.#spawning.set(input.caller, (this.#spawning.get(input.caller) ?? 0) + 1);
+    const run = this.#startSpawn(input, releaseTurn).finally(() => {
+      releaseTurn();
+      const left = (this.#spawning.get(input.caller) ?? 1) - 1;
+      if (left > 0) this.#spawning.set(input.caller, left);
+      else this.#spawning.delete(input.caller);
+    });
     // `shutdown` drains an in-flight spawn within its deadline.
     this.#track(
       run.then(
@@ -341,6 +349,12 @@ export class WorkerRuntime {
     const spawnStartSeq = this.#board.head();
     if (this.#reserved.has(input.name) || this.#starting.has(input.name)) {
       throw new Error(`member "${input.name}" is already starting or reviving`);
+    }
+    // A helper still starting under a killed member of this name would bind to the new one.
+    if (this.#spawning.has(input.name)) {
+      throw new Error(
+        `cannot reuse member name "${input.name}": helpers it added are still starting`,
+      );
     }
     const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
     const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
@@ -576,10 +590,6 @@ export class WorkerRuntime {
     if (member.name === COORDINATOR) throw new Error("the coordinator record cannot be killed");
     if (member.status === "killed") throw new Error(`member "${name}" is already killed`);
 
-    const orphans = this.#roster
-      .members()
-      .filter((helper) => helper.spawner === name && helper.status !== "killed")
-      .map((helper) => helper.name);
     const record = member.workspaceRecord;
     const starting = this.#starting.has(name) && !this.#live.has(name);
 
@@ -597,6 +607,11 @@ export class WorkerRuntime {
     const patch: RosterPatch = { status: "killed", parkedOn: null, parkedMode: null };
     if (record?.managed) patch.workspaceRecord = { ...record, cleanupPending: true };
     await this.#roster.update(name, patch);
+    // Listed only now: until the row was killed, an in-flight add could still land a helper.
+    const orphans = this.#roster
+      .members()
+      .filter((helper) => helper.spawner === name && helper.status !== "killed")
+      .map((helper) => helper.name);
 
     let cleanup: CleanupResult = { status: "noop" };
     if (record !== null && !starting) {

@@ -2,6 +2,7 @@ import { mkdir, open as openFile, readFile, rename, unlink } from "node:fs/promi
 import path from "node:path";
 import { detail } from "../board/board-store.ts";
 import type { WorkspaceRecord } from "../workspace/workspace-manager.ts";
+import { DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { validateName } from "./names.ts";
 
 export type DurableStatus = "active" | "stopped" | "killed";
@@ -210,6 +211,18 @@ export class RosterStore {
         const spawner = draft.members.find((member) => member.name === input.spawner);
         if (spawner === undefined) {
           throw new Error(`unknown spawner "${input.spawner}" for "${input.name}"`);
+        }
+        // Checked again here, atomically with the write: the caller may have been killed while
+        // its spawn was awaiting a model.
+        if (spawner.status !== "active") {
+          throw new Error(
+            `spawner "${spawner.name}" is ${spawner.status} and cannot add "${input.name}"`,
+          );
+        }
+        if (spawner.depth + 1 > DEFAULT_MAX_DEPTH) {
+          throw new Error(
+            `"${spawner.name}" may not spawn "${input.name}" at depth ${spawner.depth + 1}: maxDepth is ${DEFAULT_MAX_DEPTH}`,
+          );
         }
         const existingIndex = draft.members.findIndex((member) => member.name === input.name);
         if (existingIndex >= 0) {
