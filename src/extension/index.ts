@@ -632,10 +632,16 @@ export const createSwarmExtension = (
     if (closed) return;
     closed = true;
     active = false;
-    clearWakeTimer();
     const bound = session;
+    // Anything mode survives a reload: a buffered wake or a watching turn re-parks at the cursor,
+    // so the restore replays what the coordinator has not been handed yet.
+    const anything = watching || bound?.board.parkState(COORDINATOR)?.mentionsOnly === false;
+    clearWakeTimer();
     session = undefined;
     if (bound !== undefined) {
+      if (!discard && anything) {
+        bound.board.park(COORDINATOR, bound.board.counters(COORDINATOR).readSeq, false);
+      }
       await bound.close({ discard });
     }
     clearTui(ctx);

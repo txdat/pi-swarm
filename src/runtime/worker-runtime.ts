@@ -765,6 +765,12 @@ export class WorkerRuntime {
   async shutdown(timeoutMs: number): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    // A turn started by an anything-mode wake still owes its catch-up: keep the mode for revival.
+    for (const [name, worker] of this.#live) {
+      if (worker.watching && !this.#board.isParked(name)) {
+        this.#board.park(name, this.#board.counters(name).readSeq, false);
+      }
+    }
     const live = [...this.#live.values()];
     this.#live.clear();
     const aborts: Promise<void>[] = [];

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { readRoster } from "./fixture.ts";
 import {
   addWorker,
@@ -11,6 +11,7 @@ import {
   idle,
   row,
   type SpawnHarness,
+  waitFor,
 } from "./spawn-fixture.ts";
 
 const boardRow = (harness: SpawnHarness, name: string) => {
@@ -138,4 +139,45 @@ test("swarm_wait with a since past the cursor over a clean gap still marks the d
   const result = harness.actions.wait("coordinator", mention.seq - 1, true);
   assert.equal(result.status, "unread");
   assert.equal(harness.board.counters("coordinator").readSeq, mention.seq);
+});
+
+test("a shutdown during a turn an anything park started keeps the mode for revival (F51)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  let started = false;
+  let finish: () => void = () => undefined;
+  const held = new Promise<void>((done) => {
+    finish = done;
+  });
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { mentions_only: false })]),
+    fauxAssistantMessage("parked"),
+    async () => {
+      started = true;
+      await held;
+      return fauxAssistantMessage("late");
+    },
+  ]);
+  await addWorker(harness, { name: "w1", brief: "watch everything" });
+  await waitFor(
+    () => harness.board.parkState("w1"),
+    (park) => park?.mentionsOnly === false,
+    "the anything park",
+  );
+  await harness.actions.post("coordinator", "status update for everyone");
+  await waitFor(
+    () => started,
+    (value) => value,
+    "the anything wake turn",
+  );
+  const during = await harness.actions.post("coordinator", "posted during the turn");
+
+  const shutdown = harness.runtime.shutdown(300);
+  finish();
+  await shutdown;
+
+  const stopped = await rosterFileRow(harness, "w1");
+  assert.equal(stopped?.status, "stopped");
+  assert.equal(stopped?.parkedMode, "anything");
+  assert.ok((stopped?.parkedOn ?? Number.POSITIVE_INFINITY) < during.seq);
 });
