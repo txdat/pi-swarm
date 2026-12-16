@@ -6,6 +6,7 @@ import {
   type CreateAgentSessionOptions,
   type CreateAgentSessionResult,
   createAgentSession,
+  createExtensionRuntime,
   DefaultResourceLoader,
   loadSkillsFromDir,
   type ModelRuntime,
@@ -299,6 +300,34 @@ const workerOverrides = (
   };
 };
 
+/**
+ * The loader of a worker that loads no extensions: everything it serves is already in the cache,
+ * so it scans nothing on disk (a `DefaultResourceLoader` would reload settings and resolve
+ * packages for every spawn). Its own extension runtime stays per worker.
+ */
+const staticWorkerLoader = (shared: StaticResources, monitor: boolean): ResourceLoader => {
+  const overrides = workerOverrides(shared, monitor);
+  const skills = overrides.skillsOverride?.({ skills: [], diagnostics: [] }) ?? {
+    skills: [],
+    diagnostics: [],
+  };
+  const appendSystemPrompt = overrides.appendSystemPromptOverride?.([]) ?? [];
+  const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
+  return {
+    getExtensions: () => extensions,
+    getSkills: () => skills,
+    getPrompts: () => ({ prompts: [], diagnostics: [] }),
+    getThemes: () => ({ themes: [], diagnostics: [] }),
+    getAgentsFiles: () => shared.agentsFiles,
+    getSystemPrompt: () => shared.systemPrompt,
+    getSystemPromptSource: () => undefined,
+    getAppendSystemPrompt: () => appendSystemPrompt,
+    getAppendSystemPromptSources: () => [],
+    extendResources: () => undefined,
+    reload: async () => undefined,
+  };
+};
+
 export class ResourceLoaderCache {
   readonly #entries = new Map<string, Promise<unknown>>();
 
@@ -395,13 +424,14 @@ const resourceLoaderFor = async (
     config.resourceCache === undefined
       ? await loadStatic()
       : await config.resourceCache.acquire(cacheCwd, config.agentDir, loadStatic, variant);
-  const perWorkerCreate = extensionOptions.noExtensions ? defaultBaseResourceLoader : create;
-  const loader = perWorkerCreate({
+  const monitor = isMonitorName(input.worker.name);
+  if (extensionOptions.noExtensions) return staticWorkerLoader(shared, monitor);
+  const loader = create({
     cwd: input.cwd,
     agentDir: config.agentDir,
     settingsManager,
     extensionOptions,
-    staticOptions: workerOverrides(shared, isMonitorName(input.worker.name)),
+    staticOptions: workerOverrides(shared, monitor),
   });
   await loader.reload();
   return loader;
