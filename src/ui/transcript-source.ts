@@ -36,10 +36,13 @@ type Entry = Exclude<ReturnType<typeof parseSessionEntries>[number], { type: "se
  *   part, but the number of messages above it is unknown.
  * - `widen`: the latest compaction keeps entries from above the read, so the read must grow.
  */
-const readEndState = (entries: readonly Entry[]): "exact" | "cut" | "widen" => {
+const readEndState = (entries: readonly Entry[]): "exact" | "cut" | "widen" | "cycle" => {
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const path: Entry[] = [];
+  const visited = new Set<string>();
   for (let current = entries.at(-1); current !== undefined; ) {
+    if (visited.has(current.id)) return "cycle";
+    visited.add(current.id);
     path.push(current);
     if (!current.parentId) return "exact";
     current = byId.get(current.parentId);
@@ -109,9 +112,11 @@ const readEnd = async (handle: FileHandle, size: number): Promise<FileTranscript
     const entries = parseSessionEntries(text).filter(
       (entry): entry is Entry => entry.type !== "session",
     );
+    // Checked before Pi's own walk, which follows parent links without a cycle guard.
+    const state = readEndState(entries);
+    if (state === "cycle") return empty("could not read session file: its entries link in a cycle");
     const messages = buildSessionContext(entries).messages;
-    const state = whole ? "exact" : readEndState(entries);
-    if (state === "exact") {
+    if (whole || state === "exact") {
       const hidden = Math.max(0, messages.length - MAX_MESSAGES);
       return { kind: "messages", messages: messages.slice(hidden), hidden };
     }

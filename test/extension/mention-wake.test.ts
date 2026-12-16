@@ -1182,3 +1182,48 @@ test("the coordinator's catch-up counts each omitted post once", async (t) => {
   );
   assert.match(String(instance.pi.sent[1]?.message.content), /^\(5 older matching posts omitted/);
 });
+
+test("a reload inside the coordinator's wake debounce keeps the post and the anything park (F32)", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("standing by")]);
+  const first = await harness.start();
+  await first.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "stand by",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await idleRow(first, "w1");
+  await waitFor(
+    () => first.pi.sent.length,
+    (count) => count === 1,
+    "the silent-worker notice wake",
+  );
+  await first.call("swarm_wait", { since: 1, mentions_only: false });
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "alpha" })]),
+    fauxAssistantMessage("sent"),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "beta" })]),
+    fauxAssistantMessage("sent"),
+  ]);
+  await post(first, "@w1 say alpha");
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((entry) => entry.member === "w1" && entry.text === "alpha"),
+    "the alpha post",
+  );
+  await first.emit("session_shutdown", { reason: "reload" });
+  assert.equal(first.pi.sent.length, 1, "the buffered alpha wake was not sent before the reload");
+
+  const second = await harness.start({ sessionId: harness.sessionId });
+  await waitFor(
+    () => second.pi.sent.length,
+    (count) => count === 1,
+    "the alpha wake after reload",
+  );
+  assert.match(String(second.pi.sent[0]?.message.content), /w1: alpha$/);
+  assert.equal((await boardRow(second, "coordinator")).parkedMode, "anything");
+});

@@ -303,11 +303,6 @@ export const layoutOverview = (
   return { lines, rows };
 };
 
-export const renderOverview = (
-  snapshot: SwarmSnapshot,
-  options: RenderOptions = { hyperlinks: false },
-): string[] => layoutOverview(snapshot, options).lines;
-
 /** Cache key for `<swarmDir>/plan.json`: `<path>:<mtimeMs>:<size>` or `missing`. */
 export const fileKey = async (file: string): Promise<string> => {
   try {

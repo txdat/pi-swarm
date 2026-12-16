@@ -834,3 +834,19 @@ test("only the coordinator's swarm description carries the guard, within a byte 
     assert.ok(bytes > 0 && bytes <= DESCRIPTION_BUDGET, `${name} is ${bytes} bytes`);
   }
 });
+
+test("a quit that lands while the swarm is opening releases and removes it (F42)", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const instance = await harness.start();
+  await instance.emit("session_shutdown", { reason: "reload" });
+
+  const starting = instance.emit("session_start", { reason: "startup" });
+  await instance.emit("session_shutdown", { reason: "quit" });
+  await starting;
+
+  await assert.rejects(stat(harness.swarmDir), { code: "ENOENT" });
+  const next = await harness.start({ sessionId: harness.sessionId });
+  assert.deepEqual(next.uiCalls.notify, []);
+  await next.call("swarm", { action: "title", title: "reopened" });
+});

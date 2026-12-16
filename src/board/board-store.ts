@@ -32,6 +32,8 @@ export interface BoardMember {
   spawner: string | null;
   /** How many spawns below the coordinator this member sits. */
   depth: number;
+  /** On a reused name: posts at or below this seq were its predecessor's. */
+  spawnSeq?: number;
 }
 
 export interface BoardPost {
@@ -71,6 +73,7 @@ export interface MemberTable {
 }
 
 function projectMember(member: BoardMember, state: MemberBoardState): RosterRow {
+  const inherited = state.lastPostSeq <= (member.spawnSeq ?? 0);
   return {
     name: member.name,
     state: member.state,
@@ -81,8 +84,8 @@ function projectMember(member: BoardMember, state: MemberBoardState): RosterRow 
     parkedOn: state.parkedOn,
     parkedMode: state.parkedMode,
     readSeq: state.readSeq,
-    lastPostSeq: state.lastPostSeq,
-    lastPostTs: state.lastPostTs,
+    lastPostSeq: inherited ? 0 : state.lastPostSeq,
+    lastPostTs: inherited ? null : state.lastPostTs,
   };
 }
 
@@ -174,7 +177,13 @@ function stripCode(text: string): string {
   for (const line of text.split("\n")) {
     const open = FENCE.exec(line);
     if (fence !== undefined) {
-      if (open !== null && open[1][0] === fence.char && open[1].length >= fence.len) {
+      // A closing fence carries no info string: "```ts" inside a block is content, not its end.
+      if (
+        open !== null &&
+        open[1][0] === fence.char &&
+        open[1].length >= fence.len &&
+        line.slice(open[0].length).trim() === ""
+      ) {
         fence = undefined;
         kept.push("_");
       }

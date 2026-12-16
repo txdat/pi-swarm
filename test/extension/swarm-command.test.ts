@@ -118,12 +118,15 @@ test("/swarm opens the overlay once the swarm is active in the TUI", async (t) =
   assert.deepEqual(sorted(instance.activeTools()), activeAfterFirst);
 });
 
-test("coordinator swarm tool carries promptGuidelines and injects no before_agent_start message", async (t) => {
+test("coordinator guidelines ride on the lazy post_message tool and inject no before_agent_start message", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   const instance = await harness.start({ mode: "json" });
 
-  const guidelines = instance.tools.get("swarm")?.promptGuidelines ?? [];
+  // An inactive session pays no guideline tokens: `swarm` is active by default, `post_message` is not.
+  assert.equal(instance.tools.get("swarm")?.promptGuidelines, undefined);
+  assert.ok(!instance.activeTools().includes("post_message"));
+  const guidelines = instance.tools.get("post_message")?.promptGuidelines ?? [];
   assert.ok(guidelines.length > 0);
   const combined = guidelines.join(" ");
   for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {

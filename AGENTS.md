@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.8.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with four design priorities: **thinnest footprint**, **highest `agy` parity**, **highest performance**, and **highest token saving**.
+`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.10.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with four design priorities: **thinnest footprint**, **highest `agy` parity**, **highest performance**, and **highest token saving**.
 
 ## Architecture
 
@@ -13,7 +13,7 @@ The system design contract lives in [`docs/architecture/0_pi-swarm-extension.htm
 
 ## Stack & Toolchain Constraints
 
-- **Runtime:** Node.js 24+ (ESM) and Pi 1.8.0+.
+- **Runtime:** Node.js 24+ (ESM) and Pi 1.10.0+.
 - **Build:** `src/` stays the source of truth and runs unbundled under Node 24 type-stripping (tests) — no bundler. `npm run build` runs `tsc -p tsconfig.build.json` to emit plain ESM JavaScript plus source maps into `dist/`, the artifact Pi and npm consumers load. `tsconfig.build.json` sets `rewriteRelativeImportExtensions`, so the `.ts` relative imports are emitted as `.js`.
 - **Pi entry point:** `package.json` `pi.extensions` points at `./dist/extension/index.js`, so `dist/` must exist before `pi install .` / `pi -e .` for a local checkout; `prepare` (which also runs `npm run devtools`) builds it for `npm install`, `npm pack`, and git/npm installs. Never point `pi.extensions` back at `src/`.
 - **Erasable TypeScript:** Use `import type` (`verbatimModuleSyntax`), `.ts` extensions in relative imports, and no `enum`, `namespace`, or constructor parameter properties.

@@ -406,8 +406,8 @@ test("a kill during spawn that leaves cleanup_pending persists the flag for retr
   t.after(harness.cleanup);
 
   const originalCleanup = harness.workspace.cleanup.bind(harness.workspace);
-  // Both removals fail: the kill's own, and the abandoned spawn's.
-  let failures = 2;
+  // The one removal fails: the abandoned spawn's, which owns it (the kill leaves it to the spawn).
+  let failures = 1;
   harness.workspace.cleanup = async (name, record) => {
     if (failures > 0 && name === "w1") {
       failures -= 1;
@@ -476,8 +476,10 @@ test("kill during revive disposes the reopened session and never resurrects a ki
   interceptReopen = true;
   const posting = harness.runtime.post("coordinator", "@w1 revive");
   await reopening;
-  await harness.actions.kill("coordinator", "w1");
+  // The kill waits for the reopen to see it before removing the workspace (F39).
+  const killing = harness.actions.kill("coordinator", "w1");
   releaseReopen();
+  await killing;
   await posting;
 
   assert.equal(harness.roster.get("w1")?.status, "killed");

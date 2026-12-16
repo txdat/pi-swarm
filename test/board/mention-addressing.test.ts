@@ -386,3 +386,28 @@ test("a monitor's [done] post wakes no one, while its mentions still do", async 
     ["coordinator"],
   );
 });
+
+test("a fence line with an info string inside a block does not close it (F43)", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  const nested = await store.postMessage({
+    member: "coordinator",
+    text: "example:\n````\n```ts\n@bob still inside the outer block\n```\n````\nthanks",
+  });
+  const sameLength = await store.postMessage({
+    member: "coordinator",
+    text: "```\n```ts\n@bob still inside\n```",
+  });
+  const after = await store.postMessage({
+    member: "coordinator",
+    text: "```\ncode\n```   \n@bob outside",
+  });
+
+  assert.deepEqual(nested.mentions, []);
+  assert.deepEqual(sameLength.mentions, []);
+  assert.deepEqual(after.mentions, ["bob"]);
+});

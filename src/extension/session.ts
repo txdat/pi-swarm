@@ -8,6 +8,8 @@ import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import {
   type AddFailedWorker,
   createWorkerTools,
+  listModels,
+  MAX_MODELS_SUGGESTED,
   type SwarmActionHandler,
   type SwarmAddInput,
   type SwarmAddResult,
@@ -88,6 +90,7 @@ const boardMember = (member: RosterMember, coordinatorCwd: string) => ({
   },
   spawner: member.spawner,
   depth: member.depth,
+  ...(member.spawnSeq === undefined ? {} : { spawnSeq: member.spawnSeq }),
 });
 
 const isRunning = (pid: number): boolean => {
@@ -244,7 +247,9 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       known.find((entry) => entry === `${provider}/${id}`),
     )?.model;
     if (bare === undefined) {
-      throw new Error(`unknown model "${ref}": choose one of ${known.join(", ")}`);
+      throw new Error(
+        `unknown model "${ref}": choose one of ${listModels(known, MAX_MODELS_SUGGESTED, ", ")}; swarm({ action: "models" }) lists them`,
+      );
     }
     return bare;
   };
@@ -385,6 +390,8 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       }
       const killed: KilledWorker[] = [];
       for (const target of authorized) {
+        // A caller killed partway through a group kill has no authority over the rest.
+        if (deps.roster.get(callerMember.name)?.status !== "active") break;
         killed.push(await deps.runtime.kill(target.name));
       }
       return { killed };
@@ -462,6 +469,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     },
 
     wait(caller: string, since: number | undefined, mentionsOnly?: boolean) {
+      const before = deps.board.counters(caller).readSeq;
       const result = deps.board.wait({
         member: caller,
         ...(since === undefined ? {} : { since }),
@@ -469,7 +477,13 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       });
       if (result.status === "unread") {
         const lastSeq = result.posts.at(-1)?.seq ?? 0;
-        if (lastSeq > 0) deps.board.advanceReadSeq(caller, lastSeq);
+        // A `since` past the cursor skips posts unread: the cursor may only cross that gap up to
+        // the first skipped mention, which a later wait must still deliver.
+        const skippedTo = Math.min(since ?? before, deps.board.head());
+        if (skippedTo > before) deps.board.advanceReadUntilMention(caller, skippedTo);
+        if (lastSeq > 0 && deps.board.counters(caller).readSeq >= skippedTo) {
+          deps.board.advanceReadSeq(caller, lastSeq);
+        }
       } else if (result.since > 0) {
         // A `since` past the cursor skips posts unread; a skipped mention must stay deliverable.
         deps.board.advanceReadUntilMention(caller, result.since);
@@ -719,6 +733,8 @@ export class SwarmSession {
     if (key === "" || key === "." || key === "..") return;
     try {
       let pending = false;
+      // Managed workspaces this quit leaves gone: if the directory must stay, their rows say so.
+      const gone: RosterMember[] = [];
       for (const member of this.roster.members()) {
         const record = member.workspaceRecord;
         if (record === null) continue;
@@ -726,11 +742,17 @@ export class SwarmSession {
           try {
             await stat(record.path);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+              if (record.managed) gone.push(member);
+              continue;
+            }
           }
         }
         const cleaned = await this.workspace.cleanup(member.name, record);
-        if (cleaned.status !== "cleanup_pending") continue;
+        if (cleaned.status !== "cleanup_pending") {
+          if (record.managed && cleaned.status === "cleaned") gone.push(member);
+          continue;
+        }
         pending = true;
         // Persisted so the next open retries the removal.
         await this.roster.update(member.name, {
@@ -738,7 +760,18 @@ export class SwarmSession {
           workspaceRecord: { ...record, cleanupPending: true },
         });
       }
-      if (!pending) await rm(this.swarmDir, { recursive: true, force: true });
+      if (!pending) {
+        await rm(this.swarmDir, { recursive: true, force: true });
+        return;
+      }
+      // The kept directory reopens later: a member whose workspace is gone cannot be revived.
+      for (const member of gone) {
+        if (member.status === "killed" || member.workspaceRecord === null) continue;
+        await this.roster.update(member.name, {
+          status: "killed",
+          workspaceRecord: { ...member.workspaceRecord, cleanupPending: false },
+        });
+      }
     } catch {
       // Teardown is best effort.
     }

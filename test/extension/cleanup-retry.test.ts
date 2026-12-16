@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { WorkspaceManager } from "../../src/workspace/workspace-manager.ts";
 import { worktrees } from "../runtime/spawn-fixture.ts";
+import { prepare } from "../workspace/fixture.ts";
 import {
   coordinator,
   createExtensionHarness,
@@ -82,8 +83,8 @@ test("an open removes a killed member's pending managed workspace and clears onl
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const share = await manager.prepare("w1", "share", harness.repo);
-  const clone = await manager.prepare("w2", "branch", harness.repo);
+  const share = await prepare(manager, "w1", "share", harness.repo);
+  const clone = await prepare(manager, "w2", "branch", harness.repo);
   const sessionFile = path.join(harness.base, "w1.jsonl");
   const rosterFile = await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
@@ -157,7 +158,7 @@ test("a retry that cannot remove the workspace leaves it pending for the next op
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const share = await manager.prepare("w1", "share", harness.repo);
+  const share = await prepare(manager, "w1", "share", harness.repo);
   await git(harness.repo, ["worktree", "lock", share.path]);
   const sessionFile = path.join(harness.base, "w1.jsonl");
   await writeRoster(harness.swarmDir, null, [
@@ -207,8 +208,8 @@ test("a retry never removes a workspace a member that is not killed still owns",
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const kept = await manager.prepare("w1", "share", harness.repo);
-  const removed = await manager.prepare("w2", "share", harness.repo);
+  const kept = await prepare(manager, "w1", "share", harness.repo);
+  const removed = await prepare(manager, "w2", "share", harness.repo);
   await writeFile(path.join(kept.path, "keep.txt"), "kept");
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
@@ -247,7 +248,7 @@ test("an open reclaims the workspace and row of a spawn that never dispatched", 
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const share = await manager.prepare("w1", "share", harness.repo);
+  const share = await prepare(manager, "w1", "share", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
     member("w1", { state: "stopped", workspaceRecord: share }),

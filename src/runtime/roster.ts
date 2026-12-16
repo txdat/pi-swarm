@@ -2,6 +2,7 @@ import { mkdir, open as openFile, readFile, rename, unlink } from "node:fs/promi
 import path from "node:path";
 import { detail } from "../board/board-store.ts";
 import type { WorkspaceRecord } from "../workspace/workspace-manager.ts";
+import { DEFAULT_MAX_DEPTH } from "./authorization.ts";
 import { validateName } from "./names.ts";
 
 export type DurableStatus = "active" | "stopped" | "killed";
@@ -22,6 +23,9 @@ export interface PersistedMember {
   readSeq?: number;
   /** Board seq of a spawn brief the worker never accepted; absent once it accepts any prompt. */
   unbriefedSeq?: number;
+  /** On a reused name only: the board head when this member was added. Earlier posts under the
+   * name are its predecessor's. */
+  spawnSeq?: number;
 }
 
 export interface RosterMember extends PersistedMember {
@@ -43,6 +47,8 @@ export interface AddMemberInput {
   name: string;
   spawner: string;
   model?: string | null;
+  /** The board head now; recorded only when the name is a killed member's being reused. */
+  spawnSeq?: number;
 }
 
 export interface RosterStoreOptions {
@@ -147,6 +153,7 @@ function parseMember(raw: unknown, index: number, where: string): PersistedMembe
     parkedMode,
     ...(readSeq === undefined ? {} : { readSeq }),
     ...(isCounter(m.unbriefedSeq) ? { unbriefedSeq: m.unbriefedSeq } : {}),
+    ...(isCounter(m.spawnSeq) ? { spawnSeq: m.spawnSeq } : {}),
   };
 }
 
@@ -211,6 +218,18 @@ export class RosterStore {
         if (spawner === undefined) {
           throw new Error(`unknown spawner "${input.spawner}" for "${input.name}"`);
         }
+        // Checked again here, atomically with the write: the caller may have been killed while
+        // its spawn was awaiting a model.
+        if (spawner.status !== "active") {
+          throw new Error(
+            `spawner "${spawner.name}" is ${spawner.status} and cannot add "${input.name}"`,
+          );
+        }
+        if (spawner.depth + 1 > DEFAULT_MAX_DEPTH) {
+          throw new Error(
+            `"${spawner.name}" may not spawn "${input.name}" at depth ${spawner.depth + 1}: maxDepth is ${DEFAULT_MAX_DEPTH}`,
+          );
+        }
         const existingIndex = draft.members.findIndex((member) => member.name === input.name);
         if (existingIndex >= 0) {
           const existing = draft.members[existingIndex];
@@ -233,6 +252,7 @@ export class RosterStore {
           }
           draft.members.splice(existingIndex, 1);
         }
+        const reused = existingIndex >= 0 && input.spawnSeq !== undefined;
         const member: PersistedMember = {
           name: input.name,
           status: "active",
@@ -243,6 +263,7 @@ export class RosterStore {
           workspaceRecord: null,
           parkedOn: null,
           parkedMode: null,
+          ...(reused ? { spawnSeq: input.spawnSeq } : {}),
         };
         draft.members.push(member);
         return copyPersisted(member);

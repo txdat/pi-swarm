@@ -214,6 +214,8 @@ export const createSwarmExtension = (
 ): SwarmExtensionHandle => {
   let session: SwarmSession | undefined;
   let closed = false;
+  /** A shutdown that landed while `session_start` was still opening the swarm: how to close it. */
+  let closedDuringOpen: { discard: boolean } | undefined;
   let active = false;
   let wakeBuffer: BoardPost[] = [];
   let pendingOmitted = 0;
@@ -418,7 +420,6 @@ export const createSwarmExtension = (
     const activateOnAdd: ToolDefinition = {
       ...swarm,
       description: `${COORDINATOR_SWARM_GUARD} ${swarm.description}`,
-      promptGuidelines: COORDINATOR_GUIDELINES,
       execute: async (toolCallId, params, signal, onUpdate, ctx) => {
         const result = await swarm.execute(toolCallId, params, signal, onUpdate, ctx);
         if ((params as { action?: string }).action === "add") setActive(ctx, true);
@@ -426,7 +427,12 @@ export const createSwarmExtension = (
       },
     };
     pi.registerTool(activateOnAdd);
-    pi.registerTool({ ...postMessage, defaultActive: false });
+    // The guidelines describe a running swarm, so they ride on a board tool, which activates with it.
+    pi.registerTool({
+      ...postMessage,
+      promptGuidelines: COORDINATOR_GUIDELINES,
+      defaultActive: false,
+    });
     pi.registerTool({ ...readBoard, defaultActive: false });
     pi.registerTool({ ...swarmWait, defaultActive: false });
   };
@@ -531,6 +537,7 @@ export const createSwarmExtension = (
 
   pi.on("session_start", async (_event, ctx) => {
     closed = false;
+    closedDuringOpen = undefined;
     active = false;
     clearWakeTimer();
     let opened: SwarmSession | undefined;
@@ -602,8 +609,18 @@ export const createSwarmExtension = (
           queueCoordinatorWake(posts, omitted, mentionsOnly);
         },
       });
-      session = bound;
       opened = bound;
+      if (closed) {
+        // The host shut this session down while it was opening: release it the way that shutdown
+        // asked, instead of binding a swarm nothing will close.
+        // Set by `session_shutdown` during the await above, which narrowing cannot see.
+        const during = closedDuringOpen as { discard: boolean } | undefined;
+        const discard = during?.discard ?? false;
+        opened = undefined;
+        await bound.close({ discard });
+        return;
+      }
+      session = bound;
       register(bound);
       await syncCoordinatorModel(ctx, bound, modelRef(ctx.model));
       setActive(ctx, bound.active);
@@ -632,10 +649,17 @@ export const createSwarmExtension = (
     if (closed) return;
     closed = true;
     active = false;
-    clearWakeTimer();
     const bound = session;
+    if (bound === undefined) closedDuringOpen = { discard };
+    // Anything mode survives a reload: a buffered wake or a watching turn re-parks at the cursor,
+    // so the restore replays what the coordinator has not been handed yet.
+    const anything = watching || bound?.board.parkState(COORDINATOR)?.mentionsOnly === false;
+    clearWakeTimer();
     session = undefined;
     if (bound !== undefined) {
+      if (!discard && anything) {
+        bound.board.park(COORDINATOR, bound.board.counters(COORDINATOR).readSeq, false);
+      }
       await bound.close({ discard });
     }
     clearTui(ctx);

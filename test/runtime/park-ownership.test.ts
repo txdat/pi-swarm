@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { readRoster } from "./fixture.ts";
 import {
   addWorker,
@@ -11,6 +11,7 @@ import {
   idle,
   row,
   type SpawnHarness,
+  waitFor,
 } from "./spawn-fixture.ts";
 
 const boardRow = (harness: SpawnHarness, name: string) => {
@@ -99,4 +100,84 @@ test("a parked worker's wake carries every mention of one committed batch", asyn
   const prompts = harness.prompts.get("w1") ?? [];
   assert.equal(prompts.length, 2);
   assert.match(prompts[1]?.text ?? "", /@w1 first\n.*@w1 second/);
+});
+
+test("swarm_wait with a since past the cursor never marks a skipped mention read (F30)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  await settledWorker(harness);
+  // The settled worker's notice (#2) is the coordinator's first unread mention; read it.
+  harness.actions.wait("coordinator", undefined, true);
+  const start = harness.board.counters("coordinator").readSeq;
+  const long = await harness.board.postMessage({
+    member: "w1",
+    text: `@coordinator ${"x".repeat(2500)}`,
+  });
+  await harness.board.postMessage({ member: "w1", text: "unrelated" });
+  const third = await harness.board.postMessage({ member: "w1", text: "@coordinator third" });
+
+  const skipped = harness.actions.wait("coordinator", long.seq + 1, true);
+  assert.equal(skipped.status, "unread");
+  assert.deepEqual(skipped.status === "unread" ? skipped.posts.map((post) => post.seq) : [], [
+    third.seq,
+  ]);
+  assert.equal(harness.board.counters("coordinator").readSeq, start);
+
+  const next = harness.actions.wait("coordinator", undefined, true);
+  assert.equal(next.status, "unread");
+  assert.ok(next.status === "unread" && next.posts.some((post) => post.seq === long.seq));
+});
+
+test("swarm_wait with a since past the cursor over a clean gap still marks the delivery read", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  await settledWorker(harness);
+  harness.actions.wait("coordinator", undefined, true);
+  await harness.board.postMessage({ member: "w1", text: "unrelated" });
+  const mention = await harness.board.postMessage({ member: "w1", text: "@coordinator hi" });
+
+  const result = harness.actions.wait("coordinator", mention.seq - 1, true);
+  assert.equal(result.status, "unread");
+  assert.equal(harness.board.counters("coordinator").readSeq, mention.seq);
+});
+
+test("a shutdown during a turn an anything park started keeps the mode for revival (F51)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  let started = false;
+  let finish: () => void = () => undefined;
+  const held = new Promise<void>((done) => {
+    finish = done;
+  });
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { mentions_only: false })]),
+    fauxAssistantMessage("parked"),
+    async () => {
+      started = true;
+      await held;
+      return fauxAssistantMessage("late");
+    },
+  ]);
+  await addWorker(harness, { name: "w1", brief: "watch everything" });
+  await waitFor(
+    () => harness.board.parkState("w1"),
+    (park) => park?.mentionsOnly === false,
+    "the anything park",
+  );
+  await harness.actions.post("coordinator", "status update for everyone");
+  await waitFor(
+    () => started,
+    (value) => value,
+    "the anything wake turn",
+  );
+  const during = await harness.actions.post("coordinator", "posted during the turn");
+
+  const shutdown = harness.runtime.shutdown(300);
+  finish();
+  await shutdown;
+
+  const stopped = await rosterFileRow(harness, "w1");
+  assert.equal(stopped?.status, "stopped");
+  assert.equal(stopped?.parkedMode, "anything");
+  assert.ok((stopped?.parkedOn ?? Number.POSITIVE_INFINITY) < during.seq);
 });

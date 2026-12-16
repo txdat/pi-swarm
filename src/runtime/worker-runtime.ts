@@ -137,6 +137,11 @@ interface LiveWorker {
   unbriefed: boolean;
   failing: boolean;
   disposed: boolean;
+  /**
+   * The spawn still has a kill check ahead of it, so a kill leaves the workspace removal to that
+   * check; cleared, synchronously, once the last check has passed.
+   */
+  spawnChecks?: boolean;
 }
 
 interface Revival {
@@ -185,6 +190,8 @@ export class WorkerRuntime {
   readonly #reserved = new Set<string>();
   /** Names whose spawn is still creating its workspace and session, which that spawn cleans up. */
   readonly #starting = new Set<string>();
+  /** In-flight spawns per caller: a killed caller's name is not reused until they settle. */
+  readonly #spawning = new Map<string, number>();
   readonly #handlers = new Set<Promise<void>>();
   #closed = false;
 
@@ -269,7 +276,19 @@ export class WorkerRuntime {
     return this.#roster.get(name)?.sessionFile ?? undefined;
   }
 
-  async tickMonitor(name: string, text: string): Promise<boolean> {
+  tickMonitor(name: string, text: string): Promise<boolean> {
+    const run = this.#tickMonitor(name, text);
+    // A tick may revive a stopped monitor: `shutdown` drains it like any other handler.
+    this.#track(
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
+  }
+
+  async #tickMonitor(name: string, text: string): Promise<boolean> {
     if (this.#closed || !isMonitorName(name)) return false;
     const member = this.#roster.get(name);
     if (member === undefined) return false;
@@ -311,7 +330,13 @@ export class WorkerRuntime {
       released = true;
       input.briefOrder?.release();
     };
-    const run = this.#startSpawn(input, releaseTurn).finally(releaseTurn);
+    this.#spawning.set(input.caller, (this.#spawning.get(input.caller) ?? 0) + 1);
+    const run = this.#startSpawn(input, releaseTurn).finally(() => {
+      releaseTurn();
+      const left = (this.#spawning.get(input.caller) ?? 1) - 1;
+      if (left > 0) this.#spawning.set(input.caller, left);
+      else this.#spawning.delete(input.caller);
+    });
     // `shutdown` drains an in-flight spawn within its deadline.
     this.#track(
       run.then(
@@ -338,9 +363,16 @@ export class WorkerRuntime {
     }
 
     const { model, sessions } = await this.#resolveModel(input.model);
+    if (this.#closed) throw new Error("the swarm is shutting down and cannot spawn a worker");
     const spawnStartSeq = this.#board.head();
     if (this.#reserved.has(input.name) || this.#starting.has(input.name)) {
       throw new Error(`member "${input.name}" is already starting or reviving`);
+    }
+    // A helper still starting under a killed member of this name would bind to the new one.
+    if (this.#spawning.has(input.name)) {
+      throw new Error(
+        `cannot reuse member name "${input.name}": helpers it added are still starting`,
+      );
     }
     const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
     const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
@@ -357,7 +389,12 @@ export class WorkerRuntime {
     let session: AgentSession;
     try {
       try {
-        await this.#roster.add({ name: input.name, spawner: input.caller, model: input.model });
+        await this.#roster.add({
+          name: input.name,
+          spawner: input.caller,
+          model: input.model,
+          spawnSeq: spawnStartSeq,
+        });
       } finally {
         this.#reserved.delete(input.name);
       }
@@ -394,6 +431,8 @@ export class WorkerRuntime {
         if (workspaceRecord.managed && (!recorded || killed)) {
           await recordWorkspace(workspaceRecord);
         }
+        // Opening a session costs the shutdown's grace period: a shutdown since prepare skips it.
+        if (this.#closed) throw new Error("the swarm is shutting down");
         session = await startWorkerSession(sessions, {
           cwd: workspaceRecord.path,
           repoRoot: workspaceRecord.repoRoot,
@@ -410,7 +449,8 @@ export class WorkerRuntime {
               workspaceRecord: { ...workspaceRecord, cleanupPending: true },
             })
             .catch(() => undefined);
-        } else {
+        } else if (!this.#closed || (await exists(this.#options.swarmDir))) {
+          // Unless a quit has already removed the swarm directory, which a write would recreate.
           await this.#roster.remove(input.name).catch(() => undefined);
         }
         throw new Error(`worker "${input.name}" could not start a session: ${detail(error)}`, {
@@ -434,6 +474,7 @@ export class WorkerRuntime {
       unbriefed: false,
       failing: false,
       disposed: false,
+      spawnChecks: true,
     };
     live.unsubscribe = this.#observe(input.name, session);
     this.#live.set(input.name, live);
@@ -499,6 +540,7 @@ export class WorkerRuntime {
       });
 
       if (!stillLive()) await abandon();
+      live.spawnChecks = false;
 
       // Catch any mention that landed in the spawn window before the brief was posted.
       const window = this.#board.wait({
@@ -576,12 +618,11 @@ export class WorkerRuntime {
     if (member.name === COORDINATOR) throw new Error("the coordinator record cannot be killed");
     if (member.status === "killed") throw new Error(`member "${name}" is already killed`);
 
-    const orphans = this.#roster
-      .members()
-      .filter((helper) => helper.spawner === name && helper.status !== "killed")
-      .map((helper) => helper.name);
     const record = member.workspaceRecord;
-    const starting = this.#starting.has(name) && !this.#live.has(name);
+    // A spawn that will still see this kill removes its own workspace: one owner per removal.
+    const spawning = this.#live.get(name);
+    const starting =
+      this.#starting.has(name) && (spawning === undefined || spawning.spawnChecks === true);
 
     this.#board.unregisterWait(name);
     const live = this.#live.get(name);
@@ -597,6 +638,16 @@ export class WorkerRuntime {
     const patch: RosterPatch = { status: "killed", parkedOn: null, parkedMode: null };
     if (record?.managed) patch.workspaceRecord = { ...record, cleanupPending: true };
     await this.#roster.update(name, patch);
+    // Listed only now: until the row was killed, an in-flight add could still land a helper.
+    const orphans = this.#roster
+      .members()
+      .filter((helper) => helper.spawner === name && helper.status !== "killed")
+      .map((helper) => helper.name);
+
+    // A revival still opening a session in the workspace disposes it once it sees the kill; the
+    // workspace is removed only after that, never under a session being created.
+    const revival = this.#revivals.get(name);
+    if (revival !== undefined && !revival.done) await revival.outcome.catch(() => undefined);
 
     let cleanup: CleanupResult = { status: "noop" };
     if (record !== null && !starting) {
@@ -645,6 +696,7 @@ export class WorkerRuntime {
     ref: string,
   ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
     const { model, thinkingLevel } = await this.#resolveModel(ref);
+    this.#assertActiveCaller(caller);
     const member = this.#roster.get(name);
     if (member === undefined) throw new Error(`unknown member "${name}"`);
     if (member.status === "killed") throw new Error(`member "${name}" is killed`);
@@ -664,6 +716,11 @@ export class WorkerRuntime {
     }
 
     await live.session.setModel(model);
+    // A kill of the target or of the caller may have landed while the model was being set.
+    if (live.disposed || this.#roster.get(name)?.status !== "active") {
+      throw new Error(`member "${name}" was killed while its model was being switched`);
+    }
+    this.#assertActiveCaller(caller);
     // Only an explicit suffix overrides the level Pi's `setModel` picks.
     if (thinkingLevel !== undefined) live.session.setThinkingLevel(thinkingLevel);
     if (name === caller) {
@@ -683,6 +740,13 @@ export class WorkerRuntime {
       `"${caller}" switched your model to "${ref}". Continue your unfinished work.`,
     );
     return { model: ref, state: "working", switched: "waiting" };
+  }
+
+  #assertActiveCaller(caller: string): void {
+    if (caller === COORDINATOR) return;
+    const status = this.#roster.get(caller)?.status;
+    if (status !== "active")
+      throw new Error(`"${caller}" is ${status ?? "unknown"} and cannot act`);
   }
 
   endCatchUp(name: string): void {
@@ -750,6 +814,12 @@ export class WorkerRuntime {
   async shutdown(timeoutMs: number): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    // A turn started by an anything-mode wake still owes its catch-up: keep the mode for revival.
+    for (const [name, worker] of this.#live) {
+      if (worker.watching && !this.#board.isParked(name)) {
+        this.#board.park(name, this.#board.counters(name).readSeq, false);
+      }
+    }
     const live = [...this.#live.values()];
     this.#live.clear();
     const aborts: Promise<void>[] = [];
@@ -919,7 +989,7 @@ export class WorkerRuntime {
     const silent =
       !isMonitorName(name) &&
       !this.#board.isParked(name) &&
-      this.#board.counters(name).lastPostSeq === 0;
+      this.#board.counters(name).lastPostSeq <= (this.#roster.get(name)?.spawnSeq ?? 0);
     this.#autoPark(name);
     if (silent) {
       await this.#report(
@@ -1185,6 +1255,7 @@ export class WorkerRuntime {
       // No await between this budget check and the reservation below.
       const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
       const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+      if (this.#closed) return null;
       if (liveNow >= limit) {
         const reason = `${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`;
         return this.#announceFailedRevival(
@@ -1255,7 +1326,8 @@ export class WorkerRuntime {
       if (unread !== undefined) await this.#dispatchBrief(name, record, unread);
       return null;
     } catch (error) {
-      if (this.#roster.get(name)?.status === "killed") return null;
+      // After shutdown the board may be closed and the swarm directory removed: post nothing.
+      if (this.#closed || this.#roster.get(name)?.status === "killed") return null;
       const reason = `could not be revived and is still stopped: ${detail(error)}`;
       return this.#announceFailedRevival(name, `worker "${name}" ${reason}`, `@${name} ${reason}`);
     }

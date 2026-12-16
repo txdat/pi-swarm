@@ -155,6 +155,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
         },
         spawner: member.spawner,
         depth: member.depth,
+        ...(member.spawnSeq === undefined ? {} : { spawnSeq: member.spawnSeq }),
       })),
     onWake: (member, posts, mentionsOnly, omitted) => {
       void runtime?.wake(member, posts, omitted, mentionsOnly);

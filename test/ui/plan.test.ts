@@ -4,8 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type { RosterMember } from "../../src/runtime/roster.ts";
-import { renderOverview, type SwarmSnapshot } from "../../src/ui/overview.ts";
+import type { SwarmSnapshot } from "../../src/ui/overview.ts";
 import { parsePlan } from "../../src/ui/plan.ts";
+import { renderOverview } from "./overview-fixture.ts";
 
 const repoRoot = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
@@ -308,7 +309,10 @@ test("the swarm-pane skill's plan.json section teaches agy's document", async ()
     assert.ok(section.includes(field), `the plan.json section does not name ${field}`);
   }
   assert.match(section, /tasks` list names it/);
-  assert.match(section, /previous `goal` string \+ `tasks` array form is malformed/);
+  assert.match(
+    section,
+    /missing, malformed, or written in the previous `goal` string \+ `tasks` array form, the overlay falls back/,
+  );
 });
 
 test("parsePlan rejects a container that is present as null", () => {

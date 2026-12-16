@@ -28,6 +28,7 @@ import {
   workerSystemPrompt,
 } from "../../src/runtime/worker-session.ts";
 import { WorkspaceManager } from "../../src/workspace/workspace-manager.ts";
+import { createSpawnHarness } from "./spawn-fixture.ts";
 
 const MODEL = "faux/faux-1";
 
@@ -601,3 +602,33 @@ async function waitFor<T>(
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+test("spawns that load no extensions scan the disk once across share worktrees (F41)", async (t) => {
+  const reload = DefaultResourceLoader.prototype.reload;
+  let reloads = 0;
+  DefaultResourceLoader.prototype.reload = async function (this: DefaultResourceLoader, options) {
+    reloads += 1;
+    return reload.call(this, options);
+  };
+  t.after(() => {
+    DefaultResourceLoader.prototype.reload = reload;
+  });
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond(Array.from({ length: 4 }, () => fauxAssistantMessage("ok")));
+
+  for (const name of ["w1", "w2", "w3", "w4"]) {
+    await harness.actions.add("coordinator", {
+      name,
+      brief: "b",
+      model: harness.models[0],
+      workspace: name === "w1" ? "inherit" : "share",
+    });
+  }
+
+  assert.equal(reloads, 1);
+  const loader = harness.options.get("w2")?.resourceLoader;
+  assert.ok(loader !== undefined);
+  assert.deepEqual(loader.getExtensions().extensions, []);
+  assert.equal(loader.getAppendSystemPrompt().at(-1), workerSystemPrompt());
+});
