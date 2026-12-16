@@ -358,6 +358,7 @@ export class WorkerRuntime {
     }
 
     const { model, sessions } = await this.#resolveModel(input.model);
+    if (this.#closed) throw new Error("the swarm is shutting down and cannot spawn a worker");
     const spawnStartSeq = this.#board.head();
     if (this.#reserved.has(input.name) || this.#starting.has(input.name)) {
       throw new Error(`member "${input.name}" is already starting or reviving`);
@@ -425,6 +426,8 @@ export class WorkerRuntime {
         if (workspaceRecord.managed && (!recorded || killed)) {
           await recordWorkspace(workspaceRecord);
         }
+        // Opening a session costs the shutdown's grace period: a shutdown since prepare skips it.
+        if (this.#closed) throw new Error("the swarm is shutting down");
         session = await startWorkerSession(sessions, {
           cwd: workspaceRecord.path,
           repoRoot: workspaceRecord.repoRoot,
@@ -441,7 +444,8 @@ export class WorkerRuntime {
               workspaceRecord: { ...workspaceRecord, cleanupPending: true },
             })
             .catch(() => undefined);
-        } else {
+        } else if (!this.#closed || (await exists(this.#options.swarmDir))) {
+          // Unless a quit has already removed the swarm directory, which a write would recreate.
           await this.#roster.remove(input.name).catch(() => undefined);
         }
         throw new Error(`worker "${input.name}" could not start a session: ${detail(error)}`, {

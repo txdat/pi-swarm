@@ -8,6 +8,7 @@ import {
   readBoardFile,
   type SpawnHarness,
   waitFor,
+  worktrees,
 } from "./spawn-fixture.ts";
 
 const settled = (harness: SpawnHarness, name: string) =>
@@ -218,4 +219,45 @@ test("a status row hides the posts a reused name's predecessor made (F35)", () =
   assert.equal(row?.lastPostTs, null);
   const [own] = memberTable([member], () => ({ ...state, lastPostSeq: 6 })).members;
   assert.equal(own?.lastPostSeq, 6);
+});
+
+test("a shutdown while a spawn prepares its workspace opens no session for it (F44)", async (t) => {
+  const created: string[] = [];
+  const harness = await createSpawnHarness({
+    beforeSession: (name) => {
+      created.push(name);
+    },
+  });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("ok")]);
+  let release: () => void = () => undefined;
+  let entered = false;
+  const prepare = harness.workspace.prepareWithWarnings.bind(harness.workspace);
+  harness.workspace.prepareWithWarnings = async (...args) => {
+    entered = true;
+    await new Promise<void>((done) => {
+      release = done;
+    });
+    return prepare(...args);
+  };
+
+  const added = harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "b",
+    model: harness.models[0],
+    workspace: "share",
+  });
+  await waitFor(
+    () => entered,
+    (value) => value,
+    "the held prepare",
+  );
+  const shutdown = harness.runtime.shutdown(2000);
+  release();
+  await shutdown;
+
+  await assert.rejects(added, /shutting down/);
+  assert.deepEqual(created, []);
+  assert.equal(harness.roster.get("w1"), undefined);
+  assert.deepEqual(await worktrees(harness.repo), []);
 });
