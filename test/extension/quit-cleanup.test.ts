@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { WorkspaceManager } from "../../src/workspace/workspace-manager.ts";
 import { awaitSilentNotice, worktrees } from "../runtime/spawn-fixture.ts";
+import { prepare } from "../workspace/fixture.ts";
 import {
   coordinator,
   createExtensionHarness,
@@ -169,7 +170,7 @@ test("a quit prunes a managed share worktree and removes the directory", async (
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const share = await manager.prepare("w1", "share", harness.repo);
+  const share = await prepare(manager, "w1", "share", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
     member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: share }),
@@ -193,7 +194,7 @@ test("a locked workspace keeps the directory and a later quit removes it", async
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const share = await manager.prepare("w1", "share", harness.repo);
+  const share = await prepare(manager, "w1", "share", harness.repo);
   await git(harness.repo, ["worktree", "lock", share.path]);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
@@ -373,8 +374,8 @@ test("a pending workspace behind an already-removed one still lets the later qui
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const w1 = await manager.prepare("w1", "share", harness.repo);
-  const w2 = await manager.prepare("w2", "share", harness.repo);
+  const w1 = await prepare(manager, "w1", "share", harness.repo);
+  const w2 = await prepare(manager, "w2", "share", harness.repo);
   await git(harness.repo, ["worktree", "lock", w2.path]);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
@@ -417,7 +418,7 @@ test("a reload leaves a stopped member's managed workspace in place until the ne
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const share = await manager.prepare("w1", "share", harness.repo);
+  const share = await prepare(manager, "w1", "share", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
     member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: share }),
@@ -448,7 +449,7 @@ test("a quit removes a branch clone with the directory", async (t) => {
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const clone = await manager.prepare("w1", "branch", harness.repo);
+  const clone = await prepare(manager, "w1", "branch", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
     member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: clone }),
@@ -469,7 +470,7 @@ test("a quit still prunes a share worktree registration when the worktree folder
   t.after(harness.cleanup);
   await initRepo(harness.repo);
   const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
-  const share = await manager.prepare("w1", "share", harness.repo);
+  const share = await prepare(manager, "w1", "share", harness.repo);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
     member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: share }),

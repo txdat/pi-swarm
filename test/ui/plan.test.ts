@@ -4,8 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type { RosterMember } from "../../src/runtime/roster.ts";
-import { renderOverview, type SwarmSnapshot } from "../../src/ui/overview.ts";
+import type { SwarmSnapshot } from "../../src/ui/overview.ts";
 import { parsePlan } from "../../src/ui/plan.ts";
+import { renderOverview } from "./overview-fixture.ts";
 
 const repoRoot = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 

@@ -145,10 +145,6 @@ class TranscriptBody {
     this.#onDrop = onDrop;
   }
 
-  get streaming(): boolean {
-    return this.#streaming !== undefined;
-  }
-
   components(): Component[] {
     const notice: Component[] =
       this.#hidden === 0
@@ -222,10 +218,6 @@ class TranscriptBody {
         component.setExpanded(expanded);
       }
     }
-  }
-
-  get expanded(): boolean {
-    return this.#expanded;
   }
 
   /** Applies one session event the way Pi's main chat does. Returns whether anything changed. */

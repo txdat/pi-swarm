@@ -158,15 +158,6 @@ export class WorkspaceManager {
     this.clonesDir = path.join(this.swarmDir, "clones");
   }
 
-  async prepare(
-    workerName: string,
-    mode: WorkspaceMode,
-    parentCwd: string,
-  ): Promise<WorkspaceRecord> {
-    const { record } = await this.prepareWithWarnings(workerName, mode, parentCwd);
-    return record;
-  }
-
   async prepareWithWarnings(
     workerName: string,
     mode: WorkspaceMode,

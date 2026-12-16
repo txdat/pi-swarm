@@ -3,7 +3,11 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { WorkspaceManager } from "../../src/workspace/workspace-manager.ts";
+import {
+  WorkspaceManager,
+  type WorkspaceMode,
+  type WorkspaceRecord,
+} from "../../src/workspace/workspace-manager.ts";
 
 const run = promisify(execFile);
 
@@ -107,4 +111,14 @@ export async function exists(target: string): Promise<boolean> {
 
 export async function removeTree(target: string): Promise<void> {
   await rm(target, { recursive: true, force: true });
+}
+
+/** Prepares a workspace and returns only its record, as most tests need. */
+export async function prepare(
+  manager: WorkspaceManager,
+  workerName: string,
+  mode: WorkspaceMode,
+  parentCwd: string,
+): Promise<WorkspaceRecord> {
+  return (await manager.prepareWithWarnings(workerName, mode, parentCwd)).record;
 }

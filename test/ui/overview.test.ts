@@ -5,12 +5,12 @@ import type { RosterMember } from "../../src/runtime/roster.ts";
 import {
   FEED_POSTS,
   type Paint,
-  renderOverview,
   renderStatus,
   renderWidget,
   STATE_MARK,
   type SwarmSnapshot,
 } from "../../src/ui/overview.ts";
+import { renderOverview } from "./overview-fixture.ts";
 
 const rosterMember = (name: string, overrides: Partial<RosterMember> = {}): RosterMember => ({
   name,
