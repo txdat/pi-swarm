@@ -87,3 +87,80 @@ test("a killed caller's name is not reused while its helper is still starting (F
   assert.equal(harness.roster.get("sub"), undefined);
   assert.equal(harness.roster.get("w1")?.status, "killed");
 });
+
+test("a caller killed partway through its group kill stops there (F34)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  replies(harness);
+  await addWorker(harness, { name: "w1", brief: "b" });
+  await settled(harness, "w1");
+  await harness.actions.add("w1", { name: "h", n: 2, brief: "b", model: harness.models[0] });
+  await settled(harness, "h-1");
+  await settled(harness, "h-2");
+  const kill = harness.runtime.kill.bind(harness.runtime);
+  let first = true;
+  harness.runtime.kill = async (name) => {
+    const result = await kill(name);
+    if (first) {
+      first = false;
+      await kill("w1");
+    }
+    return result;
+  };
+
+  const result = await harness.actions.kill("w1", "h");
+
+  assert.deepEqual(
+    result.killed.map((entry) => entry.name),
+    ["h-1"],
+  );
+  assert.equal(harness.roster.get("h-2")?.status, "active");
+});
+
+test("a caller killed while switching a helper's model neither switches nor prompts it (F34)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  replies(harness);
+  await addWorker(harness, { name: "w1", brief: "b" });
+  await settled(harness, "w1");
+  await harness.actions.add("w1", { name: "h1", brief: "b", model: harness.models[0] });
+  await settled(harness, "h1");
+  const before = harness.prompts.get("h1")?.length ?? 0;
+  const session = harness.sessions.get("h1");
+  assert.ok(session !== undefined);
+  const setModel = session.setModel.bind(session);
+  session.setModel = async (model) => {
+    await harness.runtime.kill("w1");
+    return setModel(model);
+  };
+
+  await assert.rejects(
+    harness.actions.model("w1", { name: "h1", model: harness.models[1] }),
+    /"w1" is killed/,
+  );
+  assert.equal(harness.roster.get("h1")?.model, harness.models[0]);
+  assert.equal(harness.prompts.get("h1")?.length ?? 0, before);
+});
+
+test("a target killed while its model is being set keeps its killed row unchanged (F34)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  replies(harness);
+  await addWorker(harness, { name: "w1", brief: "b" });
+  await settled(harness, "w1");
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  const setModel = session.setModel.bind(session);
+  session.setModel = async (model) => {
+    await setModel(model);
+    await harness.runtime.kill("w1");
+  };
+
+  await assert.rejects(
+    harness.actions.model("coordinator", { name: "w1", model: harness.models[1] }),
+    /was killed while its model was being switched/,
+  );
+  const row = harness.roster.get("w1");
+  assert.equal(row?.status, "killed");
+  assert.equal(row?.model, harness.models[0]);
+});

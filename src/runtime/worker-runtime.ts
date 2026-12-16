@@ -660,6 +660,7 @@ export class WorkerRuntime {
     ref: string,
   ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
     const { model, thinkingLevel } = await this.#resolveModel(ref);
+    this.#assertActiveCaller(caller);
     const member = this.#roster.get(name);
     if (member === undefined) throw new Error(`unknown member "${name}"`);
     if (member.status === "killed") throw new Error(`member "${name}" is killed`);
@@ -679,6 +680,11 @@ export class WorkerRuntime {
     }
 
     await live.session.setModel(model);
+    // A kill of the target or of the caller may have landed while the model was being set.
+    if (live.disposed || this.#roster.get(name)?.status !== "active") {
+      throw new Error(`member "${name}" was killed while its model was being switched`);
+    }
+    this.#assertActiveCaller(caller);
     // Only an explicit suffix overrides the level Pi's `setModel` picks.
     if (thinkingLevel !== undefined) live.session.setThinkingLevel(thinkingLevel);
     if (name === caller) {
@@ -698,6 +704,13 @@ export class WorkerRuntime {
       `"${caller}" switched your model to "${ref}". Continue your unfinished work.`,
     );
     return { model: ref, state: "working", switched: "waiting" };
+  }
+
+  #assertActiveCaller(caller: string): void {
+    if (caller === COORDINATOR) return;
+    const status = this.#roster.get(caller)?.status;
+    if (status !== "active")
+      throw new Error(`"${caller}" is ${status ?? "unknown"} and cannot act`);
   }
 
   endCatchUp(name: string): void {

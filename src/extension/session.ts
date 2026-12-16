@@ -389,6 +389,8 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       }
       const killed: KilledWorker[] = [];
       for (const target of authorized) {
+        // A caller killed partway through a group kill has no authority over the rest.
+        if (deps.roster.get(callerMember.name)?.status !== "active") break;
         killed.push(await deps.runtime.kill(target.name));
       }
       return { killed };
