@@ -5,6 +5,7 @@ import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
+import { MAX_DELIVERED_POST_CHARS } from "../../src/board/board-store.ts";
 import type { SwarmPanel } from "../../src/ui/panel.ts";
 import { awaitSilentNotice, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 import {
@@ -399,10 +400,39 @@ test("reload persists readSeq for worker and coordinator and resumes unread ment
   );
 });
 
+test("a note over the cap addressed to the coordinator arrives whole in its wake, stub in the details", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  const report = `@coordinator ${"m".repeat(2100)} tail-marker`;
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: report })]),
+    fauxAssistantMessage("w1 settled"),
+  ]);
+  const first = await harness.start();
+  await first.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "report",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+
+  await waitFor(
+    () => first.pi.sent.length,
+    (count) => count >= 1,
+    "coordinator woken with the note inline",
+  );
+  const sent = first.pi.sent[0]?.message;
+  assert.ok(sent !== undefined);
+  assert.equal(sent.content, `#2 w1: ${report}`);
+  const posts = (sent.details as { posts: { text: string }[] }).posts;
+  assert.match(posts[0].text, /^@coordinator read .*2\.md$/);
+});
+
 test("after reload and revival the cursor holds, a later mention wakes once, and old note paths resolve", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
-  const report = `@coordinator ${"n".repeat(2100)}`;
+  const report = `@coordinator ${"n".repeat(MAX_DELIVERED_POST_CHARS + 100)}`;
   harness.respond([
     fauxAssistantMessage([fauxToolCall("post_message", { text: report })]),
     fauxAssistantMessage("w1 settled"),

@@ -3,6 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createWorkerTools, type SwarmActionHandler } from "../../src/runtime/tools.ts";
 import {
   awaitSilentNotice,
   createSpawnHarness,
@@ -466,4 +467,24 @@ test("swarm(kill) names a stopped helper too, since it still blocks the name", a
 
   const out = await callTool(harness, "coordinator", "swarm", { action: "kill", name: "w1" });
   assert.match(out, /warn: w1 left helpers h1, h2 \(kill them by name\)/);
+});
+
+test("read_board prints the posts followed by a cap notice", async () => {
+  const actions = {
+    read: () => ({
+      kind: "posts" as const,
+      head: 3,
+      cursor: 1,
+      posts: [{ seq: 1, ts: "", member: "w1", text: "hi", mentions: [] }],
+      notice: "(capped)",
+    }),
+  } as unknown as SwarmActionHandler;
+  const readBoard = createWorkerTools({ caller: "coordinator", actions }).find(
+    (tool) => tool.name === "read_board",
+  );
+  assert.ok(readBoard !== undefined);
+  const result = await readBoard.execute("call", {}, undefined, undefined, undefined as never);
+  assert.deepEqual(result.content, [
+    { type: "text", text: "head: 3 | cursor: 1\n#1 w1: hi\n(capped)" },
+  ]);
 });
