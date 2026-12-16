@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { rm, stat } from "node:fs/promises";
 import test from "node:test";
 import { type AssistantMessage, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { createAgentSession } from "@earendil-works/pi-coding-agent";
 import { addWorker, awaitRow, createSpawnHarness, idle, row, waitFor } from "./spawn-fixture.ts";
 
 const TICK_PROMPT = "[tick] watchdog probe";
@@ -113,4 +115,45 @@ test("tickMonitor returns false without throwing when maxLiveWorkers blocks revi
   const taken = await harness.runtime.tickMonitor("monitor", TICK_PROMPT);
   assert.equal(taken, false);
   assert.equal((await row(harness, "monitor")).state, "stopped");
+});
+
+test("a tick reviving a monitor across shutdown is drained and posts nothing afterwards (F37)", async (t) => {
+  let fail: (error: Error) => void = () => undefined;
+  let blocking = false;
+  let blocked = false;
+  const harness = await createSpawnHarness({
+    createSession: async (request) => {
+      if (blocking) {
+        blocked = true;
+        await new Promise<void>((_, reject) => {
+          fail = reject;
+        });
+      }
+      return createAgentSession(request.options);
+    },
+  });
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("watching")]);
+  await addWorker(harness, { name: "monitor", brief: "watch the swarm" });
+  await awaitRow(harness, "monitor", (member) => member.state === "waiting");
+  await harness.runtime.dispose();
+  await harness.roster.update("monitor", { status: "stopped" });
+  blocking = true;
+
+  const tick = harness.runtime.tickMonitor("monitor", TICK_PROMPT);
+  await waitFor(
+    () => blocked,
+    (value) => value,
+    "the blocked revival",
+  );
+  const started = performance.now();
+  await harness.runtime.shutdown(150);
+  assert.ok(performance.now() - started >= 100, "shutdown waited for the in-flight tick");
+  await harness.board.close();
+  await rm(harness.swarmDir, { recursive: true, force: true });
+  fail(new Error("boom"));
+
+  assert.equal(await tick, false);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await assert.rejects(stat(harness.swarmDir), { code: "ENOENT" });
 });

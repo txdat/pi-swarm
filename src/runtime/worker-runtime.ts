@@ -271,7 +271,19 @@ export class WorkerRuntime {
     return this.#roster.get(name)?.sessionFile ?? undefined;
   }
 
-  async tickMonitor(name: string, text: string): Promise<boolean> {
+  tickMonitor(name: string, text: string): Promise<boolean> {
+    const run = this.#tickMonitor(name, text);
+    // A tick may revive a stopped monitor: `shutdown` drains it like any other handler.
+    this.#track(
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
+  }
+
+  async #tickMonitor(name: string, text: string): Promise<boolean> {
     if (this.#closed || !isMonitorName(name)) return false;
     const member = this.#roster.get(name);
     if (member === undefined) return false;
@@ -1224,6 +1236,7 @@ export class WorkerRuntime {
       // No await between this budget check and the reservation below.
       const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
       const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+      if (this.#closed) return null;
       if (liveNow >= limit) {
         const reason = `${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`;
         return this.#announceFailedRevival(
@@ -1294,7 +1307,8 @@ export class WorkerRuntime {
       if (unread !== undefined) await this.#dispatchBrief(name, record, unread);
       return null;
     } catch (error) {
-      if (this.#roster.get(name)?.status === "killed") return null;
+      // After shutdown the board may be closed and the swarm directory removed: post nothing.
+      if (this.#closed || this.#roster.get(name)?.status === "killed") return null;
       const reason = `could not be revived and is still stopped: ${detail(error)}`;
       return this.#announceFailedRevival(name, `worker "${name}" ${reason}`, `@${name} ${reason}`);
     }
