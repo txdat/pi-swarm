@@ -2,8 +2,11 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import {
   type BoardPost,
+  formatChars,
   formatOmittedNotice,
   formatPostLine,
+  MAX_DELIVERED_POST_CHARS,
+  MAX_POST_CHARS,
   MAX_READ_POSTS,
   type MemberTable,
   type PostReceipt,
@@ -275,8 +278,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
   const postMessage: ToolDefinition<typeof postParameters> = {
     name: "post_message",
     label: "Post Message",
-    description:
-      "Post to the shared board as caller; text over 2000 chars is saved to a note and the board shows `@<names> read <path>`. @name, @<prefix>, or @all wakes matching members.",
+    description: `Post to the shared board as caller; text over ${formatChars(MAX_POST_CHARS)} chars is saved to a note and the board shows \`@<names> read <path>\` (a note up to ${formatChars(MAX_DELIVERED_POST_CHARS)} chars reaches a member it names, or a spawner via \`[done]\`, whole). @name, @<prefix>, or @all wakes matching members.`,
     parameters: postParameters,
     execute: async (_toolCallId, params) =>
       textResult(formatPost(await actions.post(caller, params.text))),

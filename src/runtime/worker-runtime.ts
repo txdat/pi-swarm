@@ -1052,7 +1052,7 @@ export class WorkerRuntime {
     live.heldBelowCursor.clear();
     const omitted = live.omitted;
     live.omitted = 0;
-    const wake = formatWake(posts, omitted);
+    const wake = formatWake(posts, omitted, (kept) => this.#board.expandForDelivery(name, kept));
     const accepted = await this.#dispatch(
       name,
       wake.content,

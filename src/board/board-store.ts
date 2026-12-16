@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from "node:fs";
 import {
   appendFile,
   type FileHandle,
@@ -39,6 +40,11 @@ export interface BoardPost {
   member: string;
   text: string;
   mentions: string[];
+  /**
+   * The whole text of a post moved to a note, set only on the copy `expandForDelivery` hands its
+   * addressee; never stored on the board.
+   */
+  body?: string;
 }
 
 export interface PostReceipt {
@@ -130,6 +136,11 @@ export interface BoardStoreOptions {
 
 export const MAX_POST_CHARS = 2000;
 export const MAX_WAIT_POSTS = 25;
+/** The longest note delivered inline to an addressee, and the most such text per delivery. */
+export const MAX_DELIVERED_POST_CHARS = 10_000;
+export const MAX_DELIVERED_TOTAL_CHARS = 20_000;
+/** A char count as prompts and tool descriptions print it, e.g. `2,000`. */
+export const formatChars = (chars: number): string => chars.toLocaleString("en-US");
 export const MAX_READ_POSTS = 100;
 const TRUNCATED_MARKER = "...[truncated]";
 const DEFAULT_SINCE_LIMIT = 50;
@@ -226,23 +237,43 @@ const noteStub = (text: string, mentions: readonly string[], file: string): stri
   return [done ? "[done]" : "", to, `read ${file}`].filter((part) => part !== "").join(" ");
 };
 
-/** One rendered post. The body is clamped here so an untruncated brief cannot re-expand. */
-export const formatPostLine = (post: Pick<BoardPost, "seq" | "member" | "text">): string =>
-  `#${post.seq} ${post.member}: ${clampText(post.text)}`;
+/**
+ * One rendered post. The text is clamped here so an untruncated brief cannot re-expand; a note's
+ * `body` was already bounded by `expandForDelivery`.
+ */
+export const formatPostLine = (post: Pick<BoardPost, "seq" | "member" | "text" | "body">): string =>
+  `#${post.seq} ${post.member}: ${post.body ?? clampText(post.text)}`;
+
+/** A note's whole text, or `undefined` when it is missing, unreadable, or over `limit` chars. */
+const readNote = (file: string, limit: number): string | undefined => {
+  try {
+    // A UTF-16 unit takes at most 3 UTF-8 bytes, so a larger file cannot fit `limit` chars.
+    if (statSync(file).size > limit * 3) return undefined;
+    const text = readFileSync(file, "utf8");
+    return text.length <= limit ? text : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 export const formatOmittedNotice = (omitted: number, earliestSeq: number): string =>
   `(${omitted} older matching posts omitted; use read_board with since < ${earliestSeq} if needed)`;
 
-/** A wake message: the newest `MAX_WAIT_POSTS` posts, with a notice counting the rest. */
+/**
+ * A wake message: the newest `MAX_WAIT_POSTS` posts, with a notice counting the rest. `expand`
+ * renders the kept posts' notes inline; the returned `posts` stay the stored ones.
+ */
 export const formatWake = (
   posts: readonly BoardPost[],
   omitted = 0,
+  expand?: (kept: readonly BoardPost[]) => readonly BoardPost[],
 ): { content: string; posts: BoardPost[] } => {
   const kept = posts.slice(-MAX_WAIT_POSTS);
   const dropped = omitted + posts.length - kept.length;
   const hint =
     dropped > 0 && kept.length > 0 ? `${formatOmittedNotice(dropped, kept[0].seq)}\n` : "";
-  return { content: `${hint}${kept.map(formatPostLine).join("\n")}`, posts: kept };
+  const shown = expand?.(kept) ?? kept;
+  return { content: `${hint}${shown.map((post) => formatPostLine(post)).join("\n")}`, posts: kept };
 };
 
 const leadingJsonObject = (line: string): { json: string; hasTail: boolean } | undefined => {
@@ -411,6 +442,29 @@ export class BoardStore {
   post(seq: number): BoardPost | undefined {
     const post = this.#posts[this.#firstIndexAfter(seq - 1)];
     return post?.seq === seq ? post : undefined;
+  }
+
+  /**
+   * `posts` for delivery to `member`: a post moved to a note and addressed to `member` by name (not
+   * `@all` or `@<prefix>`), or as a worker's `[done]` result to its spawner, comes back as a copy
+   * carrying the note's whole text, so it needs no `read`. A note over `MAX_DELIVERED_POST_CHARS`,
+   * past the `MAX_DELIVERED_TOTAL_CHARS` budget (in order), or unreadable stays the stub; the
+   * stored posts are never changed.
+   */
+  expandForDelivery(member: string, posts: readonly BoardPost[]): BoardPost[] {
+    const members = this.#lazyMembers();
+    let budget = MAX_DELIVERED_TOTAL_CHARS;
+    return posts.map((post) => {
+      const file = path.join(this.notesDir, `${post.seq}.md`);
+      // The stub is exactly what `#flushBatch` wrote for this seq, so the path is built, never parsed.
+      if (!post.text.endsWith(` read ${file}`) || !this.#addressesByName(member, post, members)) {
+        return post;
+      }
+      const body = readNote(file, Math.min(MAX_DELIVERED_POST_CHARS, budget));
+      if (body === undefined) return post;
+      budget -= body.length;
+      return { ...post, body };
+    });
   }
 
   counters(name: string): MemberCounters {
@@ -904,6 +958,16 @@ export class BoardStore {
     if (post.mentions.some((token) => token === "all" || matchesMentionToken(token, name))) {
       return true;
     }
+    return this.#isResultFor(name, post, members);
+  }
+
+  /** `#addresses` without `@all` and `@<prefix>`: a mention of `name` itself, or its worker's result. */
+  #addressesByName(name: string, post: BoardPost, members: () => readonly BoardMember[]): boolean {
+    if (name === post.member) return false;
+    return post.mentions.includes(name) || this.#isResultFor(name, post, members);
+  }
+
+  #isResultFor(name: string, post: BoardPost, members: () => readonly BoardMember[]): boolean {
     if (isMonitorName(post.member) || !DONE_PREFIX.test(post.text.trim())) return false;
     const roster = members();
     const spawner = roster.find((member) => member.name === post.member)?.spawner ?? null;

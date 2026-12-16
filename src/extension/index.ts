@@ -9,7 +9,14 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, setKeybindings } from "@earendil-works/pi-tui";
-import { type BoardPost, detail, formatWake } from "../board/board-store.ts";
+import {
+  type BoardPost,
+  detail,
+  formatChars,
+  formatWake,
+  MAX_DELIVERED_POST_CHARS,
+  MAX_POST_CHARS,
+} from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
@@ -45,7 +52,7 @@ const COORDINATOR_GUIDELINES = [
   "Use `swarm` (`add`, `fork`, `tasks`, `models`, `model`, `kill`, `title`, `status`) to spawn and manage named workers.",
   "Coordinate through the shared board (`post_message`, `read_board`, `swarm_wait`) and mention `@name` or `@<prefix>` to wake workers.",
   "To wait for workers, end your turn: you are parked and a new turn starts when a post mentions you (`swarm_wait({ mentions_only: false })` wakes on any post). Never poll with `sleep` or repeated `read_board`; wakes are held while your turn runs.",
-  "A post over 2,000 chars is stored in a note and the board shows `@<names> read <path>`: open the file only if it mentions you or your current task needs it.",
+  `A post over ${formatChars(MAX_POST_CHARS)} chars is stored in a note and the board shows \`@<names> read <path>\`: a note up to ${formatChars(MAX_DELIVERED_POST_CHARS)} chars addressed to you by name (or as a \`[done]\` result to its spawner) arrives inline, so open the file only for a stub that mentions you or that your current task needs.`,
   "Load the `swarm` skill (and `swarm-pane` for `<swarmDir>/plan.json`) when orchestrating multiple slices.",
 ];
 
@@ -266,7 +273,9 @@ export const createSwarmExtension = (
     if (posts.length === 0) return;
     const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
-    const wake = formatWake(posts, omitted);
+    const wake = formatWake(posts, omitted, (kept) =>
+      bound.board.expandForDelivery(COORDINATOR, kept),
+    );
     // Keep the buffer park armed until `agent_start` transitions coordinator to `"working"` so
     // any `@coordinator` post arriving between sendMessage and `agent_start` is never dropped.
     pi.sendMessage(
@@ -499,7 +508,9 @@ export const createSwarmExtension = (
     if (unread.length === 0) return;
     const highest = unread.reduce((max, post) => Math.max(max, post.seq), 0);
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
-    const wake = formatWake(unread, omitted);
+    const wake = formatWake(unread, omitted, (kept) =>
+      bound.board.expandForDelivery(COORDINATOR, kept),
+    );
     bufferParked = true;
     pi.sendMessage(
       {

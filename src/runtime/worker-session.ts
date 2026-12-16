@@ -14,6 +14,7 @@ import {
   SettingsManager,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { formatChars, MAX_DELIVERED_POST_CHARS, MAX_POST_CHARS } from "../board/board-store.ts";
 import { isMonitorName } from "./names.ts";
 import { runInWorkerSpawnContext } from "./spawn-context.ts";
 
@@ -35,7 +36,7 @@ Coordinate via post_message, read_board, swarm_wait, and swarm.
 When a turn settles without swarm_wait, you are automatically parked (mentions_only: true) until an @mention wakes you; omit trailing swarm_wait unless you want mentions_only: false.
 Until you have posted, settling without swarm_wait tells your spawner you ended without a result; call swarm_wait to wait without that notice.
 Wakes arrive as "#<seq> <member>: <text>"; pass since=<seq> to read_board if needed, and skip posts a wake already showed you.
-A post over 2,000 chars is stored as "@<names> read <path>": open that file only if it mentions you or your current task needs it.
+A post over ${formatChars(MAX_POST_CHARS)} chars is stored as "@<names> read <path>"; one up to ${formatChars(MAX_DELIVERED_POST_CHARS)} chars that names you, or is your helper's [done] result, arrives inline instead. Open a stub's file only if it mentions you or your current task needs it.
 Your replies reach no one; only board posts do. Always post your result mentioning your spawner, even if your brief says to return it as your final answer.
 When finished, post a concise summary starting with "[done]" mentioning your spawner (<= ~1,500 chars; cite #seq and file paths instead of logs/diffs).
 Use @name only to wake members who must act now, never as a CC.

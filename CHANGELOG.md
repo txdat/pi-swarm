@@ -10,6 +10,16 @@ heading.
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-16
+
+### Changed
+
+- **A long post now reaches the member it is for in full:** a post over 2,000 chars is still kept in a note file behind a short `read <path>` line on the board, but the member it names with `@name`, or the spawner receiving a worker's `[done]` result, now gets the note's whole text in its wake, `swarm_wait`, or `read_board` result, so it no longer spends an extra `read` call. A note over 10,000 chars, or past 20,000 chars in one delivery, still arrives as the `read <path>` line, and `@all`, `@<prefix>`, and everyone else still see only that line.
+
+### Fixed
+
+- **Prompts and tool descriptions always state the current post limits:** they now take the numbers from the code instead of repeating them by hand, and the worker prompt no longer tells a worker to open a note that already arrived in full.
+
 ## [0.3.12] - 2026-12-16
 
 ### Fixed

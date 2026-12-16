@@ -450,7 +450,10 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     },
 
     read(caller: string, input) {
-      return deps.board.readPosts({ ...input, member: caller });
+      const result = deps.board.readPosts({ ...input, member: caller });
+      return result.kind === "posts"
+        ? { ...result, posts: deps.board.expandForDelivery(caller, result.posts) }
+        : result;
     },
 
     wait(caller: string, since: number | undefined, mentionsOnly?: boolean) {
@@ -471,7 +474,9 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         if (caller === COORDINATOR) deps.endCoordinatorCatchUp?.();
         else deps.runtime.endCatchUp(caller);
       }
-      return result;
+      return result.status === "unread"
+        ? { ...result, posts: deps.board.expandForDelivery(caller, result.posts) }
+        : result;
     },
   };
 }
