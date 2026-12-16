@@ -10,6 +10,28 @@ heading.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Changed
+
+- **Requires Pi 1.10.0 or later:** pi-swarm is now built and tested against Pi 1.10.0.
+- **Sessions that never start a swarm no longer pay for the coordinator instructions:** the ~220 tokens of swarm guidance now load only when swarm mode turns on, instead of on every turn.
+- **Spawning workers no longer rescans the disk for each one:** a worker that loads no extensions (the default) reuses the cached resources, so a batch of 8 spawns makes 1 scan instead of 9.
+- **The published package is smaller:** source maps are no longer shipped, cutting the unpacked size from 574 KB to 325 KB.
+
+### Fixed
+
+- **`swarm_wait` no longer skips past unread mentions:** a `since` ahead of the cursor marked mentions and notes as read even though they were never delivered.
+- **A killed member can no longer add workers:** an `add` that was already running when its caller was killed, or that would exceed the depth limit, is now refused. Group `kill` and `model` also re-check the caller and target after each wait.
+- **Waiting for any post survives a reload:** a reload during the coordinator's short wake delay, or while a worker was catching up on posts, dropped the buffered wake and the "wake on any post" mode.
+- **Model lists are capped:** `swarm({ action: "models", all: true })` and the unknown-model error list at most 100 and 20 models, so a large registry no longer floods the context.
+- **A reused worker name starts clean:** a new worker with a killed worker's name no longer inherits its last post, so `status` reports it correctly and the "ended without posting" notice reaches its spawner.
+- **Forking mid-turn settles every open tool call:** a fork taken after one of several parallel tool calls had answered no longer leaves the others open.
+- **Quitting during a monitor tick or a spawn leaves nothing behind:** a monitor tick no longer recreates the board after quit, a spawn overtaken by shutdown no longer opens a session, and a quit that arrives while the swarm is still opening now removes it and releases its lock.
+- **Workspace cleanup is safer and finishes:** a workspace path that resolves outside the swarm directory through a symlink is refused, a kill waits for an in-flight revival before deleting its workspace, a kill during a spawn removes the workspace once instead of twice, workers a failed quit already cleaned are no longer revived, and a `share` worktree whose repository was replaced or forgot it is removed instead of staying pending forever.
+- **Code examples no longer wake members:** a fence line such as ` ```ts ` inside a code block no longer ends the block, so `@mentions` in the example stay inert.
+- **A corrupt transcript opens at once:** a saved session whose entries link in a cycle froze the `/swarm` transcript view for seconds; it is now reported unreadable immediately.
+
 ## [0.3.14] - 2026-12-16
 
 ### Fixed
