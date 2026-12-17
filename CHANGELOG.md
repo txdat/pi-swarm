@@ -10,6 +10,12 @@ heading.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-17
+
+### Changed
+
+- **Board tools are active from the start:** `post_message`, `read_board`, and `swarm_wait` no longer toggle when a swarm starts or ends. Each toggle changed the request's tool list and dropped the provider's cached prompt prefix; the coordinator guidelines now ride in every session.
+
 ## [0.4.0] - 2026-12-16
 
 ### Changed
