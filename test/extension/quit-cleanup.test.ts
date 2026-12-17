@@ -403,7 +403,6 @@ test("a pending workspace behind an already-removed one still lets the later qui
 
   await git(harness.repo, ["worktree", "unlock", w2.path]);
   const second = await harness.start({ sessionId: harness.sessionId });
-  assert.equal(second.activeTools().includes("read_board"), false);
   await second.emit("session_shutdown", { reason: "quit" });
 
   // `w1`'s already-removed record reported nothing, so that quit reached and removed `w2`.

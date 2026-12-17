@@ -332,10 +332,13 @@ export const createSwarmExtension = (
     }
   };
 
-  const applyActive = (value: boolean): void => {
-    const board = new Set<string>(BOARD_TOOL_NAMES);
-    const kept = pi.getActiveTools().filter((name) => !board.has(name));
-    pi.setActiveTools([...new Set([...kept, "swarm", ...(value ? BOARD_TOOL_NAMES : [])])]);
+  // Board tools stay active whether or not a swarm runs: toggling them changes the request's tool
+  // list, which drops the provider's cached prompt prefix on every model.
+  const applyActive = (): void => {
+    const active = pi.getActiveTools();
+    const wanted = ["swarm", ...BOARD_TOOL_NAMES];
+    if (wanted.every((name) => active.includes(name))) return;
+    pi.setActiveTools([...new Set([...active, ...wanted])]);
   };
 
   const panelSource = (bound: SwarmSession, cwd: string): SwarmPanelSource => ({
@@ -399,7 +402,7 @@ export const createSwarmExtension = (
   const setActive = (ctx: ExtensionContext, value: boolean): void => {
     const changed = active !== value;
     active = value;
-    applyActive(value);
+    applyActive();
     if (session !== undefined) {
       if (value) session.watchdog.start();
       else session.watchdog.stop();
@@ -427,14 +430,9 @@ export const createSwarmExtension = (
       },
     };
     pi.registerTool(activateOnAdd);
-    // The guidelines describe a running swarm, so they ride on a board tool, which activates with it.
-    pi.registerTool({
-      ...postMessage,
-      promptGuidelines: COORDINATOR_GUIDELINES,
-      defaultActive: false,
-    });
-    pi.registerTool({ ...readBoard, defaultActive: false });
-    pi.registerTool({ ...swarmWait, defaultActive: false });
+    pi.registerTool({ ...postMessage, promptGuidelines: COORDINATOR_GUIDELINES });
+    pi.registerTool(readBoard);
+    pi.registerTool(swarmWait);
   };
 
   const dispatchGoal = (goal: string, ctx: ExtensionContext): void => {

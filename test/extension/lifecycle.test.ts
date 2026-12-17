@@ -43,7 +43,7 @@ const spawn = async (
 
 const sorted = (values: readonly string[]): string[] => [...values].sort();
 
-test("a fresh session registers the swarm tool active and the board tools inactive", async (t) => {
+test("a fresh session registers the swarm and board tools active", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
 
@@ -55,18 +55,7 @@ test("a fresh session registers the swarm tool active and the board tools inacti
     "swarm",
     "swarm_wait",
   ]);
-  assert.deepEqual(sorted(instance.activeTools()), ["read", "swarm"]);
-});
-
-test("a successful add activates the three board tools", async (t) => {
-  const harness = await createExtensionHarness();
-  t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("acknowledged")]);
-
-  const instance = await harness.start();
-  await spawn(instance, harness.modelRef);
-  await harness.sessionFor("w1").waitForIdle();
-
+  // Active from the start, so starting a swarm never changes the request's tool list.
   assert.deepEqual(sorted(instance.activeTools()), [
     "post_message",
     "read",
@@ -74,11 +63,24 @@ test("a successful add activates the three board tools", async (t) => {
     "swarm",
     "swarm_wait",
   ]);
+});
+
+test("a successful add leaves the tool list unchanged", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+
+  const instance = await harness.start();
+  const before = sorted(instance.activeTools());
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+
+  assert.deepEqual(sorted(instance.activeTools()), before);
   const row = await rosterRow(instance, "w1");
   assert.ok(row.state === "working" || row.state === "waiting");
 });
 
-test("a rejected add leaves the board tools inactive", async (t) => {
+test("a rejected add leaves the tool list unchanged", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
 
@@ -88,7 +90,13 @@ test("a rejected add leaves the board tools inactive", async (t) => {
     () => instance.call("swarm", { action: "add", name: "w1", brief: "work", model: "gone/model" }),
     /gone\/model/,
   );
-  assert.deepEqual(sorted(instance.activeTools()), ["read", "swarm"]);
+  assert.deepEqual(sorted(instance.activeTools()), [
+    "post_message",
+    "read",
+    "read_board",
+    "swarm",
+    "swarm_wait",
+  ]);
   assert.equal(
     (await status(instance)).members.some((entry) => entry.name === "w1"),
     false,
@@ -808,19 +816,20 @@ test("worker agent_end is safe when pi.appendUsage is absent", async (t) => {
   assert.ok(row.state === "working" || row.state === "waiting");
 });
 
-test("board tools stay inactive on a restart once the last worker is killed", async (t) => {
+test("the tool list is unchanged on a restart once the last worker is killed", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   harness.respond([fauxAssistantMessage("acknowledged")]);
   const instance = await harness.start();
   await spawn(instance, harness.modelRef, "w1");
   await harness.sessionFor("w1").waitForIdle();
+  const before = sorted(instance.activeTools());
   await instance.call("swarm", { action: "kill", name: "w1" });
   await instance.emit("session_shutdown", { reason: "reload" });
 
   const next = await harness.start({ sessionId: harness.sessionId });
 
-  assert.equal(next.activeTools().includes("read_board"), false);
+  assert.deepEqual(sorted(next.activeTools()), before);
 });
 
 test("only the coordinator's swarm description carries the guard, within a byte budget", async (t) => {

@@ -149,8 +149,6 @@ test("an open removes a killed member's pending managed workspace and clears onl
     reported.members.map((entry) => entry.name),
     ["coordinator"],
   );
-  // Only killed members are left, so the board tools stay inactive.
-  assert.equal(instance.activeTools().includes("read_board"), false);
 });
 
 test("a retry that cannot remove the workspace leaves it pending for the next open", async (t) => {
@@ -186,7 +184,6 @@ test("a retry that cannot remove the workspace leaves it pending for the next op
     reported.members.map((entry) => entry.name),
     ["coordinator"],
   );
-  assert.equal(first.activeTools().includes("read_board"), false);
 
   await first.emit("session_shutdown", { reason: "reload" });
   await git(harness.repo, ["worktree", "unlock", share.path]);
