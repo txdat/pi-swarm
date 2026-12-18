@@ -107,7 +107,7 @@ test("an open removes a killed member's pending managed workspace and clears onl
   ]);
   const before = JSON.parse(await readFile(rosterFile, "utf8")) as RosterDocumentView;
 
-  const instance = await harness.start();
+  const instance = await harness.start({ mode: "tui" });
 
   await assertAbsent(share.path);
   await assertAbsent(clone.path);
@@ -149,6 +149,8 @@ test("an open removes a killed member's pending managed workspace and clears onl
     reported.members.map((entry) => entry.name),
     ["coordinator"],
   );
+  // Only killed members are left, so the swarm opens inactive: no widget is mounted.
+  assert.deepEqual(instance.uiCalls.setWidget, []);
 });
 
 test("a retry that cannot remove the workspace leaves it pending for the next open", async (t) => {
@@ -169,7 +171,7 @@ test("a retry that cannot remove the workspace leaves it pending for the next op
   ]);
   const before = await readRoster(harness.swarmDir);
 
-  const first = await harness.start();
+  const first = await harness.start({ mode: "tui" });
 
   assert.ok((await stat(share.path)).isDirectory());
   assert.deepEqual(await worktrees(harness.repo), [share.path]);
@@ -184,6 +186,7 @@ test("a retry that cannot remove the workspace leaves it pending for the next op
     reported.members.map((entry) => entry.name),
     ["coordinator"],
   );
+  assert.deepEqual(first.uiCalls.setWidget, []);
 
   await first.emit("session_shutdown", { reason: "reload" });
   await git(harness.repo, ["worktree", "unlock", share.path]);
