@@ -43,7 +43,7 @@ const spawn = async (
 
 const sorted = (values: readonly string[]): string[] => [...values].sort();
 
-test("a fresh session registers the swarm tool active and the board tools inactive", async (t) => {
+test("a fresh session registers the swarm and board tools active", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
 
@@ -55,18 +55,7 @@ test("a fresh session registers the swarm tool active and the board tools inacti
     "swarm",
     "swarm_wait",
   ]);
-  assert.deepEqual(sorted(instance.activeTools()), ["read", "swarm"]);
-});
-
-test("a successful add activates the three board tools", async (t) => {
-  const harness = await createExtensionHarness();
-  t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("acknowledged")]);
-
-  const instance = await harness.start();
-  await spawn(instance, harness.modelRef);
-  await harness.sessionFor("w1").waitForIdle();
-
+  // Active from the start, so starting a swarm never changes the request's tool list.
   assert.deepEqual(sorted(instance.activeTools()), [
     "post_message",
     "read",
@@ -74,11 +63,24 @@ test("a successful add activates the three board tools", async (t) => {
     "swarm",
     "swarm_wait",
   ]);
+});
+
+test("a successful add leaves the tool list unchanged", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+
+  const instance = await harness.start();
+  const before = sorted(instance.activeTools());
+  await spawn(instance, harness.modelRef);
+  await harness.sessionFor("w1").waitForIdle();
+
+  assert.deepEqual(sorted(instance.activeTools()), before);
   const row = await rosterRow(instance, "w1");
   assert.ok(row.state === "working" || row.state === "waiting");
 });
 
-test("a rejected add leaves the board tools inactive", async (t) => {
+test("a rejected add leaves the tool list unchanged", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
 
@@ -88,14 +90,20 @@ test("a rejected add leaves the board tools inactive", async (t) => {
     () => instance.call("swarm", { action: "add", name: "w1", brief: "work", model: "gone/model" }),
     /gone\/model/,
   );
-  assert.deepEqual(sorted(instance.activeTools()), ["read", "swarm"]);
+  assert.deepEqual(sorted(instance.activeTools()), [
+    "post_message",
+    "read",
+    "read_board",
+    "swarm",
+    "swarm_wait",
+  ]);
   assert.equal(
     (await status(instance)).members.some((entry) => entry.name === "w1"),
     false,
   );
 });
 
-test("a restored swarm opens with the board tools active", async (t) => {
+test("a restored swarm opens active and mounts its widget", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   const swarmDir = harness.swarmDir;
@@ -108,15 +116,10 @@ test("a restored swarm opens with the board tools active", async (t) => {
     `${boardLine({ seq: 1, member: "coordinator", channel: "main", text: "hello" })}\n`,
   );
 
-  const instance = await harness.start();
+  const instance = await harness.start({ mode: "tui" });
 
-  assert.deepEqual(sorted(instance.activeTools()), [
-    "post_message",
-    "read",
-    "read_board",
-    "swarm",
-    "swarm_wait",
-  ]);
+  assert.equal(instance.uiCalls.setWidget.at(-1)?.[0], "swarm");
+  assert.equal(typeof instance.uiCalls.setWidget.at(-1)?.[1], "function");
   const posts = parsePosts(await instance.call("read_board", {}));
   assert.deepEqual(
     posts.posts.map((post) => [post.seq, post.text]),
@@ -268,7 +271,6 @@ test("a torn final board line is truncated in place, keeping valid posts and rep
   );
   assert.equal(instance.uiCalls.notify.length, 1);
   assert.match(instance.uiCalls.notify[0][0], /board\.jsonl/);
-  assert.ok(instance.activeTools().includes("read_board"));
 
   const next = parsePost(await instance.call("post_message", { text: "after recovery" }));
   assert.equal(next.seq, 2);
@@ -296,7 +298,6 @@ test("an out-of-order board is backed up, reported, and replaced by an empty boa
   assert.equal(instance.uiCalls.notify.length, 1);
   assert.match(instance.uiCalls.notify[0][0], /board\.jsonl/);
   assert.match(instance.uiCalls.notify[0][0], /ascend/i);
-  assert.ok(instance.activeTools().includes("read_board"));
 });
 
 test("shutdown disposes workers, persists stopped, clears TUI state, and is idempotent", async (t) => {
@@ -348,7 +349,6 @@ test("cancelled session_before_switch leaves the active swarm open and responsiv
 
   await instance.emit("session_before_switch", { reason: "new" });
 
-  assert.ok(instance.activeTools().includes("read_board"));
   await instance.call("post_message", { text: "@w1 still here?" });
   await waitFor(
     () => (harness.prompts.get("w1") ?? []).length,
@@ -808,19 +808,22 @@ test("worker agent_end is safe when pi.appendUsage is absent", async (t) => {
   assert.ok(row.state === "working" || row.state === "waiting");
 });
 
-test("board tools stay inactive on a restart once the last worker is killed", async (t) => {
+test("the tool list is unchanged on a restart once the last worker is killed", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   harness.respond([fauxAssistantMessage("acknowledged")]);
   const instance = await harness.start();
   await spawn(instance, harness.modelRef, "w1");
   await harness.sessionFor("w1").waitForIdle();
+  const before = sorted(instance.activeTools());
   await instance.call("swarm", { action: "kill", name: "w1" });
   await instance.emit("session_shutdown", { reason: "reload" });
 
-  const next = await harness.start({ sessionId: harness.sessionId });
+  const next = await harness.start({ sessionId: harness.sessionId, mode: "tui" });
 
-  assert.equal(next.activeTools().includes("read_board"), false);
+  assert.deepEqual(sorted(next.activeTools()), before);
+  // Only a killed member is left, so the swarm reopens inactive: no widget is mounted.
+  assert.deepEqual(next.uiCalls.setWidget, []);
 });
 
 test("only the coordinator's swarm description carries the guard, within a byte budget", async (t) => {
