@@ -129,7 +129,6 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     }
   };
 
-  const available = () => faux.models.map((entry) => ({ provider: entry.provider, id: entry.id }));
   const roster = await RosterStore.open({
     swarmDir,
     coordinatorModel: `${model.provider}/${model.id}`,
@@ -205,7 +204,6 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     board,
     workspace,
     modelRuntime,
-    availableModels: available,
     agentDir,
     workerExtensions: options.workerExtensions ?? "none",
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
@@ -219,6 +217,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     createSession: options.createSession ?? recordSession,
   });
 
+  const available = () => faux.models.map((entry) => ({ provider: entry.provider, id: entry.id }));
   actions = createSwarmActions({
     roster,
     board,

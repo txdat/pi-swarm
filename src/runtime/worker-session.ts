@@ -118,8 +118,6 @@ export type ModelRefResolution<M extends ModelIdentity> =
   | { status: "ambiguous"; candidates: readonly M[] }
   | { status: "not-found" };
 
-export const formatModelRef = (model: ModelIdentity): string => `${model.provider}/${model.id}`;
-
 const thinkingSuffix = (
   ref: string,
 ): { base: string; thinkingLevel: WorkerThinkingLevel } | undefined => {
@@ -154,58 +152,37 @@ export const parseModelRef = <M>(
 };
 
 /**
- * Resolves a `provider/id` or model id, optionally followed by Pi's `:<thinking>`. An exact
- * `provider/id` keeps priority; otherwise the whole reference, then its base after a valid suffix,
- * matches model ids so vendor-qualified ids such as `deepseek-ai/...` resolve under their provider.
- * When `available` is given, id matches prefer its models, so an unavailable model sharing an id
- * does not make an available one ambiguous. Like Pi, the suffix counts only when the whole
- * reference names no model.
+ * Resolves a reference the caller typed against `models`: `provider/id` or a bare model id such as
+ * the vendor-qualified `deepseek-ai/deepseek-v4.1-flash-1214`, optionally followed by Pi's
+ * `:<thinking>`. As in Pi's resolver, the whole text is tried first (`provider/id`, then id) and the
+ * suffix counts only when it names no model. An id offered by several providers is ambiguous.
  */
 export const resolveModelRef = <M extends ModelIdentity>(
   ref: string,
   models: readonly M[],
-  available?: ReadonlySet<string>,
 ): ModelRefResolution<M> => {
-  const exact = parseModelRef(ref, (provider, id) =>
-    models.find((model) => model.provider === provider && model.id === id),
-  );
-  if (exact !== undefined) return { status: "resolved", ...exact };
-  const byId = (id: string): M[] => {
-    const seen = new Set<string>();
-    const found: M[] = [];
-    for (const model of models) {
-      if (model.id !== id) continue;
-      const label = formatModelRef(model);
-      if (seen.has(label)) continue;
-      seen.add(label);
-      found.push(model);
+  const match = (text: string): ModelRefResolution<M> => {
+    const slash = text.indexOf("/");
+    if (slash > 0) {
+      const provider = text.slice(0, slash);
+      const id = text.slice(slash + 1);
+      const exact = models.find((model) => model.provider === provider && model.id === id);
+      if (exact !== undefined) return { status: "resolved", model: exact };
     }
-    return found;
-  };
-  const match = (id: string, thinkingLevel?: WorkerThinkingLevel): ModelRefResolution<M> => {
-    const found = byId(id);
-    const preferred =
-      available === undefined
-        ? found
-        : found.filter((model) => available.has(formatModelRef(model)));
-    const candidates = preferred.length > 0 ? preferred : found;
+    const byId = models.filter((model) => model.id === text);
+    const candidates = byId.filter(
+      (model, index) => byId.findIndex((other) => other.provider === model.provider) === index,
+    );
     if (candidates.length === 0) return { status: "not-found" };
     if (candidates.length > 1) return { status: "ambiguous", candidates };
-    return {
-      status: "resolved",
-      model: candidates[0],
-      ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
-    };
+    return { status: "resolved", model: candidates[0] };
   };
   const whole = match(ref);
   if (whole.status !== "not-found") return whole;
   const suffix = thinkingSuffix(ref);
-  return suffix === undefined ? whole : match(suffix.base, suffix.thinkingLevel);
-};
-
-export const ambiguousModelError = (ref: string, candidates: readonly ModelIdentity[]): Error => {
-  const refs = [...new Set(candidates.map(formatModelRef))].sort();
-  return new Error(`ambiguous model "${ref}": matches ${refs.join(", ")}; pass a provider/id`);
+  if (suffix === undefined) return whole;
+  const base = match(suffix.base);
+  return base.status === "resolved" ? { ...base, thinkingLevel: suffix.thinkingLevel } : base;
 };
 
 export const SWARM_TOOL_NAMES = ["post_message", "read_board", "swarm_wait", "swarm"] as const;

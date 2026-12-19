@@ -28,8 +28,6 @@ import {
   WorkerRuntime,
 } from "../runtime/worker-runtime.ts";
 import {
-  ambiguousModelError,
-  formatModelRef,
   resolveModelRef,
   type WorkerContextFiles,
   type WorkerExtensions,
@@ -242,15 +240,24 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     if (!decision.allowed) throw new Error(decision.reason);
   };
 
-  /** Returns the bare `provider/id` of a known reference, which may be a model id and/or carry Pi's `:<thinking>`. */
-  const knownModel = (ref: string): string => {
+  /**
+   * Resolves a reference the caller typed, which may be a bare model id and/or carry Pi's
+   * `:<thinking>`, into the canonical `provider/id[:<thinking>]` every later step stores and looks up
+   * exactly, so the runtime, `roster.json`, revival, and inheriting helpers never re-resolve an id.
+   */
+  const knownModel = (ref: string): { canonical: string; bare: string } => {
     const models = deps.availableModels();
     const resolution = resolveModelRef(ref, models);
-    if (resolution.status === "resolved") return formatModelRef(resolution.model);
-    if (resolution.status === "ambiguous") {
-      throw ambiguousModelError(ref, resolution.candidates);
+    if (resolution.status === "resolved") {
+      const bare = `${resolution.model.provider}/${resolution.model.id}`;
+      const suffix = resolution.thinkingLevel === undefined ? "" : `:${resolution.thinkingLevel}`;
+      return { canonical: `${bare}${suffix}`, bare };
     }
-    const known = models.map(formatModelRef);
+    if (resolution.status === "ambiguous") {
+      const refs = resolution.candidates.map((model) => `${model.provider}/${model.id}`).sort();
+      throw new Error(`ambiguous model "${ref}": matches ${refs.join(", ")}; pass a provider/id`);
+    }
+    const known = models.map((model) => `${model.provider}/${model.id}`);
     throw new Error(
       `unknown model "${ref}": choose one of ${listModels(known, MAX_MODELS_SUGGESTED, ", ")}; swarm({ action: "models" }) lists them`,
     );
@@ -260,8 +267,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     if (ref === null) {
       throw new Error(`"${caller}" has no model to spawn with: pass model`);
     }
-    knownModel(ref);
-    return ref;
+    return knownModel(ref).canonical;
   };
 
   const forkSource = async (source: string): Promise<string> => {
@@ -408,8 +414,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       if (rawRef === null) {
         throw new Error(`"${caller}" has no model to switch to: pass model`);
       }
-      const ref = rawRef;
-      const bare = knownModel(ref);
+      const { canonical: ref, bare } = knownModel(rawRef);
 
       if (target.name === COORDINATOR) {
         if (!(await deps.setCoordinatorModel(ref))) {
@@ -612,7 +617,6 @@ export class SwarmSession {
       board,
       workspace,
       ...(options.modelRuntime === undefined ? {} : { modelRuntime: options.modelRuntime }),
-      availableModels: options.availableModels,
       agentDir: options.agentDir,
       ...(options.createSession === undefined ? {} : { createSession: options.createSession }),
       ...(options.workerExtensions === undefined

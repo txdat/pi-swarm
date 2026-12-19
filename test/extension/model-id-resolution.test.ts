@@ -27,7 +27,7 @@ test("a coordinator swarm(model) switch resolves a vendor-qualified model id and
 
   const switched = parseModel(await instance.call("swarm", { action: "model", model: VENDOR_REF }));
 
-  assert.equal(switched.model, VENDOR_REF);
+  assert.equal(switched.model, `deploy/${VENDOR_REF}`);
   assert.equal(instance.ctx.model?.provider, "deploy");
   assert.equal(instance.ctx.model?.id, VENDOR_ID);
   assert.deepEqual(instance.pi.thinkingLevels, ["high"]);
@@ -50,4 +50,5 @@ test("swarm add spawns with a vendor-qualified model id from the extension", asy
   assert.equal(session.model?.provider, "deploy");
   assert.equal(session.model?.id, VENDOR_ID);
   assert.equal(session.thinkingLevel, "high");
+  assert.equal(await rosterModel(harness.swarmDir, "w1"), `deploy/${VENDOR_REF}`);
 });

@@ -22,7 +22,7 @@ import { createWorkerTools } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
 import {
   isWorkerThinkingLevel as isThinkingLevel,
-  resolveModelRef,
+  parseModelRef,
   type WorkerContextFiles,
   type WorkerExtensions,
   type WorkerSkills,
@@ -563,10 +563,9 @@ export const createSwarmExtension = (
           })),
         coordinatorModel: modelRef(ctx.model),
         setCoordinatorModel: async (ref) => {
-          const resolution = resolveModelRef(ref, ctx.modelRegistry.getAvailable());
-          if (resolution.status !== "resolved") return false;
-          if (!(await pi.setModel(resolution.model))) return false;
-          if (resolution.thinkingLevel !== undefined) pi.setThinkingLevel(resolution.thinkingLevel);
+          const parsed = parseModelRef(ref, (provider, id) => ctx.modelRegistry.find(provider, id));
+          if (parsed === undefined || !(await pi.setModel(parsed.model))) return false;
+          if (parsed.thinkingLevel !== undefined) pi.setThinkingLevel(parsed.thinkingLevel);
           return true;
         },
         ...(options.modelRuntime === undefined ? {} : { modelRuntime: options.modelRuntime }),

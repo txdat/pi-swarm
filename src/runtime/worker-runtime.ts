@@ -17,13 +17,10 @@ import {
 import { isMonitorName } from "./names.ts";
 import type { ParkedMode, RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import {
-  ambiguousModelError,
   type BaseResourceLoaderFactory,
-  formatModelRef,
-  type ModelIdentity,
+  parseModelRef,
   ResourceLoaderCache,
   reopenWorkerSession,
-  resolveModelRef,
   type SessionFactory,
   startWorkerSession,
   type WorkerContextFiles,
@@ -81,7 +78,6 @@ export interface WorkerRuntimeOptions {
   board: BoardStore;
   workspace: WorkspaceManager;
   modelRuntime?: ModelRuntime;
-  availableModels?: () => readonly ModelIdentity[];
   agentDir?: string;
   workerExtensions?: WorkerExtensions;
   workerSkills?: WorkerSkills;
@@ -885,41 +881,24 @@ export class WorkerRuntime {
   }
 
   /**
-   * Resolves `provider/id[:<thinking>]` or a model id with the optional suffix, creating the model
-   * runtime on the first call that needs one. An explicit thinking level overrides
-   * `workerThinkingLevel` for the session it opens.
+   * Resolves `provider/id[:<thinking>]`, creating the model runtime on the first call that needs
+   * one. An explicit thinking level overrides `workerThinkingLevel` for the session it opens.
    */
   async #resolveModel(ref: string): Promise<{
     model: WorkerModel;
     thinkingLevel?: WorkerThinkingLevel;
     sessions: WorkerSessionConfig;
   }> {
+    const slash = ref.indexOf("/");
+    if (slash <= 0 || slash === ref.length - 1) {
+      throw new Error(`model "${ref}" must be "provider/id"`);
+    }
     const modelRuntime = this.#options.modelRuntime ?? (await defaultModelRuntime(this.#agentDir));
-    const availableRefs =
-      this.#options.availableModels?.() ??
-      (typeof modelRuntime.getAvailableSnapshot === "function"
-        ? modelRuntime.getAvailableSnapshot()
-        : undefined);
-    const available =
-      availableRefs === undefined
-        ? undefined
-        : new Set(availableRefs.map((model) => formatModelRef(model)));
-    const resolution = resolveModelRef(ref, modelRuntime.getModels(), available);
-    if (resolution.status === "ambiguous") {
-      throw ambiguousModelError(ref, resolution.candidates);
-    }
-    if (resolution.status === "not-found") throw new Error(`unknown model "${ref}"`);
+    const parsed = parseModelRef(ref, (provider, id) => modelRuntime.getModel(provider, id));
+    if (parsed === undefined) throw new Error(`unknown model "${ref}"`);
     const sessions: WorkerSessionConfig = { ...this.#sessions, modelRuntime };
-    if (resolution.thinkingLevel !== undefined) {
-      sessions.workerThinkingLevel = resolution.thinkingLevel;
-    }
-    return {
-      model: resolution.model,
-      ...(resolution.thinkingLevel === undefined
-        ? {}
-        : { thinkingLevel: resolution.thinkingLevel }),
-      sessions,
-    };
+    if (parsed.thinkingLevel !== undefined) sessions.workerThinkingLevel = parsed.thinkingLevel;
+    return { ...parsed, sessions };
   }
 
   #track(promise: Promise<void>): void {

@@ -82,22 +82,11 @@ test("an unknown model id is not found", () => {
   assert.deepEqual(resolveModelRef("deepseek-ai/missing:high", models), { status: "not-found" });
 });
 
-test("an id match prefers available models over an unavailable duplicate", () => {
-  const alpha = { provider: "alpha", id: "shared" };
-  const beta = { provider: "beta", id: "shared" };
-  const models = [alpha, beta];
-  const available = new Set(["alpha/shared"]);
-  assert.deepEqual(resolveModelRef("shared", models, available), {
+test("the whole reference names a model before a thinking suffix is stripped", () => {
+  const plain = { provider: "p", id: "m" };
+  const suffixed = { provider: "q", id: "p/m:high" };
+  assert.deepEqual(resolveModelRef("p/m:high", [plain, suffixed]), {
     status: "resolved",
-    model: alpha,
-  });
-  assert.deepEqual(resolveModelRef("shared:high", models, available), {
-    status: "resolved",
-    model: alpha,
-    thinkingLevel: "high",
-  });
-  assert.deepEqual(resolveModelRef("shared", models, new Set(["gamma/shared"])), {
-    status: "ambiguous",
-    candidates: models,
+    model: suffixed,
   });
 });
