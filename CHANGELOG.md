@@ -10,6 +10,12 @@ heading.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-19
+
+### Fixed
+
+- **Vendor-qualified model ids resolve:** `swarm` `add` and `model` accept a model id such as `deepseek-ai/deepseek-v4.1-flash-1214:high` (served by provider `deploy`) as well as `provider/id`, with an optional `:<thinking>` suffix. The reference is resolved once, as Pi resolves it, and stored as the full `provider/id[:<thinking>]`, so `status` and `roster.json` show the provider and a later provider offering the same id cannot break a stopped worker's revival. An id several available providers offer is refused, listing each `provider/id`.
+
 ## [0.4.1] - 2026-12-17
 
 ### Changed
