@@ -28,7 +28,9 @@ import {
   WorkerRuntime,
 } from "../runtime/worker-runtime.ts";
 import {
-  parseModelRef,
+  ambiguousModelError,
+  formatModelRef,
+  resolveModelRef,
   type WorkerContextFiles,
   type WorkerExtensions,
   type WorkerSkills,
@@ -240,18 +242,18 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     if (!decision.allowed) throw new Error(decision.reason);
   };
 
-  /** Returns the bare `provider/id` of a known reference, which may carry Pi's `:<thinking>`. */
+  /** Returns the bare `provider/id` of a known reference, which may be a model id and/or carry Pi's `:<thinking>`. */
   const knownModel = (ref: string): string => {
-    const known = deps.availableModels().map((model) => `${model.provider}/${model.id}`);
-    const bare = parseModelRef(ref, (provider, id) =>
-      known.find((entry) => entry === `${provider}/${id}`),
-    )?.model;
-    if (bare === undefined) {
-      throw new Error(
-        `unknown model "${ref}": choose one of ${listModels(known, MAX_MODELS_SUGGESTED, ", ")}; swarm({ action: "models" }) lists them`,
-      );
+    const models = deps.availableModels();
+    const resolution = resolveModelRef(ref, models);
+    if (resolution.status === "resolved") return formatModelRef(resolution.model);
+    if (resolution.status === "ambiguous") {
+      throw ambiguousModelError(ref, resolution.candidates);
     }
-    return bare;
+    const known = models.map(formatModelRef);
+    throw new Error(
+      `unknown model "${ref}": choose one of ${listModels(known, MAX_MODELS_SUGGESTED, ", ")}; swarm({ action: "models" }) lists them`,
+    );
   };
 
   const resolveModel = (ref: string | null, caller: string): string => {
@@ -610,6 +612,7 @@ export class SwarmSession {
       board,
       workspace,
       ...(options.modelRuntime === undefined ? {} : { modelRuntime: options.modelRuntime }),
+      availableModels: options.availableModels,
       agentDir: options.agentDir,
       ...(options.createSession === undefined ? {} : { createSession: options.createSession }),
       ...(options.workerExtensions === undefined

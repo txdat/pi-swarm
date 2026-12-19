@@ -108,6 +108,29 @@ const THINKING_LEVELS: ReadonlySet<string> = new Set<WorkerThinkingLevel>([
 export const isWorkerThinkingLevel = (v: unknown): v is WorkerThinkingLevel =>
   typeof v === "string" && THINKING_LEVELS.has(v);
 
+export interface ModelIdentity {
+  provider: string;
+  id: string;
+}
+
+export type ModelRefResolution<M extends ModelIdentity> =
+  | { status: "resolved"; model: M; thinkingLevel?: WorkerThinkingLevel }
+  | { status: "ambiguous"; candidates: readonly M[] }
+  | { status: "not-found" };
+
+export const formatModelRef = (model: ModelIdentity): string => `${model.provider}/${model.id}`;
+
+const thinkingSuffix = (
+  ref: string,
+): { base: string; thinkingLevel: WorkerThinkingLevel } | undefined => {
+  const colon = ref.lastIndexOf(":");
+  if (colon < 0) return undefined;
+  const thinkingLevel = ref.slice(colon + 1);
+  return isWorkerThinkingLevel(thinkingLevel)
+    ? { base: ref.slice(0, colon), thinkingLevel }
+    : undefined;
+};
+
 /**
  * Resolves Pi's `provider/id[:<thinking>]`. Like Pi, the suffix counts only when the whole
  * reference names no model, since ids such as `qwen/qwen3-coder:exacto` contain `:`.
@@ -124,11 +147,65 @@ export const parseModelRef = <M>(
   };
   const whole = lookup(ref);
   if (whole !== undefined) return { model: whole };
-  const colon = ref.lastIndexOf(":");
-  const thinkingLevel = ref.slice(colon + 1);
-  if (colon < 0 || !isWorkerThinkingLevel(thinkingLevel)) return undefined;
-  const model = lookup(ref.slice(0, colon));
-  return model === undefined ? undefined : { model, thinkingLevel };
+  const suffix = thinkingSuffix(ref);
+  if (suffix === undefined) return undefined;
+  const model = lookup(suffix.base);
+  return model === undefined ? undefined : { model, thinkingLevel: suffix.thinkingLevel };
+};
+
+/**
+ * Resolves a `provider/id` or model id, optionally followed by Pi's `:<thinking>`. An exact
+ * `provider/id` keeps priority; otherwise the whole reference, then its base after a valid suffix,
+ * matches model ids so vendor-qualified ids such as `deepseek-ai/...` resolve under their provider.
+ * When `available` is given, id matches prefer its models, so an unavailable model sharing an id
+ * does not make an available one ambiguous. Like Pi, the suffix counts only when the whole
+ * reference names no model.
+ */
+export const resolveModelRef = <M extends ModelIdentity>(
+  ref: string,
+  models: readonly M[],
+  available?: ReadonlySet<string>,
+): ModelRefResolution<M> => {
+  const exact = parseModelRef(ref, (provider, id) =>
+    models.find((model) => model.provider === provider && model.id === id),
+  );
+  if (exact !== undefined) return { status: "resolved", ...exact };
+  const byId = (id: string): M[] => {
+    const seen = new Set<string>();
+    const found: M[] = [];
+    for (const model of models) {
+      if (model.id !== id) continue;
+      const label = formatModelRef(model);
+      if (seen.has(label)) continue;
+      seen.add(label);
+      found.push(model);
+    }
+    return found;
+  };
+  const match = (id: string, thinkingLevel?: WorkerThinkingLevel): ModelRefResolution<M> => {
+    const found = byId(id);
+    const preferred =
+      available === undefined
+        ? found
+        : found.filter((model) => available.has(formatModelRef(model)));
+    const candidates = preferred.length > 0 ? preferred : found;
+    if (candidates.length === 0) return { status: "not-found" };
+    if (candidates.length > 1) return { status: "ambiguous", candidates };
+    return {
+      status: "resolved",
+      model: candidates[0],
+      ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+    };
+  };
+  const whole = match(ref);
+  if (whole.status !== "not-found") return whole;
+  const suffix = thinkingSuffix(ref);
+  return suffix === undefined ? whole : match(suffix.base, suffix.thinkingLevel);
+};
+
+export const ambiguousModelError = (ref: string, candidates: readonly ModelIdentity[]): Error => {
+  const refs = [...new Set(candidates.map(formatModelRef))].sort();
+  return new Error(`ambiguous model "${ref}": matches ${refs.join(", ")}; pass a provider/id`);
 };
 
 export const SWARM_TOOL_NAMES = ["post_message", "read_board", "swarm_wait", "swarm"] as const;
