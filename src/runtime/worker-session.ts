@@ -108,12 +108,12 @@ const THINKING_LEVELS: ReadonlySet<string> = new Set<WorkerThinkingLevel>([
 export const isWorkerThinkingLevel = (v: unknown): v is WorkerThinkingLevel =>
   typeof v === "string" && THINKING_LEVELS.has(v);
 
-export interface ModelIdentity {
+interface ModelIdentity {
   provider: string;
   id: string;
 }
 
-export type ModelRefResolution<M extends ModelIdentity> =
+type ModelRefResolution<M extends ModelIdentity> =
   | { status: "resolved"; model: M; thinkingLevel?: WorkerThinkingLevel }
   | { status: "ambiguous"; candidates: readonly M[] }
   | { status: "not-found" };
