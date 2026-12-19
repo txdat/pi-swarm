@@ -3,7 +3,12 @@ import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type FauxResponseStep, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import {
+  type FauxModelDefinition,
+  type FauxResponseStep,
+  fauxAssistantMessage,
+  fauxProvider,
+} from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type CreateAgentSessionOptions,
@@ -25,6 +30,8 @@ export interface SpawnSessionRequest {
 }
 
 export interface SpawnHarnessOptions {
+  provider?: string;
+  models?: FauxModelDefinition[];
   createSession?: (request: SpawnSessionRequest) => Promise<CreateAgentSessionResult>;
   beforeSession?: (name: string) => Promise<void> | void;
   workerExtensions?: "load" | "none";
@@ -93,7 +100,10 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   await git(repo, ["add", "README.md"]);
   await git(repo, ["commit", "-m", "fixture"]);
 
-  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-2", reasoning: true }] });
+  const faux = fauxProvider({
+    ...(options.provider === undefined ? {} : { provider: options.provider }),
+    models: options.models ?? [{ id: "faux-1" }, { id: "faux-2", reasoning: true }],
+  });
   const model = faux.getModel();
   const models = faux.models.map((entry) => `${entry.provider}/${entry.id}`);
   const modelRuntime = await ModelRuntime.create({

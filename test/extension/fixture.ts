@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  type FauxModelDefinition,
   type FauxResponseStep,
   fauxAssistantMessage,
   fauxProvider,
@@ -89,6 +90,8 @@ interface HostState {
 }
 
 export interface ExtensionHarnessOptions {
+  provider?: string;
+  models?: FauxModelDefinition[];
   /**
    * Awaited inside the harness's `createSession` before it calls `createAgentSession`, so a test can
    * hold one creation open or read a state that exists only inside it, such as a spawn window. The
@@ -211,7 +214,10 @@ export async function createExtensionHarness(
   await mkdir(agentDir, { recursive: true });
   await mkdir(repo, { recursive: true });
 
-  const faux = fauxProvider({ models: [{ id: "faux-1" }, { id: "faux-2" }] });
+  const faux = fauxProvider({
+    ...(harnessOptions.provider === undefined ? {} : { provider: harnessOptions.provider }),
+    models: harnessOptions.models ?? [{ id: "faux-1" }, { id: "faux-2" }],
+  });
   const model = faux.getModel();
   const models = [...faux.models];
   const modelRef = `${model.provider}/${model.id}`;

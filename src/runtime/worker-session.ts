@@ -108,6 +108,27 @@ const THINKING_LEVELS: ReadonlySet<string> = new Set<WorkerThinkingLevel>([
 export const isWorkerThinkingLevel = (v: unknown): v is WorkerThinkingLevel =>
   typeof v === "string" && THINKING_LEVELS.has(v);
 
+interface ModelIdentity {
+  provider: string;
+  id: string;
+}
+
+type ModelRefResolution<M extends ModelIdentity> =
+  | { status: "resolved"; model: M; thinkingLevel?: WorkerThinkingLevel }
+  | { status: "ambiguous"; candidates: readonly M[] }
+  | { status: "not-found" };
+
+const thinkingSuffix = (
+  ref: string,
+): { base: string; thinkingLevel: WorkerThinkingLevel } | undefined => {
+  const colon = ref.lastIndexOf(":");
+  if (colon < 0) return undefined;
+  const thinkingLevel = ref.slice(colon + 1);
+  return isWorkerThinkingLevel(thinkingLevel)
+    ? { base: ref.slice(0, colon), thinkingLevel }
+    : undefined;
+};
+
 /**
  * Resolves Pi's `provider/id[:<thinking>]`. Like Pi, the suffix counts only when the whole
  * reference names no model, since ids such as `qwen/qwen3-coder:exacto` contain `:`.
@@ -124,11 +145,44 @@ export const parseModelRef = <M>(
   };
   const whole = lookup(ref);
   if (whole !== undefined) return { model: whole };
-  const colon = ref.lastIndexOf(":");
-  const thinkingLevel = ref.slice(colon + 1);
-  if (colon < 0 || !isWorkerThinkingLevel(thinkingLevel)) return undefined;
-  const model = lookup(ref.slice(0, colon));
-  return model === undefined ? undefined : { model, thinkingLevel };
+  const suffix = thinkingSuffix(ref);
+  if (suffix === undefined) return undefined;
+  const model = lookup(suffix.base);
+  return model === undefined ? undefined : { model, thinkingLevel: suffix.thinkingLevel };
+};
+
+/**
+ * Resolves a reference the caller typed against `models`: `provider/id` or a bare model id such as
+ * the vendor-qualified `deepseek-ai/deepseek-v4.1-flash-1214`, optionally followed by Pi's
+ * `:<thinking>`. As in Pi's resolver, the whole text is tried first (`provider/id`, then id) and the
+ * suffix counts only when it names no model. An id offered by several providers is ambiguous.
+ */
+export const resolveModelRef = <M extends ModelIdentity>(
+  ref: string,
+  models: readonly M[],
+): ModelRefResolution<M> => {
+  const match = (text: string): ModelRefResolution<M> => {
+    const slash = text.indexOf("/");
+    if (slash > 0) {
+      const provider = text.slice(0, slash);
+      const id = text.slice(slash + 1);
+      const exact = models.find((model) => model.provider === provider && model.id === id);
+      if (exact !== undefined) return { status: "resolved", model: exact };
+    }
+    const byId = models.filter((model) => model.id === text);
+    const candidates = byId.filter(
+      (model, index) => byId.findIndex((other) => other.provider === model.provider) === index,
+    );
+    if (candidates.length === 0) return { status: "not-found" };
+    if (candidates.length > 1) return { status: "ambiguous", candidates };
+    return { status: "resolved", model: candidates[0] };
+  };
+  const whole = match(ref);
+  if (whole.status !== "not-found") return whole;
+  const suffix = thinkingSuffix(ref);
+  if (suffix === undefined) return whole;
+  const base = match(suffix.base);
+  return base.status === "resolved" ? { ...base, thinkingLevel: suffix.thinkingLevel } : base;
 };
 
 export const SWARM_TOOL_NAMES = ["post_message", "read_board", "swarm_wait", "swarm"] as const;
