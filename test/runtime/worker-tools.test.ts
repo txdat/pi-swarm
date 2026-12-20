@@ -384,9 +384,7 @@ test("swarm_wait formats omission notice and post_message moves an over-limit po
 });
 
 test("worker session options pin tools when workerExtensions is none and pass thinkingLevel", async (t) => {
-  const { DEFAULT_WORKER_TOOLS, resolveWorkerTools } = await import(
-    "../../src/runtime/worker-session.ts"
-  );
+  const { resolveWorkerTools } = await import("../../src/runtime/worker-session.ts");
   const { createSpawnHarness: makeHarness } = await import("./spawn-fixture.ts");
 
   assert.deepEqual(
@@ -414,7 +412,7 @@ test("worker session options pin tools when workerExtensions is none and pass th
     model: "faux/faux-1",
   });
   await idle(noneHarness, "w1");
-  assert.deepEqual(noneHarness.options.get("w1")?.tools, [...DEFAULT_WORKER_TOOLS]);
+  assert.deepEqual(noneHarness.options.get("w1")?.tools, resolveWorkerTools(undefined, "linux"));
 
   const loadHarness = await makeHarness({ workerExtensions: "load" });
   t.after(loadHarness.cleanup);

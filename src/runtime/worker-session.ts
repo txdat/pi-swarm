@@ -204,8 +204,6 @@ export const resolveWorkerTools = (
   return ["read", ...shellTools, "edit", "write", ...SWARM_TOOL_NAMES];
 };
 
-export const DEFAULT_WORKER_TOOLS: readonly string[] = resolveWorkerTools(undefined, "linux");
-
 export interface WorkerExtensionLoaderOptions {
   noExtensions: boolean;
 }
