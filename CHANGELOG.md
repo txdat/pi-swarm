@@ -8,7 +8,16 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
-## [Unreleased]
+## [0.4.3] - 2026-12-20
+
+### Fixed
+
+- **A forked worker reuses the coordinator's cached history:** the coordinator and workers now declare one identical `swarm` tool, with the `/swarm`-only guard moved into the coordinator guidelines, so forking the coordinator no longer removes and redeclares the tool and re-bills the inherited prompt as uncached input.
+
+### Changed
+
+- **The npm package no longer ships `CHANGELOG.md`:** it is dropped from `files`, cutting the unpacked tarball from 331 kB to 289.5 kB; the changelog stays in the repository.
+- **Cache stability is a documented design priority:** the architecture contract, auditing guide, and agent instructions now list prompt-cache stability alongside token saving.
 
 ## [0.4.2] - 2026-12-19
 

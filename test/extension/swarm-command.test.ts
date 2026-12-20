@@ -11,6 +11,7 @@ import {
   setKeybindings,
   type TUI,
 } from "@earendil-works/pi-tui";
+import { COORDINATOR_SWARM_GUARD } from "../../src/extension/index.ts";
 import { PLAIN } from "../../src/ui/overview.ts";
 import type { SwarmPanel } from "../../src/ui/panel.ts";
 import { waitFor } from "../runtime/spawn-fixture.ts";
@@ -128,7 +129,9 @@ test("coordinator guidelines ride on the post_message tool and inject no before_
   assert.ok(instance.activeTools().includes("post_message"));
   const guidelines = instance.tools.get("post_message")?.promptGuidelines ?? [];
   assert.ok(guidelines.length > 0);
+  assert.equal(guidelines[0], COORDINATOR_SWARM_GUARD);
   const combined = guidelines.join(" ");
+  assert.ok(combined.includes(COORDINATOR_SWARM_GUARD));
   for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
     assert.ok(combined.includes(name), `${name} missing from ${combined}`);
   }

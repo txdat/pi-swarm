@@ -12,6 +12,8 @@
     "allowImportingTsExtensions": true,
     "isolatedModules": true,
     "skipLibCheck": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "paths": {
       "@earendil-works/pi-agent-core": [
         "./devtools/node_modules/@earendil-works/pi-agent-core/dist/index.d.ts"

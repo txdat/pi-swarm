@@ -18,7 +18,7 @@ import {
   MAX_POST_CHARS,
 } from "../board/board-store.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
-import { createWorkerTools } from "../runtime/tools.ts";
+import { createWorkerTools, type SwarmActionHandler } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
 import {
   isWorkerThinkingLevel as isThinkingLevel,
@@ -40,7 +40,7 @@ export { DEFAULT_SHUTDOWN_TIMEOUT_MS };
 export const USER_CONFIG_FILE = "pi-swarm.json";
 export const COORDINATOR_WAKE_DEBOUNCE_MS = 150;
 export const BOARD_TOOL_NAMES = ["post_message", "read_board", "swarm_wait"] as const;
-/** Prefixed to the coordinator's `swarm` description only: workers are already in a swarm. */
+/** The coordinator's `/swarm`-only guard: workers are already in a swarm. */
 export const COORDINATOR_SWARM_GUARD =
   "Call only when the user ran `/swarm`, asked for a swarm, or one is already active; never start one on your own.";
 
@@ -49,12 +49,41 @@ const WIDGET_KEY = "swarm";
 const STATUS_KEY = "swarm";
 
 const COORDINATOR_GUIDELINES = [
+  COORDINATOR_SWARM_GUARD,
   "Use `swarm` (`add`, `fork`, `tasks`, `models`, `model`, `kill`, `title`, `status`) to spawn and manage named workers.",
   "Coordinate through the shared board (`post_message`, `read_board`, `swarm_wait`) and mention `@name` or `@<prefix>` to wake workers.",
   "To wait for workers, end your turn: you are parked and a new turn starts when a post mentions you (`swarm_wait({ mentions_only: false })` wakes on any post). Never poll with `sleep` or repeated `read_board`; wakes are held while your turn runs.",
   `A post over ${formatChars(MAX_POST_CHARS)} chars is stored in a note and the board shows \`@<names> read <path>\`: a note up to ${formatChars(MAX_DELIVERED_POST_CHARS)} chars addressed to you by name (or as a \`[done]\` result to its spawner) arrives inline, so open the file only for a stub that mentions you or that your current task needs.`,
   "Load the `swarm` skill (and `swarm-pane` for `<swarmDir>/plan.json`) when orchestrating multiple slices.",
 ];
+
+/** Builds the coordinator's four swarm tools: the shared set plus activation on `add` and the coordinator guidelines. */
+export const createCoordinatorTools = (
+  actions: SwarmActionHandler,
+  onAdd: (ctx: ExtensionContext) => void,
+): ToolDefinition[] => {
+  const [swarm, postMessage, readBoard, swarmWait] = createWorkerTools({
+    caller: COORDINATOR,
+    actions,
+  });
+  if (!swarm || !postMessage || !readBoard || !swarmWait) {
+    throw new Error("the coordinator tool set is incomplete");
+  }
+  const activateOnAdd: ToolDefinition = {
+    ...swarm,
+    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+      const result = await swarm.execute(toolCallId, params, signal, onUpdate, ctx);
+      if ((params as { action?: string }).action === "add") onAdd(ctx);
+      return result;
+    },
+  };
+  return [
+    activateOnAdd,
+    { ...postMessage, promptGuidelines: COORDINATOR_GUIDELINES },
+    readBoard,
+    swarmWait,
+  ];
+};
 
 export interface UserSettings {
   maxLiveWorkers?: number;
@@ -413,26 +442,9 @@ export const createSwarmExtension = (
   };
 
   const register = (bound: SwarmSession): void => {
-    const [swarm, postMessage, readBoard, swarmWait] = createWorkerTools({
-      caller: COORDINATOR,
-      actions: bound.actions,
-    });
-    if (!swarm || !postMessage || !readBoard || !swarmWait) {
-      throw new Error("the coordinator tool set is incomplete");
+    for (const tool of createCoordinatorTools(bound.actions, (ctx) => setActive(ctx, true))) {
+      pi.registerTool(tool);
     }
-    const activateOnAdd: ToolDefinition = {
-      ...swarm,
-      description: `${COORDINATOR_SWARM_GUARD} ${swarm.description}`,
-      execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-        const result = await swarm.execute(toolCallId, params, signal, onUpdate, ctx);
-        if ((params as { action?: string }).action === "add") setActive(ctx, true);
-        return result;
-      },
-    };
-    pi.registerTool(activateOnAdd);
-    pi.registerTool({ ...postMessage, promptGuidelines: COORDINATOR_GUIDELINES });
-    pi.registerTool(readBoard);
-    pi.registerTool(swarmWait);
   };
 
   const dispatchGoal = (goal: string, ctx: ExtensionContext): void => {
