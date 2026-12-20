@@ -8,7 +8,7 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
-## [Unreleased]
+## [0.4.3] - 2026-12-20
 
 ### Fixed
 
