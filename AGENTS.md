@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.10.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with four design priorities: **thinnest footprint**, **highest `agy` parity**, **highest performance**, and **highest token saving**.
+`pi-swarm` is a standalone Pi package (`@earendil-works/pi-coding-agent` 1.10.0+) that adapts Antigravity's (`agy`) native swarm model to Pi with four design priorities: **thinnest footprint**, **highest `agy` parity**, **highest performance**, and **highest token saving and cache stability**.
 
 ## Architecture
 
