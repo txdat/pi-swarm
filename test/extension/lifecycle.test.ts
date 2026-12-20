@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { COORDINATOR_SWARM_GUARD } from "../../src/extension/index.ts";
+import { createWorkerTools, type SwarmActionHandler } from "../../src/runtime/tools.ts";
 import { awaitSilentNotice, transcriptText, waitFor } from "../runtime/spawn-fixture.ts";
 import {
   boardLine,
@@ -826,12 +827,18 @@ test("the tool list is unchanged on a restart once the last worker is killed", a
   assert.deepEqual(next.uiCalls.setWidget, []);
 });
 
-test("only the coordinator's swarm description carries the guard, within a byte budget", async (t) => {
+test("the coordinator's swarm tool matches a worker's and the guard rides in guidelines, within a byte budget", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   const instance = await harness.start();
 
-  assert.ok(instance.tools.get("swarm")?.description.startsWith(COORDINATOR_SWARM_GUARD));
+  const workerSwarm = createWorkerTools({
+    caller: "w1",
+    actions: {} as SwarmActionHandler,
+  }).find((tool) => tool.name === "swarm");
+  assert.equal(instance.tools.get("swarm")?.description, workerSwarm?.description);
+  const guidelines = instance.tools.get("post_message")?.promptGuidelines ?? [];
+  assert.equal(guidelines[0], COORDINATOR_SWARM_GUARD);
   for (const name of ["swarm", "post_message", "read_board", "swarm_wait"]) {
     const bytes = Buffer.byteLength(instance.tools.get(name)?.description ?? "");
     assert.ok(bytes > 0 && bytes <= DESCRIPTION_BUDGET, `${name} is ${bytes} bytes`);
