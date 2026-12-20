@@ -16,6 +16,7 @@ heading.
 
 ### Changed
 
+- **The npm package no longer ships `CHANGELOG.md`:** it is dropped from `files`, cutting the unpacked tarball from 331 kB to 289.5 kB; the changelog stays in the repository.
 - **Cache stability is a documented design priority:** the architecture contract, auditing guide, and agent instructions now list prompt-cache stability alongside token saving.
 
 ## [0.4.2] - 2026-12-19

@@ -18,8 +18,7 @@
     "dist",
     "!dist/**/*.js.map",
     "skills",
-    "README.md",
-    "CHANGELOG.md"
+    "README.md"
   ],
   "dependencies": {},
   "peerDependencies": {
