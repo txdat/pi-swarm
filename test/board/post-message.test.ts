@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
-import type { BoardPost } from "../../src/board/board-store.ts";
+import { type BoardPost, MAX_WARNING_LINES } from "../../src/board/board-store.ts";
 import { coordinator, createBoardFixture, member, readLines } from "./fixture.ts";
 
 test("postMessage records mentions and warns about unresolved targets", async (t) => {
@@ -23,6 +23,37 @@ test("postMessage records mentions and warns about unresolved targets", async (t
 
   const lines = await readLines(fx.boardFile);
   assert.deepEqual(lines[0].mentions, ["bob", "all", "ghost", "dead"]);
+});
+
+test("a huge mention list is bounded on the stored post while every live target still routes (F86)", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+  store.wait({ member: "bob", since: 0 });
+  const tokens = Array.from({ length: 500 }, (_, index) => `@x${index}`).join(" ");
+  const receipt = await store.postMessage({
+    member: "coordinator",
+    text: `@bob ${tokens} ${"z".repeat(2500)}`,
+  });
+  assert.equal(receipt.mentions.length, 501);
+  assert.ok(receipt.warnings.length > 0 && receipt.warnings.length <= MAX_WARNING_LINES + 1);
+  const raw = await readFile(fx.boardFile, "utf8");
+  assert.ok(Buffer.byteLength(raw) < 1500, `stored line is ${Buffer.byteLength(raw)} bytes`);
+  const saved = (await readLines(fx.boardFile))[0];
+  assert.ok(saved !== undefined);
+  assert.ok(saved.text.length < 500);
+  assert.ok(saved.mentions.length <= 9, `stored ${saved.mentions.length} mentions`);
+  assert.equal(saved.mentions[0], "bob");
+  assert.equal(fx.wakes.length, 1);
+  assert.equal(fx.wakes[0]?.member, "bob");
+  assert.deepEqual(
+    fx.wakes[0]?.posts.map((post) => post.seq),
+    [1],
+  );
+  const note = path.join(fx.swarmDir, "notes", "1.md");
+  assert.ok((await readFile(note, "utf8")).includes("@x499"));
 });
 
 test("a throwing wake handler leaves the committed post and reports a warning", async (t) => {

@@ -417,20 +417,31 @@ export class WorkerRuntime {
           spawner: input.caller,
           model: input.model,
           spawnSeq: spawnStartSeq,
+          ...(input.workspace === "inherit"
+            ? {
+                workspaceRecord: {
+                  mode: input.workspace,
+                  path: parentCwd,
+                  managed: false,
+                  cleanupPending: false,
+                  repoRoot: null,
+                },
+              }
+            : {}),
         });
       } finally {
         this.#reserved.delete(input.name);
       }
 
       // Recorded before it exists, so a quit or crash mid-spawn leaves nothing untracked. A kill
-      // that already landed keeps the removal pending.
-      let recorded = false;
+      // that already landed keeps the removal pending. Inherit was persisted atomically with add.
+      let recorded = input.workspace === "inherit";
       const recordWorkspace = (record: WorkspaceRecord) => {
         recorded = true;
         if (this.#closed) throw new Error("the swarm is shutting down");
         const killed = this.#roster.get(input.name)?.status === "killed";
         return this.#roster.update(input.name, {
-          workspaceRecord: { ...record, cleanupPending: killed },
+          workspaceRecord: { ...record, cleanupPending: record.managed && killed },
         });
       };
 
@@ -451,10 +462,11 @@ export class WorkerRuntime {
       }
 
       try {
-        // Written now if the directory already existed, which `prepare` does not announce in advance,
-        // or if a kill landed while it was being created and so marks it for removal.
+        // Every workspace is recorded before a session can create files in it, so a kill that
+        // lands during startup sees the helper in `#workspaceDependents`. This also covers an
+        // existing directory `prepare` does not announce in advance and a kill that already landed.
         const killed = this.#roster.get(input.name)?.status === "killed";
-        if (workspaceRecord.managed && (!recorded || killed)) {
+        if (!recorded || killed) {
           await recordWorkspace(workspaceRecord);
         }
         // Opening a session costs the shutdown's grace period: a shutdown since prepare skips it.
@@ -470,32 +482,7 @@ export class WorkerRuntime {
           forkFrom: input.forkFrom,
         });
       } catch (error) {
-        const cleaned = await this.#workspace.cleanup(input.name, workspaceRecord);
-        if (cleaned.status === "cleanup_pending") {
-          if (await this.#canWriteRoster()) {
-            await this.#roster
-              .update(input.name, {
-                status: "killed",
-                workspaceRecord: { ...workspaceRecord, cleanupPending: true },
-              })
-              .catch(() => undefined);
-          }
-        } else {
-          const current = this.#roster.get(input.name);
-          if (await this.#canWriteRoster()) {
-            if (current?.status === "killed") {
-              if (current.workspaceRecord?.cleanupPending === true) {
-                await this.#roster
-                  .update(input.name, {
-                    workspaceRecord: { ...workspaceRecord, cleanupPending: false },
-                  })
-                  .catch(() => undefined);
-              }
-            } else {
-              await this.#roster.remove(input.name).catch(() => undefined);
-            }
-          }
-        }
+        await this.#rollbackSpawn(input.name, workspaceRecord);
         throw new Error(`worker "${input.name}" could not start a session: ${detail(error)}`, {
           cause: error,
         });
@@ -525,32 +512,7 @@ export class WorkerRuntime {
     let abandoned = false;
     const abandon = async (): Promise<never> => {
       abandoned = true;
-      if (!live.disposed) {
-        live.disposed = true;
-        live.unsubscribe();
-        if (this.#live.get(input.name) === live) this.#live.delete(input.name);
-        await session.abort().catch(() => undefined);
-        session.dispose();
-      }
-      const cleanup = await this.#workspace.cleanup(input.name, workspaceRecord);
-      const current = this.#roster.get(input.name);
-      const canWrite = await this.#canWriteRoster();
-      if (cleanup.status === "cleanup_pending") {
-        if (canWrite) {
-          await this.#roster
-            .update(input.name, {
-              ...(this.#closed ? { status: "killed" as const } : {}),
-              workspaceRecord: { ...workspaceRecord, cleanupPending: true },
-            })
-            .catch(() => undefined);
-        }
-      } else if (this.#closed && current !== undefined && current.status !== "killed") {
-        if (canWrite) await this.#roster.remove(input.name).catch(() => undefined);
-      } else if (current?.workspaceRecord?.cleanupPending === true && canWrite) {
-        await this.#roster
-          .update(input.name, { workspaceRecord: { ...workspaceRecord, cleanupPending: false } })
-          .catch(() => undefined);
-      }
+      const cleanup = await this.#rollbackSpawn(input.name, workspaceRecord, live);
       const pending = cleanup.status === "cleanup_pending" ? `; ${cleanup.warning}` : "";
       const cause = this.#closed ? "was abandoned by shutdown" : "was killed";
       throw new Error(`worker "${clipText(input.name)}" ${cause} while starting${pending}`);
@@ -579,7 +541,6 @@ export class WorkerRuntime {
 
       await this.#roster.update(input.name, {
         sessionFile: session.sessionFile ?? null,
-        ...(workspaceRecord.managed ? {} : { workspaceRecord }),
       });
 
       if (!stillLive()) await abandon();
@@ -633,46 +594,54 @@ export class WorkerRuntime {
         briefWarnings: [...workspaceWarnings, ...receipt.warnings],
       };
     } catch (error) {
-      if (!abandoned) {
-        this.#board.unregisterWait(input.name);
-        if (!live.disposed) {
-          live.disposed = true;
-          live.unsubscribe();
-          if (this.#live.get(input.name) === live) this.#live.delete(input.name);
-          await session.abort().catch(() => undefined);
-          session.dispose();
-        }
-        const cleanup = await this.#workspace.cleanup(input.name, workspaceRecord);
-        if (await this.#canWriteRoster()) {
-          if (cleanup.status === "cleanup_pending") {
-            await this.#roster
-              .update(input.name, {
-                status: "killed",
-                workspaceRecord: { ...workspaceRecord, cleanupPending: true },
-              })
-              .catch(() => undefined);
-          } else {
-            const current = this.#roster.get(input.name);
-            if (current?.status === "killed") {
-              if (current.workspaceRecord?.cleanupPending === true) {
-                await this.#roster
-                  .update(input.name, {
-                    workspaceRecord: { ...workspaceRecord, cleanupPending: false },
-                  })
-                  .catch(() => undefined);
-              }
-            } else {
-              await this.#roster.remove(input.name).catch(() => undefined);
-            }
-          }
-        }
-      }
+      if (!abandoned) await this.#rollbackSpawn(input.name, workspaceRecord, live);
       throw error;
     } finally {
       // Released only here: until the spawn settles it may still remove this name's workspace and
       // row, so a replacement must not exist yet.
       this.#starting.delete(input.name);
     }
+  }
+
+  /**
+   * Disposes any live session for a spawn that failed or was killed, cleans its workspace, and
+   * records the outcome (pending cleanup, cleared pending flag, or a removed row).
+   */
+  async #rollbackSpawn(
+    name: string,
+    workspaceRecord: WorkspaceRecord,
+    live?: LiveWorker,
+  ): Promise<CleanupResult> {
+    this.#board.unregisterWait(name);
+    if (live !== undefined && !live.disposed) {
+      live.disposed = true;
+      live.unsubscribe();
+      if (this.#live.get(name) === live) this.#live.delete(name);
+      await live.session.abort().catch(() => undefined);
+      live.session.dispose();
+    }
+    const cleanup = await this.#workspace.cleanup(name, workspaceRecord);
+    if (!(await this.#canWriteRoster())) return cleanup;
+    if (cleanup.status === "cleanup_pending") {
+      await this.#roster
+        .update(name, {
+          status: "killed",
+          workspaceRecord: { ...workspaceRecord, cleanupPending: true },
+        })
+        .catch(() => undefined);
+      return cleanup;
+    }
+    const current = this.#roster.get(name);
+    if (current?.status === "killed") {
+      if (current.workspaceRecord?.cleanupPending === true) {
+        await this.#roster
+          .update(name, { workspaceRecord: { ...workspaceRecord, cleanupPending: false } })
+          .catch(() => undefined);
+      }
+    } else if (current !== undefined) {
+      await this.#roster.remove(name).catch(() => undefined);
+    }
+    return cleanup;
   }
 
   async kill(name: string): Promise<KilledWorker> {
@@ -701,6 +670,9 @@ export class WorkerRuntime {
     const patch: RosterPatch = { status: "killed", parkedOn: null, parkedMode: null };
     if (record?.managed) patch.workspaceRecord = { ...record, cleanupPending: true };
     await this.#roster.update(name, patch);
+    // Drain roster writes queued by in-flight helper adds before reading dependents: a helper
+    // that committed its workspace record during this kill must keep the directory alive.
+    await this.#roster.flush();
     // Listed only now: until the row was killed, an in-flight add could still land a helper.
     const orphans = this.#roster
       .members()
@@ -1144,7 +1116,9 @@ export class WorkerRuntime {
   #dropRead(name: string, live: LiveWorker): void {
     const { readSeq } = this.#board.counters(name);
     live.pending = live.pending.filter(
-      (post) => post.seq > readSeq || live.heldBelowCursor.has(post.seq),
+      (post) =>
+        (post.seq > readSeq || live.heldBelowCursor.has(post.seq)) &&
+        !this.#board.isDelivered(name, post.seq),
     );
     if (live.pending.length === 0) {
       live.omitted = 0;
@@ -1261,7 +1235,14 @@ export class WorkerRuntime {
     );
     if (accepted) {
       const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
-      if (highest > 0) this.#board.advanceReadSeq(name, highest);
+      if (highest > 0 && omitted > 0) {
+        // The wake's omission hint documents the older skipped posts; read_board can page them.
+        this.#board.advanceReadSeq(name, highest);
+      } else if (highest > 0) {
+        const seen = new Set(posts.map((post) => post.seq));
+        this.#board.advanceReadUntilMention(name, highest, seen);
+        this.#board.markDelivered(name, seen);
+      }
     }
   }
 
@@ -1427,7 +1408,7 @@ export class WorkerRuntime {
       const post =
         member.unbriefedSeq === undefined ? undefined : this.#board.post(member.unbriefedSeq);
       const unread =
-        missing && post?.text.startsWith(`@${name} `) === true
+        post?.text.startsWith(`@${name} `) === true
           ? { ...post, text: post.text.slice(name.length + 2) }
           : undefined;
       if (missing && unread === undefined) {

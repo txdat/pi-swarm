@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { stat } from "node:fs/promises";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { MAX_WARNING_LINES } from "../../src/board/board-store.ts";
@@ -294,6 +295,81 @@ test("huge n and tasks are rejected before name allocation (F80)", async (t) => 
     }),
     /limited to 1000/,
   );
+});
+
+test("a kill during an inherit helper spawn keeps the parent workspace until the helper dies (F82)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("lead done"), fauxAssistantMessage("helper briefed")]);
+  await addWorker(harness, { name: "w1", brief: "lead", model: MODEL, workspace: "share" });
+  await idle(harness, "w1");
+  const w1Path = harness.roster.get("w1")?.workspaceRecord?.path ?? "";
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held = false;
+  const originalPost = harness.board.postMessage.bind(harness.board);
+  harness.board.postMessage = (input) => {
+    if (!held && input.text.startsWith("@h1 ")) {
+      held = true;
+      return gate.then(() => originalPost(input));
+    }
+    return originalPost(input);
+  };
+
+  const helperAdd = harness.actions.add("w1", {
+    name: "h1",
+    brief: "help inside",
+    model: MODEL,
+    workspace: "inherit",
+  });
+  await waitFor(
+    () => held,
+    (value) => value,
+    "the held h1 brief post",
+  );
+  const during = harness.roster.get("h1");
+  assert.equal(during?.state, "spawning");
+  assert.equal(during?.workspaceRecord?.path, w1Path);
+  assert.equal(harness.runtime.isLive("h1"), true);
+
+  const killed = (await harness.actions.kill("coordinator", "w1")).killed[0];
+  assert.equal(killed?.workspace.status, "cleanup_pending");
+  assert.deepEqual(killed?.orphans, ["h1"]);
+  assert.equal(
+    await stat(w1Path).then(
+      () => true,
+      () => false,
+    ),
+    true,
+  );
+
+  release();
+  const added = await helperAdd;
+  assert.equal(added.members[0]?.name, "h1");
+  await idle(harness, "h1");
+  assert.equal(harness.runtime.isLive("h1"), true);
+  assert.equal(harness.roster.get("h1")?.state, "waiting");
+  assert.equal(harness.options.get("h1")?.cwd, w1Path);
+  assert.equal(
+    await stat(w1Path).then(
+      () => true,
+      () => false,
+    ),
+    true,
+  );
+  assert.equal(harness.prompts.get("h1")?.length, 1);
+
+  await harness.actions.kill("coordinator", "h1");
+  assert.equal(
+    await stat(w1Path).then(
+      () => true,
+      () => false,
+    ),
+    false,
+  );
+  assert.equal(harness.roster.get("w1")?.workspaceRecord?.cleanupPending, false);
 });
 
 test("share spawner keeps its workspace for a live inherit helper and cleans it after helper kill (F68)", async (t) => {

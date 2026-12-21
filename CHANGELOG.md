@@ -8,6 +8,20 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.4.5] - 2026-12-21
+
+### Fixed
+
+- **A killed spawner keeps its helper's inherited workspace alive:** an `inherit` helper's workspace is recorded atomically with its add, and `kill` waits for in-flight roster writes before deciding a workspace can be removed, so a helper starting under a share/branch spawner is never left running in a deleted directory.
+- **`swarm_wait` no longer repeats delivered or capped posts:** posts returned by a tail or `seqs` read above an older unread mention are remembered as delivered and skipped, a wait that finds nothing advances its cursor to the board head, and a capped wait's omission hint moves past the omitted posts instead of returning the same 25 every time.
+- **An unbriefed worker still gets its brief on revival after a mention turn wrote a session file:** the pending brief is derived from `unbriefedSeq` whether or not the transcript exists.
+- **`BoardStore.close()` is a real fence:** a post arriving after close starts is rejected, while posts accepted before it still flush before the handle closes, with no reopened handle or post-close append.
+- **Board storage stays bounded for huge mention lists:** stored `mentions` keeps every live-routable token plus a bounded tail of unresolved tokens, while warnings and the receipt still use the full list.
+
+### Changed
+
+- **Spawn rollback is one path:** the three duplicated session-dispose/cleanup/roster rollback branches in `WorkerRuntime` share `#rollbackSpawn`, reducing duplicated guards while keeping the same cleanup outcomes.
+
 ## [0.4.4] - 2026-12-21
 
 ### Fixed

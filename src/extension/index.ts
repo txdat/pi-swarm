@@ -309,7 +309,9 @@ export const createSwarmExtension = (
       return;
     }
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
-    const posts = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
+    const posts = wakeBuffer
+      .splice(0, wakeBuffer.length)
+      .filter((post) => post.seq > readSeq && !bound.board.isDelivered(COORDINATOR, post.seq));
     const omitted = pendingOmitted;
     pendingOmitted = 0;
     if (posts.length === 0) return;
@@ -317,7 +319,13 @@ export const createSwarmExtension = (
     if (!wakeTurnSent) pendingCoordinatorPreRead = readSeq;
     pendingCoordinatorReadSeq = Math.max(pendingCoordinatorReadSeq, highest);
     wakeTurnSent = true;
-    if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
+    if (highest > 0 && omitted > 0) {
+      bound.board.advanceReadSeq(COORDINATOR, highest);
+    } else if (highest > 0) {
+      const seen = new Set(posts.map((post) => post.seq));
+      bound.board.advanceReadUntilMention(COORDINATOR, highest, seen);
+      bound.board.markDelivered(COORDINATOR, seen);
+    }
     const wake = formatWake(posts, omitted, (kept) =>
       bound.board.expandForDelivery(COORDINATOR, kept),
     );
@@ -528,7 +536,9 @@ export const createSwarmExtension = (
     }
     bound.parkCoordinator();
     const readSeq = bound.board.counters(COORDINATOR).readSeq;
-    const unread = wakeBuffer.splice(0, wakeBuffer.length).filter((post) => post.seq > readSeq);
+    const unread = wakeBuffer
+      .splice(0, wakeBuffer.length)
+      .filter((post) => post.seq > readSeq && !bound.board.isDelivered(COORDINATOR, post.seq));
     let omitted = pendingOmitted;
     pendingOmitted = 0;
     // The same debt as a worker's: what was posted during an anything-park's turn.
@@ -547,7 +557,13 @@ export const createSwarmExtension = (
     if (!wakeTurnSent) pendingCoordinatorPreRead = readSeq;
     pendingCoordinatorReadSeq = Math.max(pendingCoordinatorReadSeq, highest);
     wakeTurnSent = true;
-    if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
+    if (highest > 0 && omitted > 0) {
+      bound.board.advanceReadSeq(COORDINATOR, highest);
+    } else if (highest > 0) {
+      const seen = new Set(unread.map((post) => post.seq));
+      bound.board.advanceReadUntilMention(COORDINATOR, highest, seen);
+      bound.board.markDelivered(COORDINATOR, seen);
+    }
     const wake = formatWake(unread, omitted, (kept) =>
       bound.board.expandForDelivery(COORDINATOR, kept),
     );

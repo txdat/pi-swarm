@@ -123,7 +123,7 @@ test("a wake handler and a reader never observe a post before its line is commit
   assert.equal((await readLines(fx.boardFile)).length, 1);
 });
 
-test("every post after the first reuses one handle that close closes, and a post accepted during the close opens its own", async (t) => {
+test("every post after the first reuses one handle, and close fences later posts without reopening it", async (t) => {
   const fx = await createBoardFixture({ members: [coordinator(), member("bob")] });
   t.after(fx.cleanup);
   const store = await fx.open();
@@ -148,18 +148,37 @@ test("every post after the first reuses one handle that close closes, and a post
 
   const closing = store.close();
   const third = store.postMessage({ member: "coordinator", text: "three" });
-  assert.equal((await third).seq, 3);
+  await assert.rejects(third, /the board is closed/);
   await closing;
-  assert.deepEqual(
-    (await readLines(fx.boardFile)).map((line) => [line.seq, line.text]),
-    [[3, "three"]],
-  );
-  assertDescriptors(t, await countDescriptors(fx.boardFile), 1);
+  assert.equal(await exists(fx.boardFile), false);
+  assertDescriptors(t, await countDescriptors(fx.boardFile), 0);
   await store.close();
   assertDescriptors(t, await countDescriptors(fx.boardFile), 0);
 
   await idle.close();
   assert.equal(await exists(absentDir), false);
+});
+
+test("close fences out new posts while flushing posts accepted before it (F85)", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("bob", { state: "waiting" })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  const first = store.postMessage({ member: "coordinator", text: "one" });
+  const closing = store.close();
+  await assert.rejects(
+    store.postMessage({ member: "coordinator", text: "during close" }),
+    /the board is closed/,
+  );
+  assert.equal((await first).seq, 1);
+  await closing;
+  assert.deepEqual(
+    (await readLines(fx.boardFile)).map((line) => [line.seq, line.text]),
+    [[1, "one"]],
+  );
+  assertDescriptors(t, await countDescriptors(fx.boardFile), 0);
 });
 
 test("an append that cannot open the board file changes nothing and leaves the store able to commit again", async (t) => {
