@@ -2,6 +2,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import {
   type BoardPost,
+  capWarnings,
   formatChars,
   formatOmittedNotice,
   formatPostLine,
@@ -15,6 +16,7 @@ import {
   type WaitResult,
 } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
+import { clipText, MAX_BATCH_WORKERS } from "./names.ts";
 import type { RosterState } from "./roster.ts";
 import type { KilledWorker, SpawnedWorker } from "./worker-runtime.ts";
 
@@ -97,8 +99,8 @@ const swarmParameters = Type.Object({
     Type.Union([Type.Literal("inherit"), Type.Literal("share"), Type.Literal("branch")]),
   ),
   fork: Type.Optional(Type.String()),
-  n: Type.Optional(Type.Number()),
-  tasks: Type.Optional(Type.Array(Type.String())),
+  n: Type.Optional(Type.Number({ minimum: 1, maximum: MAX_BATCH_WORKERS })),
+  tasks: Type.Optional(Type.Array(Type.String(), { maxItems: MAX_BATCH_WORKERS })),
   title: Type.Optional(Type.String()),
   all: Type.Optional(Type.Boolean()),
 });
@@ -124,10 +126,18 @@ const textResult = (text: string) => ({
   details: undefined,
 });
 
-const formatPost = (receipt: PostReceipt): string =>
-  receipt.warnings.length === 0
+const formatPost = (receipt: PostReceipt): string => {
+  const warnings = capWarnings(receipt.warnings);
+  return warnings.length === 0
     ? `#${receipt.seq}`
-    : `#${receipt.seq}\n${receipt.warnings.map((w) => `warn: ${w}`).join("\n")}`;
+    : `#${receipt.seq}\n${warnings.map((w) => `warn: ${w}`).join("\n")}`;
+};
+
+const summarizeNames = (names: readonly string[], limit = 20): string => {
+  const shown = names.slice(0, limit).join(", ");
+  const more = names.length - limit;
+  return more > 0 ? `${shown} … (+${more} more)` : shown;
+};
 
 const formatPosts = (head: number, posts: readonly BoardPost[]): string => {
   if (posts.length === 0) return `head: ${head}\n(no posts)`;
@@ -190,6 +200,11 @@ const formatWait = (wait: WaitResult): string => {
 
 const formatAdded = (result: SwarmAddResult): string => {
   const seenWorkspaces = new Set<string>();
+  const failed = (result.failed ?? []).map((f) => `failed ${f.name}: ${clipText(f.error, 300)}`);
+  const failedLines = failed.slice(0, 8);
+  if (failed.length > failedLines.length) {
+    failedLines.push(`… and ${failed.length - failedLines.length} more failed`);
+  }
   return [
     ...result.members.flatMap((m) => {
       const wsKey = `${m.workspaceRecord.mode}:${m.workspaceRecord.path}`;
@@ -197,13 +212,13 @@ const formatAdded = (result: SwarmAddResult): string => {
       seenWorkspaces.add(wsKey);
       return [
         `added ${m.name} (#${m.briefSeq}, ${wsLabel})`,
-        ...m.briefWarnings.map((w) => `warn: ${m.name}: ${w}`),
+        ...capWarnings(m.briefWarnings).map((w) => `warn: ${m.name}: ${w}`),
       ];
     }),
-    ...(result.failed ?? []).map((f) => `failed ${f.name}: ${f.error}`),
+    ...failedLines,
     ...(result.skipped !== undefined && result.skipped.length > 0
       ? [
-          `skipped ${result.skipped.join(", ")} (batch stopped${result.failed === undefined ? "" : " after failure"})`,
+          `skipped ${summarizeNames(result.skipped, 20)} (batch stopped${result.failed === undefined ? "" : " after failure"})`,
         ]
       : []),
   ].join("\n");
@@ -211,18 +226,20 @@ const formatAdded = (result: SwarmAddResult): string => {
 
 const formatKilled = (killed: readonly KilledWorker[]): string => {
   const names = new Set(killed.map((k) => k.name));
-  const warnings = killed.flatMap((k) => {
-    const orphans = (k.orphans ?? []).filter((name) => !names.has(name));
-    return [
-      ...(k.workspace.status === "cleanup_pending"
-        ? [`warn: ${k.name}: workspace cleanup_pending`]
-        : []),
-      ...(orphans.length > 0
-        ? [`warn: ${k.name} left helpers ${orphans.join(", ")} (kill them by name)`]
-        : []),
-    ];
-  });
-  return [`killed ${[...names].join(", ")}`, ...warnings].join("\n");
+  const warnings = capWarnings(
+    killed.flatMap((k) => {
+      const orphans = (k.orphans ?? []).filter((name) => !names.has(name));
+      return [
+        ...(k.workspace.status === "cleanup_pending"
+          ? [`${k.name}: workspace cleanup_pending`]
+          : []),
+        ...(orphans.length > 0
+          ? [`${k.name} left helpers ${summarizeNames(orphans, 10)} (kill them by name)`]
+          : []),
+      ];
+    }),
+  ).map((warning) => `warn: ${warning}`);
+  return [`killed ${summarizeNames([...names], 20)}`, ...warnings].join("\n");
 };
 
 export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] => {
@@ -242,7 +259,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
         case "add": {
           if (params.name === undefined) throw new Error("swarm(add) needs a name");
           if (params.brief === undefined || params.brief.trim() === "") {
-            throw new Error("swarm(add) needs a non-empty brief");
+            throw new Error(`swarm(add) for "${clipText(params.name)}" needs a non-empty brief`);
           }
           const added = await actions.add(caller, {
             name: params.name,

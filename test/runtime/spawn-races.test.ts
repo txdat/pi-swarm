@@ -303,3 +303,55 @@ test("a kill during a batch spawn's brief wait removes the workspace once (F49)"
   assert.equal(row?.status, "killed");
   assert.equal(row?.workspaceRecord?.cleanupPending, false);
 });
+
+test("a failed middle slot in a task batch does not let later briefs overtake earlier ones (F77)", async (t) => {
+  let open: () => void = () => undefined;
+  let held = false;
+  let failed = false;
+  const gate = new Promise<void>((done) => {
+    open = done;
+  });
+  const harness = await createSpawnHarness({
+    beforeSession: async (name) => {
+      if (name === "b-1") {
+        held = true;
+        await gate;
+      }
+      if (name === "b-2") {
+        failed = true;
+        throw new Error("b-2 failed");
+      }
+    },
+  });
+  t.after(harness.cleanup);
+  replies(harness, 10);
+
+  const added = harness.actions.add("coordinator", {
+    name: "b",
+    tasks: ["first", "middle fails", "last"],
+    brief: "work",
+    model: harness.models[0],
+    workspace: "share",
+  });
+  await waitFor(
+    () => held && failed,
+    (value) => value,
+    "b-1 held and b-2 failed",
+  );
+  open();
+  const result = await added;
+  assert.deepEqual(
+    result.members.map((member) => member.name),
+    ["b-1", "b-3"],
+  );
+  assert.deepEqual(
+    result.failed?.map((member) => member.name),
+    ["b-2"],
+  );
+  const [first, last] = result.members;
+  assert.ok((first?.briefSeq ?? 0) > 0 && (first?.briefSeq ?? 0) < (last?.briefSeq ?? 0));
+  const briefs = (await readBoardFile(harness.swarmDir))
+    .filter((post) => post.member === "coordinator" && /^@b-[13] /.test(post.text))
+    .map((post) => post.text.split(" ")[0]);
+  assert.deepEqual(briefs, ["@b-1", "@b-3"]);
+});

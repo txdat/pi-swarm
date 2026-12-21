@@ -8,7 +8,12 @@ import {
   truncate,
 } from "node:fs/promises";
 import path from "node:path";
-import { isMonitorName, matchesNumberedGroup } from "../runtime/names.ts";
+import {
+  clipText,
+  isMonitorName,
+  MAX_NAME_LENGTH,
+  matchesNumberedGroup,
+} from "../runtime/names.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
 
 /**
@@ -115,6 +120,8 @@ export interface PostInput {
   text: string;
   /** `false` keeps over-limit text on the board itself (spawn briefs); otherwise it moves to a note. */
   offload?: boolean;
+  /** Optional gate evaluated at commit: a returned reason rejects the post without writing it. */
+  allowed?: () => string | undefined;
 }
 
 export interface ReadBoardInput {
@@ -129,6 +136,8 @@ interface WaitInput {
   /** Floored at the member's read cursor, which is also the default. */
   since?: number;
   mentionsOnly?: boolean;
+  /** Internal tool path: never let a later `since` hide an unread waking post. */
+  scanFromCursor?: boolean;
 }
 
 export interface BoardStoreOptions {
@@ -147,6 +156,9 @@ export const MAX_DELIVERED_TOTAL_CHARS = 20_000;
 /** A char count as prompts and tool descriptions print it, e.g. `2,000`. */
 export const formatChars = (chars: number): string => chars.toLocaleString("en-US");
 export const MAX_READ_POSTS = 100;
+export const MAX_WARNING_LINES = 8;
+export const MAX_WARNING_CHARS = 300;
+const MAX_STUB_MENTIONS = 8;
 const TRUNCATED_MARKER = "...[truncated]";
 const DEFAULT_SINCE_LIMIT = 50;
 const DEFAULT_TAIL_LIMIT = 20;
@@ -201,7 +213,10 @@ function stripCode(text: string): string {
 
 function addressedNames(text: string): string[] {
   const names = new Set<string>();
-  for (const match of stripCode(text).matchAll(MENTION)) names.add(match[1]);
+  for (const match of stripCode(text).matchAll(MENTION)) {
+    // A valid member name or numbered-group prefix is at most MAX_NAME_LENGTH chars.
+    if (match[1].length <= MAX_NAME_LENGTH) names.add(match[1]);
+  }
   return [...names];
 }
 
@@ -221,12 +236,23 @@ interface PendingPost {
   mentions: string[];
   /** Over the cap: the text goes to `notes/<seq>.md` and the board keeps a `read <path>` stub. */
   offload: boolean;
+  allowed?: () => string | undefined;
   resolve: (receipt: PostReceipt) => void;
   reject: (error: unknown) => void;
 }
 
 export const detail = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
+
+/** Bound a list of warning strings for tool/result output. */
+export const capWarnings = (warnings: readonly string[]): string[] => {
+  const shown = warnings
+    .slice(0, MAX_WARNING_LINES)
+    .map((warning) => clipText(warning, MAX_WARNING_CHARS));
+  const more = warnings.length - shown.length;
+  if (more > 0) shown.push(`… and ${more} more warning${more === 1 ? "" : "s"}`);
+  return shown;
+};
 
 const clampText = (text: string): string =>
   text.length > MAX_POST_CHARS
@@ -239,9 +265,14 @@ const clampText = (text: string): string =>
  */
 const noteStub = (text: string, mentions: readonly string[], file: string): string => {
   const done = DONE_PREFIX.test(text.trim());
+  const shown = mentions
+    .slice(0, MAX_STUB_MENTIONS)
+    .map((name) => `@${name}`)
+    .join(" ");
+  const more = mentions.length - Math.min(mentions.length, MAX_STUB_MENTIONS);
   const to =
     mentions.length > 0
-      ? mentions.map((name) => `@${name}`).join(" ")
+      ? `${shown}${more > 0 ? ` … (+${more} more)` : ""}`
       : done
         ? ""
         : "(no addressee)";
@@ -345,6 +376,7 @@ export class BoardStore {
   #lastPostSeq = new Map<string, number>();
   #lastPostTs = new Map<string, string>();
   #waits = new Map<string, ParkSubscription>();
+  #closed = false;
 
   private constructor(options: BoardStoreOptions) {
     this.boardFile = path.join(options.swarmDir, "board.jsonl");
@@ -366,6 +398,7 @@ export class BoardStore {
   }
 
   postMessage(input: PostInput): Promise<PostReceipt> {
+    if (this.#closed) return Promise.reject(new Error("the board is closed"));
     const offload = input.offload !== false && input.text.length > MAX_POST_CHARS;
     const mentions = addressedNames(input.text).filter((name) => name !== input.member);
     return new Promise<PostReceipt>((resolve, reject) => {
@@ -374,6 +407,7 @@ export class BoardStore {
         text: input.text,
         mentions,
         offload,
+        ...(input.allowed === undefined ? {} : { allowed: input.allowed }),
         resolve,
         reject,
       });
@@ -513,6 +547,11 @@ export class BoardStore {
     this.#readSeq.set(member, Math.max(this.#readSeq.get(member) ?? 0, seq));
   }
 
+  /** Rewinds an unacknowledged coordinator wake before shutdown so reload replays it. */
+  rewindReadSeq(member: string, seq: number): void {
+    this.#readSeq.set(member, Math.max(0, seq));
+  }
+
   park(member: string, since: number, mentionsOnly = true): void {
     this.#waits.set(member, { since, mentionsOnly });
   }
@@ -549,7 +588,10 @@ export class BoardStore {
     const clamped = requested > since;
     const unread: BoardPost[] = [];
     const members = this.#lazyMembers();
-    for (let index = this.#firstIndexAfter(since); index < this.#posts.length; index += 1) {
+    // Tool waits scan from the cursor so a later `since` cannot hide an unread mention; direct
+    // board waits keep the explicit since boundary.
+    const scanFrom = input.scanFromCursor ? readSeq : since;
+    for (let index = this.#firstIndexAfter(scanFrom); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
       if (!this.#wakes(input.member, mentionsOnly, post, members)) continue;
       unread.push(post);
@@ -575,16 +617,59 @@ export class BoardStore {
     };
   }
 
+  /**
+   * Re-arms a park at an already-consumed post seq without re-delivering posts at/below it.
+   * Used while a stopped member's revival is in flight; posts strictly after `since` still wake.
+   */
+  arm(member: string, since: number, mentionsOnly = true): WaitResult {
+    const head = this.head();
+    const clamped = Math.min(Math.max(since, 0), head);
+    const unread: BoardPost[] = [];
+    const members = this.#lazyMembers();
+    for (let index = this.#firstIndexAfter(clamped); index < this.#posts.length; index += 1) {
+      const post = this.#posts[index];
+      if (!this.#wakes(member, mentionsOnly, post, members)) continue;
+      unread.push(post);
+    }
+    if (unread.length > 0) {
+      if (unread.length > MAX_WAIT_POSTS) {
+        return {
+          status: "unread",
+          head,
+          posts: unread.slice(-MAX_WAIT_POSTS),
+          omitted: unread.length - MAX_WAIT_POSTS,
+        };
+      }
+      return { status: "unread", head, posts: unread };
+    }
+    this.park(member, clamped, mentionsOnly);
+    return { status: "parked", since: clamped, mentionsOnly };
+  }
+
   unregisterWait(member: string): void {
     this.#waits.delete(member);
   }
 
   async close(): Promise<void> {
+    if (this.#closed) {
+      const closing = this.#queue.then(() => this.#closeAppendHandle());
+      this.#queue = closing.then(
+        () => undefined,
+        () => undefined,
+      );
+      await closing;
+      return;
+    }
     this.#waits.clear();
     const closing = this.#queue.then(() => this.#closeAppendHandle());
+    // Posts already accepted before close completes still flush; later calls see #closed.
     this.#queue = closing.then(
-      () => undefined,
-      () => undefined,
+      () => {
+        this.#closed = true;
+      },
+      () => {
+        this.#closed = true;
+      },
     );
     await closing;
   }
@@ -729,7 +814,16 @@ export class BoardStore {
 
   async #flushBatch(): Promise<void> {
     this.#flushScheduled = false;
-    const batch = this.#pendingWrites.splice(0, this.#pendingWrites.length);
+    const pending = this.#pendingWrites.splice(0, this.#pendingWrites.length);
+    const batch: PendingPost[] = [];
+    for (const entry of pending) {
+      const denied = entry.allowed?.();
+      if (denied !== undefined) {
+        entry.reject(new Error(denied));
+        continue;
+      }
+      batch.push(entry);
+    }
     if (batch.length === 0) return;
 
     let seq = this.#nextSeq;
@@ -775,6 +869,7 @@ export class BoardStore {
     const warnings = posts.map((post) => this.#unresolvedMentions(post.mentions, members));
     this.#dispatch(posts, members, warnings);
     for (let index = 0; index < batch.length; index += 1) {
+      warnings[index] = capWarnings(warnings[index]);
       const post = posts[index];
       try {
         this.onCommit?.(post);
@@ -866,14 +961,27 @@ export class BoardStore {
 
   #unresolvedMentions(mentions: readonly string[], members: readonly BoardMember[]): string[] {
     const warnings: string[] = [];
+    let unresolved = 0;
     for (const mention of mentions) {
       if (mention === "all") continue;
       if (members.some((m) => m.state !== "killed" && matchesMentionToken(mention, m.name))) {
         continue;
       }
       const exact = members.find((m) => m.name === mention);
-      if (exact === undefined) warnings.push(`unknown mention @${mention}`);
-      else if (exact.state === "killed") warnings.push(`killed mention @${mention}`);
+      if (exact === undefined || exact.state === "killed") {
+        unresolved += 1;
+        if (warnings.length < MAX_WARNING_LINES) {
+          const label = `@${clipText(mention, MAX_NAME_LENGTH)}`;
+          warnings.push(
+            exact === undefined ? `unknown mention ${label}` : `killed mention ${label}`,
+          );
+        }
+      }
+    }
+    if (unresolved > warnings.length) {
+      warnings.push(
+        `… and ${unresolved - warnings.length} more unresolved mention${unresolved - warnings.length === 1 ? "" : "s"}`,
+      );
     }
     return warnings;
   }

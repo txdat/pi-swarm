@@ -14,10 +14,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Spacer, Text } from "@earendil-works/pi-tui";
 import { RESUME_PROMPT, TICK_PROMPT } from "../../src/extension/watchdog.ts";
+import type { TranscriptMessage } from "../../src/runtime/worker-runtime.ts";
 import { PLAIN } from "../../src/ui/overview.ts";
 import {
-  historyComponents,
+  type HistoryOptions,
   messageLabel,
+  TranscriptBody,
   TranscriptView,
   transcriptSettings,
 } from "../../src/ui/transcript.ts";
@@ -46,6 +48,14 @@ import {
 ensureTheme();
 
 const options = (settings = settingsDefaults) => ({ cwd: "/w", settings, tui: fakeTui() });
+const historyComponents = (
+  messages: readonly TranscriptMessage[],
+  historyOptions: HistoryOptions,
+) => {
+  const body = new TranscriptBody(historyOptions);
+  body.load({ messages: [...messages], streaming: undefined, pendingToolCalls: new Set() }, 0);
+  return body.components();
+};
 const content = (components: readonly Component[]): Component[] =>
   components.filter((component) => !(component instanceof Spacer));
 const render = (components: readonly Component[]): string[] =>

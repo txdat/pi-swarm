@@ -486,3 +486,60 @@ test("a quit still prunes a share worktree registration when the worktree folder
   assert.deepEqual(await worktrees(harness.repo), []);
   await assertGone(harness.swarmDir);
 });
+
+test("a partial quit marks dependents of a removed workspace killed and leaves the kept workspace's helper alone (F60)", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await initRepo(harness.repo);
+  const manager = new WorkspaceManager({ swarmDir: harness.swarmDir });
+  const locked = await prepare(manager, "w1", "share", harness.repo);
+  const cleaned = await prepare(manager, "w2", "share", harness.repo);
+  await git(harness.repo, ["worktree", "lock", locked.path]);
+  const inherit = (target: string) => ({
+    mode: "inherit" as const,
+    path: target,
+    managed: false,
+    cleanupPending: false,
+    repoRoot: null,
+  });
+  await writeRoster(harness.swarmDir, null, [
+    coordinator({ model: harness.modelRef }),
+    member("w1", { state: "stopped", sessionFile: "w1.jsonl", workspaceRecord: locked }),
+    member("w2", { state: "stopped", sessionFile: "w2.jsonl", workspaceRecord: cleaned }),
+    member("h1", {
+      state: "stopped",
+      status: "stopped",
+      spawner: "w2",
+      depth: 2,
+      sessionFile: "h1.jsonl",
+      workspaceRecord: inherit(cleaned.path),
+    }),
+    member("h2", {
+      state: "stopped",
+      status: "stopped",
+      spawner: "w1",
+      depth: 2,
+      sessionFile: "h2.jsonl",
+      workspaceRecord: inherit(locked.path),
+    }),
+  ]);
+  const instance = await harness.start();
+
+  await instance.emit("session_shutdown", { reason: "quit" });
+
+  assert.ok((await stat(harness.swarmDir)).isDirectory());
+  await assertGone(cleaned.path);
+  assert.ok((await stat(locked.path)).isDirectory());
+  const roster = await readRoster(harness.swarmDir);
+  assert.equal(row(roster, "w1").status, "killed");
+  assert.equal(row(roster, "w1").workspaceRecord?.cleanupPending, true);
+  assert.equal(row(roster, "w2").status, "killed");
+  assert.equal(row(roster, "h1").status, "killed");
+  assert.equal(row(roster, "h2").status, "stopped");
+
+  await git(harness.repo, ["worktree", "unlock", locked.path]);
+  const second = await harness.start({ sessionId: harness.sessionId });
+  await second.emit("session_shutdown", { reason: "quit" });
+  await assertGone(locked.path);
+  await assertGone(harness.swarmDir);
+});

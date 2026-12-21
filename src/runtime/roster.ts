@@ -3,7 +3,7 @@ import path from "node:path";
 import { detail } from "../board/board-store.ts";
 import type { WorkspaceRecord } from "../workspace/workspace-manager.ts";
 import { DEFAULT_MAX_DEPTH } from "./authorization.ts";
-import { validateName } from "./names.ts";
+import { clipText, validateName } from "./names.ts";
 
 export type DurableStatus = "active" | "stopped" | "killed";
 export type LiveState = "spawning" | "working" | "waiting";
@@ -47,7 +47,7 @@ export interface AddMemberInput {
   name: string;
   spawner: string;
   model?: string | null;
-  /** The board head now; recorded only when the name is a killed member's being reused. */
+  /** The board head now; recorded as this member's spawn epoch on every add. */
   spawnSeq?: number;
 }
 
@@ -174,6 +174,7 @@ export class RosterStore {
   #liveStates = new Map<string, LiveState>();
   #queue: Promise<void> = Promise.resolve();
   #temporaries = 0;
+  #closed = false;
   #onChange: (() => void) | undefined;
 
   private constructor(swarmDir: string, onChange: (() => void) | undefined) {
@@ -203,6 +204,7 @@ export class RosterStore {
 
   /** Update in-memory live state (`spawning | working | waiting`) with zero disk writes. */
   setLiveState(name: string, state: LiveState): void {
+    if (this.#closed) return;
     const member = this.#members.find((entry) => entry.name === name);
     if (member === undefined || member.status !== "active") return;
     if (this.#liveStates.get(name) === state) return;
@@ -216,7 +218,9 @@ export class RosterStore {
       (draft) => {
         const spawner = draft.members.find((member) => member.name === input.spawner);
         if (spawner === undefined) {
-          throw new Error(`unknown spawner "${input.spawner}" for "${input.name}"`);
+          throw new Error(
+            `unknown spawner "${clipText(input.spawner)}" for "${clipText(input.name)}"`,
+          );
         }
         // Checked again here, atomically with the write: the caller may have been killed while
         // its spawn was awaiting a model.
@@ -234,7 +238,7 @@ export class RosterStore {
         if (existingIndex >= 0) {
           const existing = draft.members[existingIndex];
           if (existing.status !== "killed") {
-            throw new Error(`member "${input.name}" already exists`);
+            throw new Error(`member "${clipText(input.name)}" already exists`);
           }
           if (existing.workspaceRecord?.cleanupPending === true) {
             throw new Error(
@@ -252,7 +256,6 @@ export class RosterStore {
           }
           draft.members.splice(existingIndex, 1);
         }
-        const reused = existingIndex >= 0 && input.spawnSeq !== undefined;
         const member: PersistedMember = {
           name: input.name,
           status: "active",
@@ -263,7 +266,7 @@ export class RosterStore {
           workspaceRecord: null,
           parkedOn: null,
           parkedMode: null,
-          ...(reused ? { spawnSeq: input.spawnSeq } : {}),
+          ...(input.spawnSeq !== undefined ? { spawnSeq: input.spawnSeq } : {}),
         };
         draft.members.push(member);
         return copyPersisted(member);
@@ -278,7 +281,7 @@ export class RosterStore {
     return this.#commit(
       (draft) => {
         const target = draft.members.find((member) => member.name === name);
-        if (target === undefined) throw new Error(`unknown member "${name}"`);
+        if (target === undefined) throw new Error(`unknown member "${clipText(name)}"`);
         if (
           target.name === COORDINATOR &&
           patch.status !== undefined &&
@@ -286,8 +289,19 @@ export class RosterStore {
         ) {
           throw new Error("the coordinator record's status cannot be changed");
         }
-        if (target.status === "killed" && patch.status !== undefined && patch.status !== "killed") {
-          throw new Error(`killed member "${name}" cannot transition to "${patch.status}"`);
+        if (target.status === "killed") {
+          if (patch.status !== undefined && patch.status !== "killed") {
+            throw new Error(`killed member "${name}" cannot transition to "${patch.status}"`);
+          }
+          if (
+            patch.model !== undefined ||
+            patch.sessionFile !== undefined ||
+            patch.parkedOn !== undefined ||
+            patch.parkedMode !== undefined ||
+            patch.unbriefedSeq !== undefined
+          ) {
+            throw new Error(`killed member "${name}" cannot be modified`);
+          }
         }
         if (patch.status !== undefined) target.status = patch.status;
         if (patch.model !== undefined) target.model = patch.model;
@@ -373,7 +387,7 @@ export class RosterStore {
     await this.#commit(
       (draft) => {
         const index = draft.members.findIndex((member) => member.name === name);
-        if (index < 0) throw new Error(`unknown member "${name}"`);
+        if (index < 0) throw new Error(`unknown member "${clipText(name)}"`);
         draft.members.splice(index, 1);
       },
       () => {
@@ -470,7 +484,13 @@ export class RosterStore {
     }
   }
 
+  /** Stops every later durable write; late runtime/spawn handlers cannot recreate the swarm dir. */
+  close(): void {
+    this.#closed = true;
+  }
+
   #commit<T>(change: (draft: Draft) => T, afterApply?: (result: T) => void): Promise<T> {
+    if (this.#closed) return Promise.reject(new Error("the roster is closed"));
     const run = this.#queue.then(async () => {
       const draft: Draft = {
         title: this.#title,

@@ -67,6 +67,7 @@ test("spawn writes only spawning and session/workspace metadata; settle writes 0
     workspaceRecord: null,
     parkedOn: null,
     parkedMode: null,
+    spawnSeq: 0,
   });
   assert.deepEqual(spawning.board, []);
 

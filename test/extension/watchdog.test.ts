@@ -124,13 +124,13 @@ test("a tick wakes each waiting monitor and no one else", async () => {
   for (const [, text] of harness.woken) assertPrompt(text);
 });
 
-test("a swarm without a monitor ticks with an empty wake list", async () => {
+test("a swarm without a monitor schedules no watchdog timer and skips ticks", async () => {
   const harness = createHarness([coordinator(), member("w1", { state: "waiting" })]);
   harness.watchdog.start();
 
-  const result = await harness.watchdog.runTick();
-
-  assert.deepEqual(result, { outcome: "ticked", woken: [] });
+  assert.equal(harness.timers.length, 0);
+  assert.equal(harness.watchdog.state(), "stopped");
+  assert.deepEqual(await harness.watchdog.runTick(), { outcome: "skipped", woken: [] });
   assert.equal(harness.woken.length, 0);
 });
 
@@ -171,7 +171,7 @@ test("resuming from dormant(no-members) wakes monitors only when a live worker e
 });
 
 test("start schedules one unref'd interval and stop clears it", () => {
-  const harness = createHarness([coordinator()]);
+  const harness = createHarness([coordinator(), member("monitor", { state: "waiting" })]);
 
   harness.watchdog.start();
   harness.watchdog.start();
@@ -447,7 +447,7 @@ test("monitor posts while dormant do not resume the watchdog", async () => {
   );
 });
 
-test("a working monitor resets the idle count so it stays active until it settles", async () => {
+test("a working monitor's own turn does not reset the idle count forever", async () => {
   const harness = createHarness([
     coordinator(),
     member("monitor", { state: "working" }),
@@ -455,21 +455,17 @@ test("a working monitor resets the idle count so it stays active until it settle
   ]);
   harness.watchdog.start();
 
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     const result = await harness.watchdog.runTick();
     assert.deepEqual(result, { outcome: "ticked", woken: [] });
-    assert.equal(harness.watchdog.state(), "active");
-  }
-
-  harness.set("monitor", { state: "waiting" });
-  for (let i = 0; i < 4; i += 1) {
-    assert.equal((await harness.watchdog.runTick()).outcome, "ticked");
   }
   assert.deepEqual(await harness.watchdog.runTick(), {
     outcome: "dormant",
     reason: "idle",
     woken: [],
   });
+  assert.equal(harness.watchdog.state(), "dormant");
+  assert.equal(harness.woken.length, 0);
 });
 
 test("waking monitors aborts remaining monitors if the watchdog becomes dormant mid-loop", async () => {
