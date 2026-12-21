@@ -132,7 +132,7 @@ export class StallWatchdog {
     if (!this.#hasLiveWorker(members)) return this.#dormant("no-members");
 
     // A monitor's own turn is the watch itself, not swarm work: it must not reset the idle count
-    // forever. Other live workers, the coordinator, and monitors as states still shape the signature.
+    // or perturb the idle signature across ticks.
     const working = members.some(
       (member) => member.state === "working" && !isMonitorName(member.name),
     );
@@ -161,7 +161,7 @@ export class StallWatchdog {
 
   #signatureOf(members: readonly RosterMember[]): string {
     const states = members
-      .filter((member) => member.state !== "killed")
+      .filter((member) => member.state !== "killed" && !isMonitorName(member.name))
       .map((member) => `${member.name}:${member.state}`)
       .sort();
     return `${this.#head}|${states.join(",")}`;

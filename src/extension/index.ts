@@ -300,6 +300,37 @@ export const createSwarmExtension = (
     pendingCoordinatorPreRead = 0;
   };
 
+  const sendCoordinatorWake = (
+    bound: SwarmSession,
+    readSeq: number,
+    posts: readonly BoardPost[],
+    omitted: number,
+  ): void => {
+    const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
+    if (!wakeTurnSent) pendingCoordinatorPreRead = readSeq;
+    pendingCoordinatorReadSeq = Math.max(pendingCoordinatorReadSeq, highest);
+    wakeTurnSent = true;
+    if (highest > 0 && omitted > 0) {
+      bound.board.advanceReadSeq(COORDINATOR, highest);
+    } else if (highest > 0) {
+      const seen = new Set(posts.map((post) => post.seq));
+      bound.board.advanceReadUntilMention(COORDINATOR, highest, seen);
+      bound.board.markDelivered(COORDINATOR, seen);
+    }
+    const wake = formatWake(posts, omitted, (kept) =>
+      bound.board.expandForDelivery(COORDINATOR, kept),
+    );
+    pi.sendMessage(
+      {
+        customType: "swarm_wake",
+        content: wake.content,
+        display: true,
+        details: { posts: wake.posts },
+      },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
+  };
+
   const flushCoordinatorWake = (): void => {
     wakeTimer = undefined;
     const bound = session;
@@ -315,31 +346,9 @@ export const createSwarmExtension = (
     const omitted = pendingOmitted;
     pendingOmitted = 0;
     if (posts.length === 0) return;
-    const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
-    if (!wakeTurnSent) pendingCoordinatorPreRead = readSeq;
-    pendingCoordinatorReadSeq = Math.max(pendingCoordinatorReadSeq, highest);
-    wakeTurnSent = true;
-    if (highest > 0 && omitted > 0) {
-      bound.board.advanceReadSeq(COORDINATOR, highest);
-    } else if (highest > 0) {
-      const seen = new Set(posts.map((post) => post.seq));
-      bound.board.advanceReadUntilMention(COORDINATOR, highest, seen);
-      bound.board.markDelivered(COORDINATOR, seen);
-    }
-    const wake = formatWake(posts, omitted, (kept) =>
-      bound.board.expandForDelivery(COORDINATOR, kept),
-    );
     // Keep the buffer park armed until `agent_start` transitions coordinator to `"working"` so
     // any `@coordinator` post arriving between sendMessage and `agent_start` is never dropped.
-    pi.sendMessage(
-      {
-        customType: "swarm_wake",
-        content: wake.content,
-        display: true,
-        details: { posts: wake.posts },
-      },
-      { triggerTurn: true, deliverAs: "followUp" },
-    );
+    sendCoordinatorWake(bound, readSeq, posts, omitted);
   };
 
   const queueCoordinatorWake = (
@@ -553,30 +562,8 @@ export const createSwarmExtension = (
     }
     watching = watching && unread.length > 0;
     if (unread.length === 0) return;
-    const highest = unread.reduce((max, post) => Math.max(max, post.seq), 0);
-    if (!wakeTurnSent) pendingCoordinatorPreRead = readSeq;
-    pendingCoordinatorReadSeq = Math.max(pendingCoordinatorReadSeq, highest);
-    wakeTurnSent = true;
-    if (highest > 0 && omitted > 0) {
-      bound.board.advanceReadSeq(COORDINATOR, highest);
-    } else if (highest > 0) {
-      const seen = new Set(unread.map((post) => post.seq));
-      bound.board.advanceReadUntilMention(COORDINATOR, highest, seen);
-      bound.board.markDelivered(COORDINATOR, seen);
-    }
-    const wake = formatWake(unread, omitted, (kept) =>
-      bound.board.expandForDelivery(COORDINATOR, kept),
-    );
     bufferParked = true;
-    pi.sendMessage(
-      {
-        customType: "swarm_wake",
-        content: wake.content,
-        display: true,
-        details: { posts: wake.posts },
-      },
-      { triggerTurn: true, deliverAs: "followUp" },
-    );
+    sendCoordinatorWake(bound, readSeq, unread, omitted);
   });
 
   pi.on("model_select", async (event, ctx) => {

@@ -468,6 +468,28 @@ test("a working monitor's own turn does not reset the idle count forever", async
   assert.equal(harness.woken.length, 0);
 });
 
+test("a monitor alternating waiting and working across ticks still goes idle-dormant (F87)", async () => {
+  const harness = createHarness([
+    coordinator(),
+    member("monitor", { state: "waiting" }),
+    member("w1", { state: "waiting" }),
+  ]);
+  harness.watchdog.start();
+
+  for (let i = 0; i < 4; i += 1) {
+    const result = await harness.watchdog.runTick();
+    assert.equal(result.outcome, "ticked");
+    harness.set("monitor", { state: i % 2 === 0 ? "working" : "waiting" });
+  }
+  assert.deepEqual(await harness.watchdog.runTick(), {
+    outcome: "dormant",
+    reason: "idle",
+    woken: [],
+  });
+  assert.equal(harness.watchdog.state(), "dormant");
+  assert.equal(harness.watchdog.dormantReason(), "idle");
+});
+
 test("waking monitors aborts remaining monitors if the watchdog becomes dormant mid-loop", async () => {
   let resolveFirstWake: (taken: boolean) => void = () => undefined;
   const firstWake = new Promise<boolean>((resolve) => {

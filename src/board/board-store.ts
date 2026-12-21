@@ -570,7 +570,12 @@ export class BoardStore {
     const members = this.#lazyMembers();
     for (let index = this.#firstIndexAfter(cursor); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
-      if (post.seq > highest || (!seen.has(post.seq) && this.#addresses(member, post, members)))
+      if (
+        post.seq > highest ||
+        (!seen.has(post.seq) &&
+          !this.isDelivered(member, post.seq) &&
+          this.#addresses(member, post, members))
+      )
         break;
       cursor = post.seq;
     }

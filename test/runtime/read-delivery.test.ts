@@ -113,3 +113,58 @@ test("a capped swarm_wait advances the cursor and a later wait parks instead of 
   assert.equal(second.status, "parked");
   assert.equal(delivery.board.counters("w1").readSeq, 30);
 });
+
+test("out-of-order reads advance readSeq past already-delivered mentions so reload never replays them (F88)", async (t) => {
+  const posts: BoardPost[] = [
+    mentionPost(1, "post 1", []),
+    mentionPost(2, "@w1 first", ["w1"]),
+    mentionPost(3, "post 3", []),
+    mentionPost(4, "@w1 second", ["w1"]),
+    mentionPost(5, "post 5", []),
+  ];
+  const swarmDir = await mkdtemp(path.join(tmpdir(), "pi-swarm-f88-"));
+  await writeFile(
+    path.join(swarmDir, "board.jsonl"),
+    `${posts.map((post) => JSON.stringify(post)).join("\n")}\n`,
+  );
+  const members: BoardMember[] = [
+    {
+      name: "coordinator",
+      state: "waiting",
+      model: null,
+      workspace: { mode: "inherit", path: "/tmp" },
+      spawner: null,
+      depth: 0,
+    },
+    {
+      name: "w1",
+      state: "working",
+      model: "faux/faux-1",
+      workspace: { mode: "inherit", path: "/tmp" },
+      spawner: "coordinator",
+      depth: 1,
+    },
+  ];
+  const board = await BoardStore.open({ swarmDir, members: () => members });
+  t.after(async () => {
+    await board.close();
+    await rm(swarmDir, { recursive: true, force: true });
+  });
+
+  board.readPosts({ member: "w1", seqs: [4] });
+  assert.equal(board.counters("w1").readSeq, 1);
+  board.readPosts({ member: "w1", seqs: [2] });
+  assert.equal(board.counters("w1").readSeq, 2);
+  board.readPosts({ member: "w1", seqs: [5] });
+  assert.equal(board.counters("w1").readSeq, 5);
+  assert.equal(board.isDelivered("w1", 4), false);
+
+  const persistedReadSeq = board.counters("w1").readSeq;
+  await board.close();
+
+  const reopened = await BoardStore.open({ swarmDir, members: () => members });
+  t.after(() => reopened.close());
+  reopened.advanceReadSeq("w1", persistedReadSeq);
+  const wait = reopened.wait({ member: "w1", since: persistedReadSeq, mentionsOnly: true });
+  assert.equal(wait.status, "parked");
+});
