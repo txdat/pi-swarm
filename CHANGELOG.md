@@ -8,6 +8,18 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.4.4] - 2026-12-21
+
+### Fixed
+
+- **Audit pass 8 hardening:** board warnings, note stubs, echoed inputs, model suggestions, revival warnings, and kill output are bounded, so oversized names or lists cannot flood a result.
+- **Spawn, revival, and model-switch races:** kill-safe checks now cover every spawn, revival, and switch await; a killed row stays immutable; a stopped worker's model switch waits for an in-flight revival; and a rejected thinking level restores the previous live model. A rejected brief keeps its unbriefed marker, a failed revival keeps an anything-mode park, and a reused name keeps its new `spawnSeq`.
+- **Board waits:** `swarm_wait` with a `since` past the cursor delivers skipped unread mentions exactly once without duplication.
+- **Shutdown and quit cleanup:** overlapping session starts and shutdowns close the stale session; a spawn outliving quit's deadline no longer recreates the swarm directory; board and roster writes are fenced after close; and an unacknowledged coordinator wake is rewound so reload redelivers it.
+- **Workspaces and helpers:** killing a member or partially quitting reconciles helpers that inherit its workspace, and helpers reuse the spawner's share/branch resource-loader cache root.
+- **Watchdog and monitors:** the watchdog timer is keyed to monitors and monitor turns no longer count as idle activity.
+- **Authorization and batch adds:** killed, stopped, and unknown callers can no longer post, read, or wait, including an in-flight post whose commit races a kill; oversized `n` and `tasks` are rejected before name allocation; and a failed middle batch slot preserves the input brief order.
+
 ## [0.4.3] - 2026-12-20
 
 ### Fixed
