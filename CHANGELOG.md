@@ -8,6 +8,17 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.4.6] - 2026-12-21
+
+### Fixed
+
+- **Idle swarms with slow monitor ticks still go dormant:** `StallWatchdog` excludes monitor states from its idle signature (matching its `working` check), so a monitor whose tick runs across a tick boundary no longer resets the idle counter forever.
+- **Out-of-order board reads advance past already-delivered mentions:** `BoardStore.advanceReadUntilMention` skips posts already recorded in `#delivered`, advancing `readSeq` and pruning delivered entries so a session reload never replays mentions the member already read.
+
+### Changed
+
+- **Coordinator wake dispatch is one path:** `flushCoordinatorWake` and `agent_settled` share one `sendCoordinatorWake` helper for cursor advancement, note expansion, and wake dispatch.
+
 ## [0.4.5] - 2026-12-21
 
 ### Fixed
