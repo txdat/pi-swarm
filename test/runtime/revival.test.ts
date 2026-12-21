@@ -281,6 +281,80 @@ test("a worker whose brief was rejected revives with a fresh session and gets th
   assert.match(prompts[1] ?? "", /@w1 try again/);
 });
 
+test("an unbriefed worker whose mention turn wrote a session file still gets its brief on revival (F84)", async (t) => {
+  const opened: Awaited<ReturnType<typeof createAgentSession>>["session"][] = [];
+  let rejected = false;
+  const harness = await createSpawnHarness({
+    createSession: async ({ options }) => {
+      const result = await createAgentSession(options);
+      opened.push(result.session);
+      if (opened.length === 1) {
+        const original = result.session.prompt.bind(result.session);
+        result.session.prompt = (text, promptOptions) => {
+          if (!rejected) {
+            rejected = true;
+            return Promise.reject(new Error("rejected"));
+          }
+          return original(text, promptOptions);
+        };
+      }
+      return result;
+    },
+  });
+  t.after(harness.cleanup);
+  await addWorker(harness, { name: "w1", brief: "SECRET-BRIEF" });
+  await waitFor(
+    () => readBoardFile(harness.swarmDir),
+    (posts) => posts.some((post) => post.text.includes("undelivered: #1")),
+    "the failed brief notice",
+  );
+  harness.respond([
+    fauxAssistantMessage("answer to mention"),
+    fauxAssistantMessage("revived brief reply"),
+    fauxAssistantMessage("wake reply"),
+  ]);
+  await harness.runtime.post("coordinator", "@w1 do the mention thing");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  await waitFor(
+    () => harness.board.isParked("w1"),
+    (value) => value,
+    "the auto park",
+  );
+  const sessionFile = harness.roster.get("w1")?.sessionFile ?? "";
+  assert.equal(
+    await stat(sessionFile).then(
+      () => true,
+      () => false,
+    ),
+    true,
+  );
+  assert.equal(harness.roster.get("w1")?.unbriefedSeq, 1);
+
+  await reload(harness, ["w1"]);
+  await harness.runtime.post("coordinator", "@w1 wake again");
+  await waitFor(
+    () => opened.length,
+    (count) => count >= 2,
+    "the revived session",
+  );
+  const revived = opened[1];
+  assert.ok(revived !== undefined);
+  const texts = await waitFor(
+    () => transcriptText(revived, "user"),
+    (entries) =>
+      entries.some((entry) => entry.includes('You are "w1"')) &&
+      entries.some((entry) => entry.includes("@w1 wake again")),
+    "the brief and wake after revival",
+  );
+  assert.ok(texts.some((entry) => entry.includes("@w1 do the mention thing")));
+  assert.ok(texts.some((entry) => entry.includes("SECRET-BRIEF")));
+  await waitFor(
+    () => harness.roster.get("w1")?.unbriefedSeq,
+    (value) => value === undefined,
+    "the unbriefed marker cleared",
+  );
+});
+
 test("a revival handing over the brief counts once against the worker cap", async (t) => {
   let opened = 0;
   let sending = false;

@@ -159,6 +159,7 @@ export const MAX_READ_POSTS = 100;
 export const MAX_WARNING_LINES = 8;
 export const MAX_WARNING_CHARS = 300;
 const MAX_STUB_MENTIONS = 8;
+const MAX_STORED_UNRESOLVED_MENTIONS = MAX_STUB_MENTIONS;
 const TRUNCATED_MARKER = "...[truncated]";
 const DEFAULT_SINCE_LIMIT = 50;
 const DEFAULT_TAIL_LIMIT = 20;
@@ -224,6 +225,26 @@ function addressedNames(text: string): string[] {
 export function matchesMentionToken(token: string, memberName: string): boolean {
   return memberName === token || matchesNumberedGroup(token, memberName);
 }
+
+/**
+ * Mentions kept on the stored post: every token that can wake a live member, plus a bounded tail
+ * of the rest. Warnings are computed from the full list; unknown tokens cannot route later.
+ */
+const storedMentions = (mentions: readonly string[], members: readonly BoardMember[]): string[] => {
+  const routable: string[] = [];
+  const extra: string[] = [];
+  for (const token of mentions) {
+    if (
+      token === "all" ||
+      members.some((member) => member.state !== "killed" && matchesMentionToken(token, member.name))
+    ) {
+      routable.push(token);
+    } else if (extra.length < MAX_STORED_UNRESOLVED_MENTIONS) {
+      extra.push(token);
+    }
+  }
+  return [...routable, ...extra];
+};
 
 interface ParkSubscription {
   since: number;
@@ -373,6 +394,8 @@ export class BoardStore {
   #pendingWrites: PendingPost[] = [];
   #flushScheduled = false;
   #readSeq = new Map<string, number>();
+  /** Delivered seqs above the cursor while an older mention keeps the cursor behind them. */
+  #delivered = new Map<string, Set<number>>();
   #lastPostSeq = new Map<string, number>();
   #lastPostTs = new Map<string, string>();
   #waits = new Map<string, ParkSubscription>();
@@ -418,7 +441,11 @@ export class BoardStore {
     });
   }
 
-  readPosts(input: ReadBoardInput): {
+  readPosts(
+    input: ReadBoardInput,
+    /** `false` when the caller expands notes before marking the returned seqs delivered. */
+    markReturned = true,
+  ): {
     kind: "posts";
     head: number;
     cursor: number | null;
@@ -467,6 +494,11 @@ export class BoardStore {
     const highest = posts.at(-1)?.seq;
     if (highest !== undefined) {
       this.advanceReadUntilMention(input.member, highest, new Set(posts.map((post) => post.seq)));
+      if (markReturned)
+        this.markDelivered(
+          input.member,
+          posts.map((post) => post.seq),
+        );
     }
     return {
       kind: "posts",
@@ -479,7 +511,9 @@ export class BoardStore {
 
   /** What an anything-mode park at `since` would deliver, without parking or marking it read. */
   fromOthers(member: string, since: number): BoardPost[] {
-    return this.#posts.slice(this.#firstIndexAfter(since)).filter((post) => post.member !== member);
+    return this.#posts
+      .slice(this.#firstIndexAfter(since))
+      .filter((post) => post.member !== member && !this.isDelivered(member, post.seq));
   }
 
   /** One post by seq, without marking it read for anyone. */
@@ -544,7 +578,34 @@ export class BoardStore {
   }
 
   advanceReadSeq(member: string, seq: number): void {
-    this.#readSeq.set(member, Math.max(this.#readSeq.get(member) ?? 0, seq));
+    const next = Math.max(this.#readSeq.get(member) ?? 0, seq);
+    this.#readSeq.set(member, next);
+    this.#pruneDelivered(member, next);
+  }
+
+  /** Whether `seq` was already delivered to `member` beyond its read cursor. */
+  isDelivered(member: string, seq: number): boolean {
+    return this.#delivered.get(member)?.has(seq) ?? false;
+  }
+
+  /** Marks posts returned to `member` as delivered so no later read or wake repeats them. */
+  markDelivered(member: string, seqs: Iterable<number>): void {
+    const cursor = this.#readSeq.get(member) ?? 0;
+    const after = [...seqs].filter((seq) => seq > cursor);
+    if (after.length === 0) return;
+    let delivered = this.#delivered.get(member);
+    if (delivered === undefined) {
+      delivered = new Set();
+      this.#delivered.set(member, delivered);
+    }
+    for (const seq of after) delivered.add(seq);
+  }
+
+  #pruneDelivered(member: string, cursor: number): void {
+    const delivered = this.#delivered.get(member);
+    if (delivered === undefined) return;
+    for (const seq of delivered) if (seq <= cursor) delivered.delete(seq);
+    if (delivered.size === 0) this.#delivered.delete(member);
   }
 
   /** Rewinds an unacknowledged coordinator wake before shutdown so reload replays it. */
@@ -593,6 +654,7 @@ export class BoardStore {
     const scanFrom = input.scanFromCursor ? readSeq : since;
     for (let index = this.#firstIndexAfter(scanFrom); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
+      if (this.isDelivered(input.member, post.seq)) continue;
       if (!this.#wakes(input.member, mentionsOnly, post, members)) continue;
       unread.push(post);
     }
@@ -608,6 +670,9 @@ export class BoardStore {
       return { status: "unread", head, posts: unread };
     }
 
+    // A tool wait scanned to the head and found nothing deliverable: every crossed post is either
+    // non-waking or already delivered, so the cursor belongs at the head (the scan is amortized).
+    if (input.scanFromCursor) this.advanceReadSeq(input.member, head);
     this.park(input.member, since, mentionsOnly);
     return {
       status: "parked",
@@ -628,6 +693,7 @@ export class BoardStore {
     const members = this.#lazyMembers();
     for (let index = this.#firstIndexAfter(clamped); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
+      if (this.isDelivered(member, post.seq)) continue;
       if (!this.#wakes(member, mentionsOnly, post, members)) continue;
       unread.push(post);
     }
@@ -651,25 +717,15 @@ export class BoardStore {
   }
 
   async close(): Promise<void> {
-    if (this.#closed) {
-      const closing = this.#queue.then(() => this.#closeAppendHandle());
-      this.#queue = closing.then(
-        () => undefined,
-        () => undefined,
-      );
-      await closing;
-      return;
+    if (!this.#closed) {
+      this.#closed = true;
+      this.#waits.clear();
     }
-    this.#waits.clear();
+    // Posts already accepted before close still flush; later calls see #closed immediately.
     const closing = this.#queue.then(() => this.#closeAppendHandle());
-    // Posts already accepted before close completes still flush; later calls see #closed.
     this.#queue = closing.then(
-      () => {
-        this.#closed = true;
-      },
-      () => {
-        this.#closed = true;
-      },
+      () => undefined,
+      () => undefined,
     );
     await closing;
   }
@@ -826,16 +882,18 @@ export class BoardStore {
     }
     if (batch.length === 0) return;
 
-    let seq = this.#nextSeq;
+    const seq = this.#nextSeq;
+    let nextSeq = seq;
     const ts = new Date().toISOString();
+    const members = this.members();
     const notes: { file: string; text: string }[] = [];
     const posts: BoardPost[] = batch.map((entry) => {
       const post: BoardPost = {
-        seq: seq++,
+        seq: nextSeq++,
         ts,
         member: entry.member,
         text: entry.text,
-        mentions: entry.mentions,
+        mentions: storedMentions(entry.mentions, members),
       };
       if (entry.offload) {
         const file = path.join(this.notesDir, `${post.seq}.md`);
@@ -858,15 +916,14 @@ export class BoardStore {
       return;
     }
 
-    this.#nextSeq = seq;
+    this.#nextSeq = nextSeq;
     for (const post of posts) {
       this.#posts.push(post);
       this.#lastPostSeq.set(post.member, post.seq);
       this.#lastPostTs.set(post.member, post.ts);
     }
 
-    const members = this.members();
-    const warnings = posts.map((post) => this.#unresolvedMentions(post.mentions, members));
+    const warnings = batch.map((entry) => this.#unresolvedMentions(entry.mentions, members));
     this.#dispatch(posts, members, warnings);
     for (let index = 0; index < batch.length; index += 1) {
       warnings[index] = capWarnings(warnings[index]);
@@ -876,7 +933,11 @@ export class BoardStore {
       } catch {
         // Committed posts cannot fail because of UI or watchdog listeners.
       }
-      batch[index].resolve({ seq: post.seq, mentions: post.mentions, warnings: warnings[index] });
+      batch[index].resolve({
+        seq: post.seq,
+        mentions: batch[index].mentions,
+        warnings: warnings[index],
+      });
     }
   }
 

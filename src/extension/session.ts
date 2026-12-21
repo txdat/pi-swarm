@@ -519,12 +519,18 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     read(caller: string, input) {
       activeActor(caller);
       const { readSeq } = deps.board.counters(caller);
-      const result = deps.board.readPosts({ ...input, member: caller });
+      const result = deps.board.readPosts({ ...input, member: caller }, false);
       if (result.kind !== "posts") return result;
       // Only posts the caller has not read yet: a re-read must not deliver a note's text again.
-      const unread = result.posts.filter((post) => post.seq > readSeq);
+      const unread = result.posts.filter(
+        (post) => post.seq > readSeq && !deps.board.isDelivered(caller, post.seq),
+      );
       const expanded = new Map(
         deps.board.expandForDelivery(caller, unread).map((post) => [post.seq, post]),
+      );
+      deps.board.markDelivered(
+        caller,
+        result.posts.map((post) => post.seq),
       );
       return { ...result, posts: result.posts.map((post) => expanded.get(post.seq) ?? post) };
     },
@@ -539,14 +545,15 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       });
       if (result.status === "unread") {
         const lastSeq = result.posts.at(-1)?.seq ?? 0;
-        // Every waking post at or before lastSeq is in this delivery (or was already read);
-        // posts that do not wake this member may be crossed without losing a mention.
-        if (lastSeq > 0) {
-          deps.board.advanceReadUntilMention(
-            caller,
-            lastSeq,
-            new Set(result.posts.map((post) => post.seq)),
-          );
+        const seen = new Set(result.posts.map((post) => post.seq));
+        deps.board.markDelivered(caller, seen);
+        if (result.omitted !== undefined && result.omitted > 0) {
+          // The cap's omission hint documents the older skipped posts: read_board can page them.
+          deps.board.advanceReadSeq(caller, result.head);
+        } else if (lastSeq > 0) {
+          // Every waking post at or before lastSeq is in this delivery (or was already read);
+          // posts that do not wake this member may be crossed without losing a mention.
+          deps.board.advanceReadUntilMention(caller, lastSeq, seen);
         }
       } else if (result.since > 0) {
         // A `since` past the cursor skips posts unread; a skipped mention must stay deliverable.

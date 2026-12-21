@@ -43,7 +43,7 @@ A member's state has four owner domains across three modules. Defects cluster wh
 - **Durable roster** (`roster.json` in `src/runtime/roster.ts`): `status`, `model`, `sessionFile`, `workspaceRecord`, `spawnSeq`, `unbriefedSeq`, and shutdown-persisted `parkedOn`, `parkedMode`, `readSeq`.
 - **Roster live state** (`src/runtime/roster.ts`): in-memory `spawning | working | waiting`.
 - **Runtime lifecycle and live sessions** (`src/runtime/worker-runtime.ts`): `#live`, `#reserved`, `#starting`, `#spawning`, `#revivals`, and per-session flags such as `spawnChecks`; a queue or generation gate that replaces them takes over these owners in the same change.
-- **Board state** (`src/board/board-store.ts`): park point (`#waits`) and read cursors (`#readSeq`), plus last-post status (`#lastPostSeq`, `#lastPostTs`).
+- **Board state** (`src/board/board-store.ts`): park point (`#waits`), read cursors (`#readSeq`), delivered seqs above a held cursor (`#delivered`), and last-post status (`#lastPostSeq`, `#lastPostTs`).
 
 ## Invariant Groups (a pass covers all of them, one at a time)
 

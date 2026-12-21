@@ -47,6 +47,8 @@ export interface AddMemberInput {
   name: string;
   spawner: string;
   model?: string | null;
+  /** A workspace known before any session opens (inherit), persisted atomically with the add. */
+  workspaceRecord?: WorkspaceRecord;
   /** The board head now; recorded as this member's spawn epoch on every add. */
   spawnSeq?: number;
 }
@@ -263,7 +265,8 @@ export class RosterStore {
           spawner: spawner.name,
           depth: spawner.depth + 1,
           sessionFile: null,
-          workspaceRecord: null,
+          workspaceRecord:
+            input.workspaceRecord === undefined ? null : { ...input.workspaceRecord },
           parkedOn: null,
           parkedMode: null,
           ...(input.spawnSeq !== undefined ? { spawnSeq: input.spawnSeq } : {}),
@@ -487,6 +490,17 @@ export class RosterStore {
   /** Stops every later durable write; late runtime/spawn handlers cannot recreate the swarm dir. */
   close(): void {
     this.#closed = true;
+  }
+
+  /** Resolves after every roster write queued so far has settled (failures included). */
+  async flush(): Promise<void> {
+    let queue = this.#queue;
+    for (;;) {
+      await queue;
+      await Promise.resolve();
+      if (this.#queue === queue) return;
+      queue = this.#queue;
+    }
   }
 
   #commit<T>(change: (draft: Draft) => T, afterApply?: (result: T) => void): Promise<T> {
