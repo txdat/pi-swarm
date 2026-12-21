@@ -377,35 +377,24 @@ const failureNotice = (harness: SpawnHarness) =>
     "the failure notice",
   );
 
-test("a turn that settles while the marker is being cleared still parks", async (t) => {
+test("a rejected brief keeps its unbriefed marker while a later mention turn settles", async (t) => {
   const harness = await rejectingBrief();
   t.after(harness.cleanup);
-  const marker = holdMarkerWrites(harness, (value) => value === null);
   await addWorker(harness, { name: "w1", brief: "work" });
   await failureNotice(harness);
 
-  try {
-    harness.respond([fauxAssistantMessage("done")]);
-    await harness.runtime.post("coordinator", "@w1 go");
-    await waitFor(
-      () => marker.held.length,
-      (count) => count === 1,
-      "the clearing write",
-    );
-    await awaitRow(harness, "w1", (member) => member.state === "waiting");
-    await waitFor(
-      () => harness.board.isParked("w1"),
-      (parked) => parked,
-      "the auto-park",
-    );
-  } finally {
-    marker.release();
-  }
-  await marker.drained();
-  assert.equal(harness.roster.get("w1")?.unbriefedSeq, undefined);
+  harness.respond([fauxAssistantMessage("done")]);
+  await harness.runtime.post("coordinator", "@w1 go");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  await waitFor(
+    () => harness.board.isParked("w1"),
+    (parked) => parked,
+    "the auto-park",
+  );
+  assert.equal(harness.roster.get("w1")?.unbriefedSeq, 1);
 });
 
-test("a mention accepted before the marker is written still clears it", async (t) => {
+test("a mention accepted before the unbriefed marker is written does not clear it", async (t) => {
   const harness = await rejectingBrief();
   t.after(harness.cleanup);
   const marker = holdMarkerWrites(harness, (value) => value !== null);
@@ -426,7 +415,7 @@ test("a mention accepted before the marker is written still clears it", async (t
   }
   await added;
   await marker.drained();
-  assert.equal(harness.roster.get("w1")?.unbriefedSeq, undefined);
+  assert.equal(harness.roster.get("w1")?.unbriefedSeq, 1);
 });
 
 test("a kill during a revival removes the workspace only after the reopen settles (F39)", async (t) => {

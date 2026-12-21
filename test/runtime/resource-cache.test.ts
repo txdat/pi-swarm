@@ -632,3 +632,34 @@ test("spawns that load no extensions scan the disk once across share worktrees (
   assert.deepEqual(loader.getExtensions().extensions, []);
   assert.equal(loader.getAppendSystemPrompt().at(-1), workerSystemPrompt());
 });
+
+test("an inherit helper of a share worker reuses the worker's resource discovery cache (F76)", async (t) => {
+  const reload = DefaultResourceLoader.prototype.reload;
+  let reloads = 0;
+  DefaultResourceLoader.prototype.reload = async function (this: DefaultResourceLoader, options) {
+    reloads += 1;
+    return reload.call(this, options);
+  };
+  t.after(() => {
+    DefaultResourceLoader.prototype.reload = reload;
+  });
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("lead"), fauxAssistantMessage("helper")]);
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "lead",
+    model: MODEL,
+    workspace: "share",
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await harness.actions.add("w1", {
+    name: "h1",
+    brief: "help",
+    model: MODEL,
+    workspace: "inherit",
+  });
+  await harness.sessions.get("h1")?.waitForIdle();
+  assert.equal(reloads, 1);
+});

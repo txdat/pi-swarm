@@ -94,6 +94,7 @@ export class StallWatchdog {
   start(): void {
     if (this.#disposed || this.#state === "active") return;
     if (this.#state === "dormant" && this.#reason === "done") return;
+    if (!this.#hasMonitor(this.#members())) return;
     this.#activate();
   }
 
@@ -127,9 +128,14 @@ export class StallWatchdog {
   async runTick(): Promise<TickResult> {
     if (this.#disposed || this.#state !== "active") return { outcome: "skipped", woken: [] };
     const members = this.#members();
+    if (!this.#hasMonitor(members)) return this.#dormant("no-members");
     if (!this.#hasLiveWorker(members)) return this.#dormant("no-members");
 
-    const working = members.some((member) => member.state === "working");
+    // A monitor's own turn is the watch itself, not swarm work: it must not reset the idle count
+    // forever. Other live workers, the coordinator, and monitors as states still shape the signature.
+    const working = members.some(
+      (member) => member.state === "working" && !isMonitorName(member.name),
+    );
     const signature = this.#signatureOf(members);
     if (working) this.#idleTicks = 0;
     else if (signature === this.#signature) this.#idleTicks += 1;
@@ -138,6 +144,10 @@ export class StallWatchdog {
     if (!working && this.#idleTicks >= WATCHDOG_IDLE_TICKS) return this.#dormant("idle");
 
     return { outcome: "ticked", woken: await this.#wakeMonitors(TICK_PROMPT) };
+  }
+
+  #hasMonitor(members: readonly RosterMember[]): boolean {
+    return members.some((member) => isMonitorName(member.name) && member.state !== "killed");
   }
 
   #hasLiveWorker(members: readonly RosterMember[]): boolean {
@@ -174,6 +184,7 @@ export class StallWatchdog {
   }
 
   #activate(): void {
+    if (this.#disposed || !this.#hasMonitor(this.#members())) return;
     this.#state = "active";
     this.#reason = null;
     this.#idleTicks = 0;

@@ -102,7 +102,7 @@ test("a parked worker's wake carries every mention of one committed batch", asyn
   assert.match(prompts[1]?.text ?? "", /@w1 first\n.*@w1 second/);
 });
 
-test("swarm_wait with a since past the cursor never marks a skipped mention read (F30)", async (t) => {
+test("a since past the cursor delivers a skipped unread mention once, never losing or duplicating it", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
   await settledWorker(harness);
@@ -119,13 +119,15 @@ test("swarm_wait with a since past the cursor never marks a skipped mention read
   const skipped = harness.actions.wait("coordinator", long.seq + 1, true);
   assert.equal(skipped.status, "unread");
   assert.deepEqual(skipped.status === "unread" ? skipped.posts.map((post) => post.seq) : [], [
+    long.seq,
     third.seq,
   ]);
-  assert.equal(harness.board.counters("coordinator").readSeq, start);
+  assert.ok(harness.board.counters("coordinator").readSeq > start);
+  assert.equal(harness.board.counters("coordinator").readSeq, third.seq);
 
   const next = harness.actions.wait("coordinator", undefined, true);
-  assert.equal(next.status, "unread");
-  assert.ok(next.status === "unread" && next.posts.some((post) => post.seq === long.seq));
+  assert.equal(next.status, "parked");
+  assert.equal(next.since, third.seq);
 });
 
 test("swarm_wait with a since past the cursor over a clean gap still marks the delivery read", async (t) => {

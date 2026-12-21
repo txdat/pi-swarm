@@ -243,8 +243,12 @@ export const createSwarmExtension = (
 ): SwarmExtensionHandle => {
   let session: SwarmSession | undefined;
   let closed = false;
-  /** A shutdown that landed while `session_start` was still opening the swarm: how to close it. */
-  let closedDuringOpen: { discard: boolean } | undefined;
+  let lifecycleSeq = 0;
+  interface PendingStart {
+    token: number;
+    close?: { discard: boolean };
+  }
+  const pendingStarts = new Set<PendingStart>();
   let active = false;
   let wakeBuffer: BoardPost[] = [];
   let pendingOmitted = 0;
@@ -255,6 +259,10 @@ export const createSwarmExtension = (
   let bufferParked = false;
   /** The coordinator's current turns were started by an anything-mode park. */
   let watching = false;
+  /** A wake message was sent but `agent_start` has not yet acknowledged its turn. */
+  let wakeTurnSent = false;
+  let pendingCoordinatorReadSeq = 0;
+  let pendingCoordinatorPreRead = 0;
   const wakeDebounceMs = options.coordinatorWakeMs ?? COORDINATOR_WAKE_DEBOUNCE_MS;
 
   const notifyTui = (
@@ -287,6 +295,9 @@ export const createSwarmExtension = (
     pendingOpenOmitted = 0;
     pendingOpenMentionsOnly = true;
     watching = false;
+    wakeTurnSent = false;
+    pendingCoordinatorReadSeq = 0;
+    pendingCoordinatorPreRead = 0;
   };
 
   const flushCoordinatorWake = (): void => {
@@ -303,6 +314,9 @@ export const createSwarmExtension = (
     pendingOmitted = 0;
     if (posts.length === 0) return;
     const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
+    if (!wakeTurnSent) pendingCoordinatorPreRead = readSeq;
+    pendingCoordinatorReadSeq = Math.max(pendingCoordinatorReadSeq, highest);
+    wakeTurnSent = true;
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
     const wake = formatWake(posts, omitted, (kept) =>
       bound.board.expandForDelivery(COORDINATOR, kept),
@@ -494,12 +508,19 @@ export const createSwarmExtension = (
       bufferParked = false;
       bound.board.unregisterWait(COORDINATOR);
     }
+    wakeTurnSent = false;
+    pendingCoordinatorReadSeq = 0;
+    pendingCoordinatorPreRead = 0;
     bound.setCoordinatorState("working");
   });
 
   pi.on("agent_settled", () => {
     const bound = session;
     if (bound === undefined) return;
+    // Any wake sent before this settle has been handled by a real turn.
+    wakeTurnSent = false;
+    pendingCoordinatorReadSeq = 0;
+    pendingCoordinatorPreRead = 0;
     bound.setCoordinatorState("waiting");
     if (!active) {
       clearWakeTimer();
@@ -523,6 +544,9 @@ export const createSwarmExtension = (
     watching = watching && unread.length > 0;
     if (unread.length === 0) return;
     const highest = unread.reduce((max, post) => Math.max(max, post.seq), 0);
+    if (!wakeTurnSent) pendingCoordinatorPreRead = readSeq;
+    pendingCoordinatorReadSeq = Math.max(pendingCoordinatorReadSeq, highest);
+    wakeTurnSent = true;
     if (highest > 0) bound.board.advanceReadSeq(COORDINATOR, highest);
     const wake = formatWake(unread, omitted, (kept) =>
       bound.board.expandForDelivery(COORDINATOR, kept),
@@ -546,10 +570,16 @@ export const createSwarmExtension = (
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    const pendingStart: PendingStart = { token: ++lifecycleSeq };
+    pendingStarts.add(pendingStart);
     closed = false;
-    closedDuringOpen = undefined;
     active = false;
     clearWakeTimer();
+    const previous = session;
+    if (previous !== undefined) {
+      session = undefined;
+      await previous.close({ discard: false }).catch(() => undefined);
+    }
     let opened: SwarmSession | undefined;
     try {
       const agentDir = options.agentDir ?? getAgentDir();
@@ -620,19 +650,18 @@ export const createSwarmExtension = (
         },
       });
       opened = bound;
-      if (closed) {
-        // The host shut this session down while it was opening: release it the way that shutdown
-        // asked, instead of binding a swarm nothing will close.
-        // Set by `session_shutdown` during the await above, which narrowing cannot see.
-        const during = closedDuringOpen as { discard: boolean } | undefined;
-        const discard = during?.discard ?? false;
+      if (pendingStart.close !== undefined || pendingStart.token !== lifecycleSeq) {
+        // A shutdown or a newer start superseded this open: release it instead of binding it.
+        const discard = pendingStart.close?.discard ?? false;
         opened = undefined;
         await bound.close({ discard });
         return;
       }
       session = bound;
+      opened = undefined;
       register(bound);
       await syncCoordinatorModel(ctx, bound, modelRef(ctx.model));
+      if (pendingStart.close !== undefined || pendingStart.token !== lifecycleSeq) return;
       setActive(ctx, bound.active);
       if (pendingOpenWakes.length > 0) {
         const omitted = pendingOpenOmitted;
@@ -646,29 +675,50 @@ export const createSwarmExtension = (
         );
       }
     } catch (error) {
-      clearWakeTimer();
-      session = undefined;
-      active = false;
+      const current = pendingStart.token === lifecycleSeq;
+      if (current) {
+        clearWakeTimer();
+        const bound = session;
+        session = undefined;
+        active = false;
+        await bound?.close().catch(() => undefined);
+      }
       // A half-bound session still holds the swarm directory, which would refuse every later start.
       await opened?.close().catch(() => undefined);
-      notifyTui(ctx, `pi-swarm: the swarm could not be restored: ${detail(error)}`, "error");
+      if (current) {
+        notifyTui(ctx, `pi-swarm: the swarm could not be restored: ${detail(error)}`, "error");
+      }
+    } finally {
+      pendingStarts.delete(pendingStart);
     }
   });
 
   const close = async (ctx: ExtensionContext, discard: boolean): Promise<void> => {
-    if (closed) return;
+    if (closed && session === undefined && pendingStarts.size === 0) return;
     closed = true;
     active = false;
+    lifecycleSeq += 1;
+    for (const pending of pendingStarts) {
+      if (pending.close === undefined) pending.close = { discard };
+      else pending.close.discard ||= discard;
+    }
     const bound = session;
-    if (bound === undefined) closedDuringOpen = { discard };
     // Anything mode survives a reload: a buffered wake or a watching turn re-parks at the cursor,
     // so the restore replays what the coordinator has not been handed yet.
     const anything = watching || bound?.board.parkState(COORDINATOR)?.mentionsOnly === false;
+    const unacked = wakeTurnSent && pendingCoordinatorReadSeq > 0;
+    const preRead = pendingCoordinatorPreRead;
     clearWakeTimer();
     session = undefined;
     if (bound !== undefined) {
+      if (!discard && unacked) {
+        // The wake turn never started: rewind the cursor and park so reload delivers it again.
+        bound.board.rewindReadSeq(COORDINATOR, preRead);
+      }
       if (!discard && anything) {
         bound.board.park(COORDINATOR, bound.board.counters(COORDINATOR).readSeq, false);
+      } else if (!discard && unacked) {
+        bound.board.park(COORDINATOR, bound.board.counters(COORDINATOR).readSeq, true);
       }
       await bound.close({ discard });
     }

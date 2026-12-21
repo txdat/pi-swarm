@@ -119,7 +119,7 @@ const failureText = (message: TranscriptMessage): string | undefined => {
  * message components, one tool row per tool call with its result attached by call id. Components
  * are grouped per message so the 200-message cap drops the oldest message's components first.
  */
-class TranscriptBody {
+export class TranscriptBody {
   readonly #options: HistoryOptions;
   readonly #registry: ToolRegistry;
   readonly #markdown: ReturnType<typeof getMarkdownTheme>;
@@ -500,16 +500,6 @@ class TranscriptBody {
     this.#groups.push(group);
   }
 }
-
-/** Components for a message list, Spacers and kind labels included. */
-export const historyComponents = (
-  messages: readonly TranscriptMessage[],
-  options: HistoryOptions,
-): Component[] => {
-  const body = new TranscriptBody(options);
-  body.load({ messages: [...messages], streaming: undefined, pendingToolCalls: new Set() }, 0);
-  return body.components();
-};
 
 export interface TranscriptViewOptions {
   name: string;

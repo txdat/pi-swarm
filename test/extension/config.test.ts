@@ -27,6 +27,7 @@ test("a user file sets the settings the extension runs with", async (t) => {
   t.after(harness.cleanup);
   await writeRoster(harness.swarmDir, null, [
     coordinator({ model: harness.modelRef }),
+    member("monitor", { state: "waiting" }),
     member("w1", { state: "stopped" }),
   ]);
   await writeFile(

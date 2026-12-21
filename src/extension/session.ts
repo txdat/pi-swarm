@@ -3,7 +3,13 @@ import path from "node:path";
 import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore, detail } from "../board/board-store.ts";
 import { authorize, DEFAULT_MAX_DEPTH, type SwarmAction } from "../runtime/authorization.ts";
-import { expandNames, groupMembers, taskNames } from "../runtime/names.ts";
+import {
+  clipText,
+  expandNames,
+  groupMembers,
+  MAX_BATCH_WORKERS,
+  taskNames,
+} from "../runtime/names.ts";
 import { type RosterMember, RosterStore } from "../runtime/roster.ts";
 import {
   type AddFailedWorker,
@@ -223,7 +229,15 @@ export interface SwarmActionsDeps {
 export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
   const actor = (name: string): RosterMember => {
     const member = deps.roster.get(name);
-    if (member === undefined) throw new Error(`unknown member "${name}"`);
+    if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
+    return member;
+  };
+
+  const activeActor = (name: string): RosterMember => {
+    const member = actor(name);
+    if (member.status !== "active") {
+      throw new Error(`member "${clipText(name)}" is ${member.status} and cannot act`);
+    }
     return member;
   };
 
@@ -255,17 +269,18 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     }
     if (resolution.status === "ambiguous") {
       const refs = resolution.candidates.map((model) => `${model.provider}/${model.id}`).sort();
-      throw new Error(`ambiguous model "${ref}": matches ${refs.join(", ")}; pass a provider/id`);
+      const matches = listModels(refs, MAX_MODELS_SUGGESTED, ", ");
+      throw new Error(`ambiguous model "${clipText(ref)}": matches ${matches}; pass a provider/id`);
     }
     const known = models.map((model) => `${model.provider}/${model.id}`);
     throw new Error(
-      `unknown model "${ref}": choose one of ${listModels(known, MAX_MODELS_SUGGESTED, ", ")}; swarm({ action: "models" }) lists them`,
+      `unknown model "${clipText(ref)}": choose one of ${listModels(known, MAX_MODELS_SUGGESTED, ", ")}; swarm({ action: "models" }) lists them`,
     );
   };
 
   const resolveModel = (ref: string | null, caller: string): string => {
     if (ref === null) {
-      throw new Error(`"${caller}" has no model to spawn with: pass model`);
+      throw new Error(`"${clipText(caller)}" has no model to spawn with: pass model`);
     }
     return knownModel(ref).canonical;
   };
@@ -276,7 +291,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       source === COORDINATOR ? deps.coordinatorSessionFile?.() : deps.runtime.sessionFile(source);
     if (file === undefined || !(await exists(file))) {
       throw new Error(
-        `cannot fork from "${source}": it has no persisted session file, so there is no history to fork`,
+        `cannot fork from "${clipText(source)}": it has no persisted session file, so there is no history to fork`,
       );
     }
     return file;
@@ -286,10 +301,28 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     async add(caller: string, input: SwarmAddInput): Promise<SwarmAddResult> {
       const callerMember = actor(caller);
       if (input.brief.trim() === "") {
-        throw new Error(`swarm(add) for "${input.name}" needs a non-empty brief`);
+        throw new Error(`swarm(add) for "${clipText(input.name)}" needs a non-empty brief`);
       }
       if (input.n !== undefined && input.tasks !== undefined) {
-        throw new Error(`give either n or tasks for "${input.name}", not both`);
+        throw new Error(`give either n or tasks for "${clipText(input.name)}", not both`);
+      }
+      const count = input.tasks === undefined ? (input.n ?? 1) : input.tasks.length;
+      if (!Number.isInteger(count) || count < 1) {
+        throw new Error(
+          `worker count for "${clipText(input.name)}" must be a positive integer, got ${clipText(String(count))}`,
+        );
+      }
+      if (count > MAX_BATCH_WORKERS) {
+        throw new Error(
+          `worker count for "${clipText(input.name)}" is limited to ${MAX_BATCH_WORKERS}, got ${count}`,
+        );
+      }
+      const limit = deps.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+      const live = liveWorkerCount(deps.roster.members()) + (deps.runtime.reservedCount?.() ?? 0);
+      if (live + count > limit) {
+        throw new Error(
+          `cannot add ${count} worker${count === 1 ? "" : "s"}: ${live} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
+        );
       }
       const names =
         input.tasks === undefined
@@ -300,17 +333,27 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       }
       const model = resolveModel(input.model ?? callerMember.model, caller);
       const forkFrom = input.fork === undefined ? undefined : await forkSource(input.fork);
+      const callerNow = deps.roster.get(callerMember.name);
+      if (
+        callerMember.name !== COORDINATOR &&
+        (callerNow === undefined ||
+          callerNow.status !== "active" ||
+          callerNow.sessionFile !== callerMember.sessionFile ||
+          callerNow.workspaceRecord?.path !== callerMember.workspaceRecord?.path ||
+          callerNow.spawnSeq !== callerMember.spawnSeq)
+      ) {
+        throw new Error(`spawner "${clipText(caller)}" changed while adding`);
+      }
       const briefs =
         input.tasks === undefined
           ? names.map(() => input.brief)
           : input.tasks.map((task) => taskBrief(input.brief, task));
       const workspace = input.workspace ?? "inherit";
-
-      const limit = deps.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-      const live = liveWorkerCount(deps.roster.members()) + (deps.runtime.reservedCount?.() ?? 0);
-      if (live + names.length > limit) {
+      const liveAfterFork =
+        liveWorkerCount(deps.roster.members()) + (deps.runtime.reservedCount?.() ?? 0);
+      if (liveAfterFork + names.length > limit) {
         throw new Error(
-          `cannot add ${names.length} worker${names.length === 1 ? "" : "s"}: ${live} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
+          `cannot add ${names.length} worker${names.length === 1 ? "" : "s"}: ${liveAfterFork} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
         );
       }
 
@@ -332,8 +375,17 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         for (;;) {
           const index = next;
           if (index >= names.length || failedIndex >= 0) return;
-          // A caller killed mid-batch stops spawning; the rest is reported as skipped.
-          if (deps.roster.get(callerMember.name)?.status !== "active") return;
+          // A caller killed or replaced mid-batch stops spawning; the rest is reported as skipped.
+          const current = deps.roster.get(callerMember.name);
+          if (
+            current === undefined ||
+            current.status !== "active" ||
+            current.sessionFile !== callerMember.sessionFile ||
+            current.workspaceRecord?.path !== callerMember.workspaceRecord?.path ||
+            current.spawnSeq !== callerMember.spawnSeq
+          ) {
+            return;
+          }
           next += 1;
           try {
             slots[index] = await deps.runtime.spawn({
@@ -380,9 +432,9 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         (member) => member.status !== "killed",
       );
       if (liveGroup.length === 0) {
-        if (exact === undefined) throw new Error(`unknown member "${name}"`);
+        if (exact === undefined) throw new Error(`unknown member "${clipText(name)}"`);
         decide({ action: "kill", caller: callerMember, target: exact });
-        throw new Error(`member "${name}" is already killed`);
+        throw new Error(`member "${clipText(name)}" is already killed`);
       }
       const authorized = liveGroup.filter(
         (target) =>
@@ -412,13 +464,13 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       decide({ action: "model", caller: callerMember, target });
       const rawRef = input.model ?? callerMember.model;
       if (rawRef === null) {
-        throw new Error(`"${caller}" has no model to switch to: pass model`);
+        throw new Error(`"${clipText(caller)}" has no model to switch to: pass model`);
       }
       const { canonical: ref, bare } = knownModel(rawRef);
 
       if (target.name === COORDINATOR) {
         if (!(await deps.setCoordinatorModel(ref))) {
-          throw new Error(`"${ref}" has no configured credentials`);
+          throw new Error(`"${clipText(ref)}" has no configured credentials`);
         }
         // Pi owns the coordinator's thinking level and `model_select` records the bare model.
         const current = deps.roster.get(COORDINATOR);
@@ -460,10 +512,12 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     },
 
     post(caller: string, text: string) {
+      activeActor(caller);
       return deps.runtime.post(caller, text);
     },
 
     read(caller: string, input) {
+      activeActor(caller);
       const { readSeq } = deps.board.counters(caller);
       const result = deps.board.readPosts({ ...input, member: caller });
       if (result.kind !== "posts") return result;
@@ -476,20 +530,23 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     },
 
     wait(caller: string, since: number | undefined, mentionsOnly?: boolean) {
-      const before = deps.board.counters(caller).readSeq;
+      activeActor(caller);
       const result = deps.board.wait({
         member: caller,
         ...(since === undefined ? {} : { since }),
         ...(mentionsOnly === undefined ? {} : { mentionsOnly }),
+        scanFromCursor: true,
       });
       if (result.status === "unread") {
         const lastSeq = result.posts.at(-1)?.seq ?? 0;
-        // A `since` past the cursor skips posts unread: the cursor may only cross that gap up to
-        // the first skipped mention, which a later wait must still deliver.
-        const skippedTo = Math.min(since ?? before, deps.board.head());
-        if (skippedTo > before) deps.board.advanceReadUntilMention(caller, skippedTo);
-        if (lastSeq > 0 && deps.board.counters(caller).readSeq >= skippedTo) {
-          deps.board.advanceReadSeq(caller, lastSeq);
+        // Every waking post at or before lastSeq is in this delivery (or was already read);
+        // posts that do not wake this member may be crossed without losing a mention.
+        if (lastSeq > 0) {
+          deps.board.advanceReadUntilMention(
+            caller,
+            lastSeq,
+            new Set(result.posts.map((post) => post.seq)),
+          );
         }
       } else if (result.since > 0) {
         // A `since` past the cursor skips posts unread; a skipped mention must stay deliverable.
@@ -730,6 +787,7 @@ export class SwarmSession {
       await this.board.close();
       if (options.discard) await this.#discard();
     } finally {
+      this.roster.close();
       await this.#release();
     }
   }
@@ -741,7 +799,7 @@ export class SwarmSession {
     try {
       let pending = false;
       // Managed workspaces this quit leaves gone: if the directory must stay, their rows say so.
-      const gone: RosterMember[] = [];
+      const removedPaths: string[] = [];
       for (const member of this.roster.members()) {
         const record = member.workspaceRecord;
         if (record === null) continue;
@@ -750,14 +808,16 @@ export class SwarmSession {
             await stat(record.path);
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-              if (record.managed) gone.push(member);
+              if (record.managed) removedPaths.push(path.resolve(record.path));
               continue;
             }
           }
         }
         const cleaned = await this.workspace.cleanup(member.name, record);
         if (cleaned.status !== "cleanup_pending") {
-          if (record.managed && cleaned.status === "cleaned") gone.push(member);
+          if (record.managed && cleaned.status === "cleaned") {
+            removedPaths.push(path.resolve(record.path));
+          }
           continue;
         }
         pending = true;
@@ -771,9 +831,20 @@ export class SwarmSession {
         await rm(this.swarmDir, { recursive: true, force: true });
         return;
       }
-      // The kept directory reopens later: a member whose workspace is gone cannot be revived.
-      for (const member of gone) {
+      const insideRemoved = (candidate: string): boolean => {
+        const resolved = path.resolve(candidate);
+        return removedPaths.some((parent) => {
+          const relative = path.relative(parent, resolved);
+          return (
+            relative === "" || (!relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+          );
+        });
+      };
+      // The kept directory reopens later: a member whose workspace (or inherited parent path) is
+      // gone cannot be revived, so mark it killed rather than leaving it stopped on a dead cwd.
+      for (const member of this.roster.members()) {
         if (member.status === "killed" || member.workspaceRecord === null) continue;
+        if (!insideRemoved(member.workspaceRecord.path)) continue;
         await this.roster.update(member.name, {
           status: "killed",
           workspaceRecord: { ...member.workspaceRecord, cleanupPending: false },

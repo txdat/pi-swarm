@@ -568,19 +568,24 @@ test("group kill kills w-1..w-k and respects helper authorization", async (t) =>
   // w-2 cannot group-kill "w" because w-2 owns neither w-1 nor w-2.
   await assert.rejects(harness.actions.kill("w-2", "w"), /may not kill/);
 
-  // coordinator group-kills "w": both w-1 and w-2 are killed and worktrees cleaned.
+  // coordinator group-kills "w": both w-1 and w-2 are killed; w-2's worktree stays while its
+  // live inherit helper h-2 still uses it.
   const groupKill = await harness.actions.kill("coordinator", "w");
   assert.deepEqual(
     groupKill.killed.map((k) => k.name),
     ["w-1", "w-2"],
   );
-  assert.deepEqual(await worktrees(harness.repo), []);
+  const kept = await worktrees(harness.repo);
+  assert.equal(kept.length, 1);
+  assert.match(kept[0] ?? "", /worktrees\/w-2$/);
   const table = await status(harness);
   assert.deepEqual(
     table.members.map((m) => m.name),
     ["coordinator", "h-2"],
   );
   assert.equal(table.killedCount, 3);
+  await harness.actions.kill("coordinator", "h-2");
+  assert.deepEqual(await worktrees(harness.repo), []);
 });
 
 test("rejected prompt failWorker is tracked and drained by shutdown", async (t) => {
@@ -872,7 +877,8 @@ test("kill tears down one member and leaves the helper manageable", async (t) =>
   await idle(harness, "h1");
 
   const killed = (await harness.actions.kill("coordinator", "w1")).killed[0];
-  assert.equal(killed?.workspace.status, "cleaned");
+  assert.equal(killed?.workspace.status, "cleanup_pending");
+  assert.equal((await worktrees(harness.repo)).length, 1);
 
   const rows = await status(harness);
   assert.equal(
@@ -882,13 +888,13 @@ test("kill tears down one member and leaves the helper manageable", async (t) =>
   assert.equal(rows.killedCount, 1);
   assert.notEqual(row(rows, "h1").state, "killed");
   await assert.rejects(harness.actions.kill("coordinator", "w1"), /member "w1" is already killed/);
-  assert.deepEqual(await worktrees(harness.repo), []);
 
   const receipt = await harness.runtime.post("coordinator", "@w1 still there?");
   assert.deepEqual(receipt.warnings, ["killed mention @w1"]);
 
   const killedHelper = (await harness.actions.kill("coordinator", "h1")).killed[0];
   assert.equal(killedHelper?.name, "h1");
+  assert.deepEqual(await worktrees(harness.repo), []);
   const afterHelpers = await status(harness);
   assert.equal(afterHelpers.killedCount, 2);
 });
@@ -1345,7 +1351,7 @@ test("a mid-turn mention the worker's read_board skipped is still delivered afte
   assert.deepEqual(dispatched.slice(1), ["#2 coordinator: @w1 skipped request"]);
 });
 
-test("a swarm_wait whose since skips a mid-turn mention still gets it delivered after the turn", async (t) => {
+test("a swarm_wait whose since skips a mid-turn mention returns it instead of losing or duplicating it", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
@@ -1356,19 +1362,23 @@ test("a swarm_wait whose since skips a mid-turn mention still gets it delivered 
       return fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })]);
     },
     fauxAssistantMessage("brief done"),
-    fauxAssistantMessage("handled the request"),
   ]);
   await add(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
-  await waitFor(
-    () => (harness.prompts.get("w1") ?? []).length,
-    (count) => count >= 2,
-    "the skipped mention delivered",
-  );
-  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
 
-  const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
-  assert.deepEqual(dispatched.slice(1), ["#2 coordinator: @w1 skipped request"]);
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  const result = session.messages.find(
+    (message) => message.role === "toolResult" && message.toolName === "swarm_wait",
+  );
+  assert.ok(result !== undefined);
+  assert.match(
+    result.role === "toolResult" ? JSON.stringify(result.content) : "",
+    /#2 coordinator: @w1 skipped request/,
+  );
+  assert.equal(harness.board.counters("w1").readSeq, 2);
+  assert.equal((harness.prompts.get("w1") ?? []).length, 1);
 });
 
 test("a read mention in an anything-mode turn does not keep the worker watching", async (t) => {
