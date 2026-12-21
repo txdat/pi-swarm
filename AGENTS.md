@@ -74,4 +74,4 @@ Whenever pi-swarm is tested with real workers (a live session, not unit tests or
 
 ## Auditing
 
-Before running an audit, read [`docs/auditing.md`](docs/auditing.md) for the invariant groups (A–G), evidence rules, `agy` parity diffing, and finding format.
+Before running an audit, read [`docs/auditing.md`](docs/auditing.md) for the invariant groups (A–G), the fix policy (delete, then restructure, then guard), the smallest-diff rule, evidence rules, `agy` parity diffing, and finding format.
