@@ -62,7 +62,10 @@ export interface PostReceipt {
   warnings: string[];
 }
 
-export interface RosterRow extends BoardMember, MemberBoardState {}
+export interface RosterRow extends BoardMember, MemberBoardState {
+  /** Epoch ms of the last live session activity, set in memory for status display only. */
+  lastActivityAt?: number;
+}
 
 export interface MemberBoardState {
   parkedOn: number | null;
@@ -113,7 +116,13 @@ interface MemberCounters {
 
 export type WaitResult =
   | { status: "unread"; head: number; posts: BoardPost[]; omitted?: number }
-  | { status: "parked"; since: number; mentionsOnly: boolean; note?: string };
+  | {
+      status: "parked";
+      since: number;
+      mentionsOnly: boolean;
+      from?: readonly string[];
+      note?: string;
+    };
 
 export interface PostInput {
   member: string;
@@ -129,6 +138,8 @@ export interface ReadBoardInput {
   since?: number;
   limit?: number;
   seqs?: number[];
+  /** Return only posts addressing `member` (mentions or `[done]` results from its workers). */
+  addressedOnly?: boolean;
 }
 
 interface WaitInput {
@@ -136,6 +147,8 @@ interface WaitInput {
   /** Floored at the member's read cursor, which is also the default. */
   since?: number;
   mentionsOnly?: boolean;
+  /** Restrict wakes to posts from these members; defaults `mentionsOnly` to `false` when set. */
+  from?: readonly string[];
   /** Internal tool path: never let a later `since` hide an unread waking post. */
   scanFromCursor?: boolean;
 }
@@ -164,6 +177,9 @@ const TRUNCATED_MARKER = "...[truncated]";
 const DEFAULT_SINCE_LIMIT = 50;
 const DEFAULT_TAIL_LIMIT = 20;
 const DONE_PREFIX = /^\[done\](?:\s|$)/;
+
+/** Whether a post starts with `[done]` (a worker's completion signal). */
+export const isDonePost = (text: string): boolean => DONE_PREFIX.test(text.trim());
 const COORDINATOR = "coordinator";
 const MENTION = /(?<![A-Za-z0-9_.%+\\/@-])@([a-z0-9][a-z0-9_-]*)/g;
 const FENCE = /^[ \t]*(`{3,}|~{3,})/;
@@ -249,6 +265,7 @@ const storedMentions = (mentions: readonly string[], members: readonly BoardMemb
 interface ParkSubscription {
   since: number;
   mentionsOnly: boolean;
+  from?: ReadonlySet<string>;
 }
 
 interface PendingPost {
@@ -455,6 +472,10 @@ export class BoardStore {
     let posts: BoardPost[];
     let notice: string | undefined;
     const capped = `capped at ${MAX_READ_POSTS} posts`;
+    const members = this.#lazyMembers();
+    const addressedOnly = input.addressedOnly === true;
+    const matchesRead = (post: BoardPost): boolean =>
+      !addressedOnly || this.#addresses(input.member, post, members);
     if (input.seqs !== undefined) {
       const wanted = [...new Set(input.seqs)].sort((left, right) => left - right);
       posts = [];
@@ -463,7 +484,7 @@ export class BoardStore {
         const index = this.#firstIndexAfter(seq - 1);
         if (index >= this.#posts.length) break;
         const post = this.#posts[index];
-        if (post.seq !== seq) continue;
+        if (post.seq !== seq || !matchesRead(post)) continue;
         if (posts.length < MAX_READ_POSTS) posts.push(post);
         else omitted += 1;
       }
@@ -472,10 +493,31 @@ export class BoardStore {
       const requested = windowCount(input.limit ?? DEFAULT_SINCE_LIMIT);
       const limit = Math.min(requested, MAX_READ_POSTS);
       const start = this.#firstIndexAfter(input.since);
-      posts = limit === 0 ? [] : this.#posts.slice(start, start + limit);
-      const more = this.#posts.length - start - posts.length;
-      if (requested > MAX_READ_POSTS && more > 0) {
-        notice = `(${capped}; ${more} more, page with since=${posts.at(-1)?.seq})`;
+      if (limit === 0) {
+        posts = [];
+      } else if (!addressedOnly) {
+        posts = this.#posts.slice(start, start + limit);
+        const more = this.#posts.length - start - posts.length;
+        if (requested > MAX_READ_POSTS && more > 0) {
+          notice = `(${capped}; ${more} more, page with since=${posts.at(-1)?.seq})`;
+        }
+      } else {
+        posts = [];
+        let more = 0;
+        const needMore = requested > MAX_READ_POSTS;
+        for (let index = start; index < this.#posts.length; index += 1) {
+          const post = this.#posts[index];
+          if (!matchesRead(post)) continue;
+          if (posts.length < limit) {
+            posts.push(post);
+            if (!needMore && posts.length === limit) break;
+          } else {
+            more += 1;
+          }
+        }
+        if (needMore && more > 0) {
+          notice = `(${capped}; ${more} more, page with since=${posts.at(-1)?.seq})`;
+        }
       }
     } else {
       const limit = input.limit ?? DEFAULT_TAIL_LIMIT;
@@ -483,10 +525,36 @@ export class BoardStore {
       else {
         const requested = tailCount(limit);
         const count = Math.min(requested, MAX_READ_POSTS);
-        posts = this.#posts.slice(Math.max(0, this.#posts.length - count));
-        const older = this.#posts.length - posts.length;
-        if (requested > MAX_READ_POSTS && older > 0) {
-          notice = `(${capped}; ${older} older, page forward from since=0)`;
+        // Default tail reads for workers start after their spawnSeq so earlier units do not leak
+        // into their context; an explicit `since` or `seqs` still accesses earlier history.
+        const spawnSeq = members().find((member) => member.name === input.member)?.spawnSeq ?? 0;
+        const floor = spawnSeq > 0 ? this.#firstIndexAfter(spawnSeq) : 0;
+        if (!addressedOnly) {
+          const available = this.#posts.length - floor;
+          const take = Math.min(available, count);
+          posts = this.#posts.slice(this.#posts.length - take);
+          const older = available - posts.length;
+          if (requested > MAX_READ_POSTS && older > 0) {
+            notice = `(${capped}; ${older} older, page forward from since=${spawnSeq})`;
+          }
+        } else {
+          posts = [];
+          let older = 0;
+          const needOlder = requested > MAX_READ_POSTS;
+          for (let index = this.#posts.length - 1; index >= floor; index -= 1) {
+            const post = this.#posts[index];
+            if (!matchesRead(post)) continue;
+            if (posts.length < count) {
+              posts.push(post);
+              if (!needOlder && posts.length === count) break;
+            } else {
+              older += 1;
+            }
+          }
+          posts.reverse();
+          if (needOlder && older > 0) {
+            notice = `(${capped}; ${older} older, page forward from since=${spawnSeq})`;
+          }
         }
       }
     }
@@ -618,8 +686,8 @@ export class BoardStore {
     this.#readSeq.set(member, Math.max(0, seq));
   }
 
-  park(member: string, since: number, mentionsOnly = true): void {
-    this.#waits.set(member, { since, mentionsOnly });
+  park(member: string, since: number, mentionsOnly = true, from?: ReadonlySet<string>): void {
+    this.#waits.set(member, { since, mentionsOnly, ...(from === undefined ? {} : { from }) });
   }
 
   isParked(member: string): boolean {
@@ -630,7 +698,12 @@ export class BoardStore {
     const subscription = this.#waits.get(member);
     return subscription === undefined
       ? undefined
-      : { since: subscription.since, mentionsOnly: subscription.mentionsOnly };
+      : {
+          since: subscription.since,
+          // A `from`-scoped park is not a global anything-mode subscription, so shutdown,
+          // reload, and hibernation must never widen it into global `mentionsOnly: false`.
+          mentionsOnly: subscription.mentionsOnly || subscription.from !== undefined,
+        };
   }
 
   memberTable(): MemberTable {
@@ -646,7 +719,17 @@ export class BoardStore {
   }
 
   wait(input: WaitInput): WaitResult {
-    const mentionsOnly = input.mentionsOnly ?? true;
+    let fromList: string[] | undefined;
+    if (input.from !== undefined) {
+      fromList = [
+        ...new Set(input.from.map((name) => name.trim()).filter((name) => name.length > 0)),
+      ];
+      if (fromList.length === 0) {
+        throw new Error("swarm_wait(from) requires at least one non-empty member name");
+      }
+    }
+    const from = fromList === undefined ? undefined : new Set(fromList);
+    const mentionsOnly = input.mentionsOnly ?? from === undefined;
     const head = this.head();
     const readSeq = this.#readSeq.get(input.member) ?? 0;
     const requested = Math.max(input.since ?? readSeq, readSeq);
@@ -660,29 +743,42 @@ export class BoardStore {
     for (let index = this.#firstIndexAfter(scanFrom); index < this.#posts.length; index += 1) {
       const post = this.#posts[index];
       if (this.isDelivered(input.member, post.seq)) continue;
-      if (!this.#wakes(input.member, mentionsOnly, post, members)) continue;
+      if (!this.#wakes(input.member, mentionsOnly, post, members, from)) continue;
       unread.push(post);
     }
     if (unread.length > 0) {
       if (unread.length > MAX_WAIT_POSTS) {
+        const omitted = unread.length - MAX_WAIT_POSTS;
+        // For a `from`-scoped tool wait, `readSeq` may stop before an unread mention from outside
+        // `from`; mark the omitted `from` posts delivered so the next `from` wait parks cleanly.
+        if (input.scanFromCursor && from !== undefined) {
+          this.markDelivered(
+            input.member,
+            unread.slice(0, omitted).map((post) => post.seq),
+          );
+        }
         return {
           status: "unread",
           head,
           posts: unread.slice(-MAX_WAIT_POSTS),
-          omitted: unread.length - MAX_WAIT_POSTS,
+          omitted,
         };
       }
       return { status: "unread", head, posts: unread };
     }
 
-    // A tool wait scanned to the head and found nothing deliverable: every crossed post is either
-    // non-waking or already delivered, so the cursor belongs at the head (the scan is amortized).
-    if (input.scanFromCursor) this.advanceReadSeq(input.member, head);
-    this.park(input.member, since, mentionsOnly);
+    // A tool wait scanned to the head and found nothing deliverable: advance the cursor, keeping
+    // any unread mentions from members outside `from` deliverable.
+    if (input.scanFromCursor) {
+      if (from === undefined) this.advanceReadSeq(input.member, head);
+      else this.advanceReadUntilMention(input.member, head);
+    }
+    this.park(input.member, since, mentionsOnly, from);
     return {
       status: "parked",
       since,
       mentionsOnly,
+      ...(fromList !== undefined && fromList.length > 0 ? { from: fromList } : {}),
       ...(clamped ? { note: `since clamped from ${requested} to board head ${head}` } : {}),
     };
   }
@@ -739,7 +835,12 @@ export class BoardStore {
     const park = this.#waits.get(name);
     return {
       parkedOn: park?.since ?? null,
-      parkedMode: park === undefined ? null : park.mentionsOnly ? "mentions" : "anything",
+      parkedMode:
+        park === undefined
+          ? null
+          : park.mentionsOnly || park.from !== undefined
+            ? "mentions"
+            : "anything",
       readSeq: this.#readSeq.get(name) ?? 0,
       lastPostSeq: this.#lastPostSeq.get(name) ?? 0,
       lastPostTs: this.#lastPostTs.get(name) ?? null,
@@ -929,8 +1030,25 @@ export class BoardStore {
     }
 
     const warnings = batch.map((entry) => this.#unresolvedMentions(entry.mentions, members));
-    this.#dispatch(posts, members, warnings);
+    const wokenByPost = this.#dispatch(posts, members, warnings);
     for (let index = 0; index < batch.length; index += 1) {
+      const entry = batch[index];
+      if (
+        entry.member !== COORDINATOR &&
+        !isMonitorName(entry.member) &&
+        entry.mentions.length === 0 &&
+        !isDonePost(entry.text)
+      ) {
+        const target = this.#resultTarget(entry.member, members);
+        const woken = wokenByPost[index];
+        if (target !== null && !woken.has(target)) {
+          warnings[index].push(
+            woken.size === 0
+              ? `no @mention or leading [done] — nobody was woken (mention @${target} or start with [done])`
+              : `no @mention or leading [done] — @${target} was not woken (mention @${target} or start with [done])`,
+          );
+        }
+      }
       warnings[index] = capWarnings(warnings[index]);
       const post = posts[index];
       try {
@@ -1060,8 +1178,9 @@ export class BoardStore {
     posts: readonly BoardPost[],
     members: readonly BoardMember[],
     warnings: string[][],
-  ): void {
+  ): Set<string>[] {
     const woken = new Set<string>();
+    const wokenByPost = posts.map(() => new Set<string>());
     const roster = (): readonly BoardMember[] => members;
     const wake = (
       name: string,
@@ -1072,6 +1191,10 @@ export class BoardStore {
     ): void => {
       try {
         this.onWake?.(name, delivered, mentionsOnly, omitted);
+        for (const post of delivered) {
+          const postIndex = posts.indexOf(post);
+          if (postIndex >= 0) wokenByPost[postIndex].add(name);
+        }
       } catch (error) {
         warnings[index].push(`wake failed for @${name}: ${detail(error)}`);
       }
@@ -1080,7 +1203,7 @@ export class BoardStore {
       const matches = posts.filter(
         (post) =>
           post.seq > subscription.since &&
-          this.#wakes(name, subscription.mentionsOnly, post, roster),
+          this.#wakes(name, subscription.mentionsOnly, post, roster, subscription.from),
       );
       if (matches.length === 0) continue;
       this.#waits.delete(name);
@@ -1090,19 +1213,26 @@ export class BoardStore {
         name,
         kept,
         posts.indexOf(matches[0]),
-        subscription.mentionsOnly,
+        // A `from`-scoped park is not a global anything-mode subscription, so do not trigger
+        // global `fromOthers` catch-up on settle.
+        subscription.mentionsOnly || subscription.from !== undefined,
         matches.length - kept.length,
       );
     }
     for (let index = 0; index < posts.length; index += 1) {
       for (const member of members) {
-        if ((member.state !== "working" && member.state !== "waiting") || woken.has(member.name)) {
+        if (
+          (member.state !== "working" && member.state !== "waiting") ||
+          woken.has(member.name) ||
+          this.#waits.has(member.name)
+        ) {
           continue;
         }
         if (this.#addresses(member.name, posts[index], roster))
           wake(member.name, [posts[index]], index);
       }
     }
+    return wokenByPost;
   }
 
   /** Whether `post` ends `name`'s park or wait. A member's own post never does. */
@@ -1111,8 +1241,11 @@ export class BoardStore {
     mentionsOnly: boolean,
     post: BoardPost,
     members: () => readonly BoardMember[],
+    from?: ReadonlySet<string>,
   ): boolean {
-    return mentionsOnly ? this.#addresses(name, post, members) : name !== post.member;
+    if (name === post.member) return false;
+    if (from !== undefined && !from.has(post.member)) return false;
+    return mentionsOnly ? this.#addresses(name, post, members) : true;
   }
 
   /** The member list, read at most once per scan and only if a `[done]` post needs its lineage. */
@@ -1158,11 +1291,14 @@ export class BoardStore {
   }
 
   #isResultFor(name: string, post: BoardPost, members: () => readonly BoardMember[]): boolean {
-    if (isMonitorName(post.member) || !DONE_PREFIX.test(post.text.trim())) return false;
-    const roster = members();
-    const spawner = roster.find((member) => member.name === post.member)?.spawner ?? null;
-    if (spawner === null) return false;
+    if (isMonitorName(post.member) || !isDonePost(post.text)) return false;
+    return name === this.#resultTarget(post.member, members());
+  }
+
+  #resultTarget(memberName: string, roster: readonly BoardMember[]): string | null {
+    const spawner = roster.find((member) => member.name === memberName)?.spawner ?? null;
+    if (spawner === null) return null;
     const live = roster.find((member) => member.name === spawner)?.state !== "killed";
-    return name === (live ? spawner : COORDINATOR);
+    return live ? spawner : COORDINATOR;
   }
 }

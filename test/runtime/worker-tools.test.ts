@@ -166,7 +166,8 @@ test("tools return compact text outputs for post_message, read_board, swarm_wait
   assert.equal(statusText, readStatusText);
   assert.match(statusText, /^title: \(none\) \| killed: 0\nname +state +from +model +workspace/);
   assert.match(statusText, /coordinator +waiting +- +faux\/faux-1 +inherit:/);
-  assert.match(statusText, /#2@\d{2}:\d{2}(?:\n|$)/);
+  assert.match(statusText, /#2@\d{2}:\d{2} {2}-(?:\n|$)/);
+  assert.match(statusText, /w1 {2}waiting .+? {2}\d+[smhd](?:\n|$)/);
 
   await harness.board.postMessage({ member: "coordinator", text: "@w1 ping" });
   const unread = await callTool(harness, "w1", "swarm_wait", { since: 2 });
@@ -186,6 +187,21 @@ test("tools return compact text outputs for post_message, read_board, swarm_wait
   assert.equal(floored, "parked (since=3, mentions_only=true)");
   const resumed = await callTool(harness, "w1", "swarm_wait", {});
   assert.equal(resumed, "parked (since=3, mentions_only=true)");
+
+  const scopedWait = await callTool(harness, "coordinator", "swarm_wait", {
+    since: 3,
+    from: ["w1"],
+  });
+  assert.equal(scopedWait, "parked (since=3, mentions_only=false, from=w1)");
+
+  const addressedOnly = await callTool(harness, "w1", "read_board", {
+    since: 0,
+    addressed_only: true,
+  });
+  assert.equal(
+    addressedOnly,
+    "head: 3 | cursor: 3\n#1 coordinator: @w1 work\n#3 coordinator: @w1 ping",
+  );
 
   const modelsText = await callTool(harness, "coordinator", "swarm", { action: "models" });
   assert.match(modelsText, /^current: faux\/faux-1\nfaux\/faux-1\nfaux\/faux-2$/);
@@ -347,13 +363,16 @@ test("status table keeps compact 2-space format and includes spawner/depth linea
   const table = await callTool(harness, "coordinator", "swarm", { action: "status" });
   const lines = table.split("\n");
   assert.equal(lines.length, 5);
-  assert.equal(lines[1], "name  state  from  model  workspace  park  read  lastPost");
-  assert.match(lines[2], /^coordinator {2}waiting {2}- {2}faux\/faux-1 {2}inherit:/);
+  assert.equal(lines[1], "name  state  from  model  workspace  park  read  lastPost  active");
+  assert.match(lines[2], /^coordinator {2}waiting {2}- {2}faux\/faux-1 {2}inherit:.+ {2}-$/);
   assert.match(
     lines[3],
-    /^worker-alpha {2}waiting {2}coordinator\(d1\) {2}faux\/faux-1 {2}inherit:/,
+    /^worker-alpha {2}waiting {2}coordinator\(d1\) {2}faux\/faux-1 {2}inherit:.+ {2}\d+[smhd]$/,
   );
-  assert.match(lines[4], /^h1 {2}waiting {2}worker-alpha\(d2\) {2}faux\/faux-1 {2}inherit:/);
+  assert.match(
+    lines[4],
+    /^h1 {2}waiting {2}worker-alpha\(d2\) {2}faux\/faux-1 {2}inherit:.+ {2}\d+[smhd]$/,
+  );
 });
 
 test("swarm_wait formats omission notice and post_message moves an over-limit post to a note", async (t) => {

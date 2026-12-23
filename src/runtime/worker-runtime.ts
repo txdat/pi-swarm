@@ -12,6 +12,7 @@ import {
   capWarnings,
   detail,
   formatWake,
+  isDonePost,
 } from "../board/board-store.ts";
 import {
   type CleanupResult,
@@ -143,6 +144,12 @@ interface LiveWorker {
   unbriefed: boolean;
   failing: boolean;
   disposed: boolean;
+  /** True while `switchModel` is mutating this live session, blocking concurrent hibernation. */
+  switching: boolean;
+  /** Whether the worker's last post since its latest prompt started with `[done]`. */
+  done: boolean;
+  /** Epoch ms of the latest session event or dispatch for liveness reporting and LRU eviction. */
+  lastActivityAt: number;
   /**
    * The spawn still has a kill check ahead of it, so a kill leaves the workspace removal to that
    * check; cleared, synchronously, once the last check has passed.
@@ -200,6 +207,7 @@ export class WorkerRuntime {
   readonly #resources: ResourceLoaderCache;
   readonly #live = new Map<string, LiveWorker>();
   readonly #revivals = new Map<string, Revival>();
+  readonly #hibernating = new Map<string, Promise<boolean>>();
   readonly #reserved = new Set<string>();
   /** Names whose spawn is still creating its workspace and session, which that spawn cleans up. */
   readonly #starting = new Set<string>();
@@ -235,6 +243,33 @@ export class WorkerRuntime {
 
   isLive(name: string): boolean {
     return this.#liveSession(name) !== undefined;
+  }
+
+  lastActivityAt(name: string): number | undefined {
+    return this.#liveSession(name)?.lastActivityAt;
+  }
+
+  /** Number of idle `[done]` workers eligible to hibernate to `stopped` to free live slots. */
+  reclaimableCount(exclude?: ReadonlySet<string>): number {
+    return this.#hibernateCandidates(exclude).length;
+  }
+
+  /**
+   * Hibernates up to `needed` idle `[done]` workers (LRU by `lastActivityAt`) to `stopped`,
+   * preserving their `sessionFile` and park state so a later `@mention` revives them transparently.
+   */
+  async reclaimSlots(needed: number, exclude?: ReadonlySet<string>): Promise<number> {
+    if (needed <= 0 || this.#closed) return 0;
+    const tried = new Set<string>(exclude);
+    let reclaimed = 0;
+    while (reclaimed < needed && !this.#closed) {
+      const candidate = this.#hibernateCandidates(tried)[0];
+      if (candidate === undefined) break;
+      tried.add(candidate);
+      const ok = await this.#hibernateOne(candidate, exclude);
+      if (ok) reclaimed += 1;
+    }
+    return reclaimed;
   }
 
   /**
@@ -337,6 +372,11 @@ export class WorkerRuntime {
       text,
       allowed: () => (this.#closed ? "the swarm is shutting down" : this.#inactiveReason(caller)),
     });
+    const live = this.#liveSession(caller);
+    if (live !== undefined) {
+      live.lastActivityAt = Date.now();
+      if (!isMonitorName(caller)) live.done = isDonePost(text);
+    }
     const warnings = await this.#revivalWarnings(receipt.seq);
     receipt.warnings = capWarnings([...receipt.warnings, ...warnings]);
     return receipt;
@@ -398,7 +438,21 @@ export class WorkerRuntime {
       );
     }
     const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-    const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+    const exclude = new Set<string>([input.caller, input.name]);
+    let liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+    if (liveNow >= limit) {
+      await this.reclaimSlots(liveNow - limit + 1, exclude);
+      if (this.#closed) throw new Error("the swarm is shutting down and cannot spawn a worker");
+      if (this.#reserved.has(input.name) || this.#starting.has(input.name)) {
+        throw new Error(`member "${input.name}" is already starting or reviving`);
+      }
+      if (this.#spawning.has(input.name)) {
+        throw new Error(
+          `cannot reuse member name "${input.name}": helpers it added are still starting`,
+        );
+      }
+      liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+    }
     if (liveNow >= limit) {
       throw new Error(
         `cannot add 1 worker: ${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
@@ -504,6 +558,9 @@ export class WorkerRuntime {
       unbriefed: false,
       failing: false,
       disposed: false,
+      switching: false,
+      done: false,
+      lastActivityAt: Date.now(),
       spawnChecks: true,
     };
     live.unsubscribe = this.#observe(input.name, session);
@@ -763,6 +820,15 @@ export class WorkerRuntime {
     if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
     if (member.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
 
+    const hibernating = this.#hibernating.get(name);
+    if (hibernating !== undefined) {
+      await hibernating.catch(() => undefined);
+      this.#assertActiveCaller(caller);
+      member = this.#roster.get(name);
+      if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
+      if (member.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
+    }
+
     if (member.status === "stopped") {
       // A stopped worker whose revival is already opening must end active with the new model, not
       // have its roster model diverge from the session that finishes opening.
@@ -791,46 +857,53 @@ export class WorkerRuntime {
       );
     }
 
-    const previousModel = live.session.model;
+    live.switching = true;
     try {
-      await live.session.setModel(model);
-      // A kill of the target or of the caller may have landed while the model was being set.
-      if (live.disposed || this.#roster.get(name)?.status !== "active") {
-        throw new Error(`member "${clipText(name)}" was killed while its model was being switched`);
+      const previousModel = live.session.model;
+      try {
+        await live.session.setModel(model);
+        // A kill of the target or of the caller may have landed while the model was being set.
+        if (live.disposed || this.#roster.get(name)?.status !== "active") {
+          throw new Error(
+            `member "${clipText(name)}" was killed while its model was being switched`,
+          );
+        }
+        this.#assertActiveCaller(caller);
+        // Only an explicit suffix overrides the level Pi's `setModel` picks.
+        if (thinkingLevel !== undefined) live.session.setThinkingLevel(thinkingLevel);
+      } catch (error) {
+        // `setModel` itself applies a default thinking level before returning; if that or the
+        // explicit suffix throws, restore the previous model so the live and roster models agree.
+        const current = live.session.model;
+        if (
+          !live.disposed &&
+          previousModel !== undefined &&
+          (current?.provider !== previousModel.provider || current?.id !== previousModel.id)
+        ) {
+          await live.session.setModel(previousModel).catch(() => undefined);
+        }
+        throw error;
       }
-      this.#assertActiveCaller(caller);
-      // Only an explicit suffix overrides the level Pi's `setModel` picks.
-      if (thinkingLevel !== undefined) live.session.setThinkingLevel(thinkingLevel);
-    } catch (error) {
-      // `setModel` itself applies a default thinking level before returning; if that or the
-      // explicit suffix throws, restore the previous model so the live and roster models agree.
-      const current = live.session.model;
-      if (
-        !live.disposed &&
-        previousModel !== undefined &&
-        (current?.provider !== previousModel.provider || current?.id !== previousModel.id)
-      ) {
-        await live.session.setModel(previousModel).catch(() => undefined);
+      if (name === caller) {
+        const updated = await this.#roster.update(name, { model: ref });
+        return { model: ref, state: updated.state, switched: "self" };
       }
-      throw error;
-    }
-    if (name === caller) {
-      const updated = await this.#roster.update(name, { model: ref });
-      return { model: ref, state: updated.state, switched: "self" };
-    }
 
-    await this.#roster.update(name, { model: ref });
-    // A wake that landed during the awaits above owns the next turn; prompting over it aborts it.
-    if (live.dispatching || live.failing || live.pending.length > 0 || live.session.isStreaming) {
-      const state = this.#roster.get(name)?.state ?? "working";
-      return { model: ref, state, switched: "waiting" };
+      await this.#roster.update(name, { model: ref });
+      // A wake that landed during the awaits above owns the next turn; prompting over it aborts it.
+      if (live.dispatching || live.failing || live.pending.length > 0 || live.session.isStreaming) {
+        const state = this.#roster.get(name)?.state ?? "working";
+        return { model: ref, state, switched: "waiting" };
+      }
+      this.#board.unregisterWait(name);
+      await this.#dispatch(
+        name,
+        `"${clipText(caller)}" switched your model to "${clipText(ref)}". Continue your unfinished work.`,
+      );
+      return { model: ref, state: "working", switched: "waiting" };
+    } finally {
+      live.switching = false;
     }
-    this.#board.unregisterWait(name);
-    await this.#dispatch(
-      name,
-      `"${clipText(caller)}" switched your model to "${clipText(ref)}". Continue your unfinished work.`,
-    );
-    return { model: ref, state: "working", switched: "waiting" };
   }
 
   #inactiveReason(caller: string): string | undefined {
@@ -870,6 +943,9 @@ export class WorkerRuntime {
     omitted: number,
     mentionsOnly?: boolean,
   ): Promise<void> {
+    if (this.#closed) return;
+    const hibernating = this.#hibernating.get(member);
+    if (hibernating !== undefined) await hibernating;
     if (this.#closed) return;
     const live = this.#live.get(member);
     const reviving = live === undefined || live.disposed;
@@ -1012,6 +1088,8 @@ export class WorkerRuntime {
 
   #observe(name: string, session: AgentSession): () => void {
     return session.subscribe((event) => {
+      const live = this.#live.get(name);
+      if (live !== undefined && !live.disposed) live.lastActivityAt = Date.now();
       this.#track(
         this.#onEvent(name, event).catch((error: unknown) =>
           this.#reportHandlerFailure(name, error),
@@ -1140,6 +1218,8 @@ export class WorkerRuntime {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed) return false;
     live.dispatching = true;
+    live.done = false;
+    live.lastActivityAt = Date.now();
     this.#roster.setLiveState(name, "working");
     const signal = started();
     let accepted = false;
@@ -1419,10 +1499,15 @@ export class WorkerRuntime {
       if (record === null) throw new Error(`member "${name}" has no workspace record`);
       if (!(await exists(record.path))) throw new Error(`workspace "${record.path}" is missing`);
       const { model, sessions } = await this.#resolveModel(member.model);
-      // No await between this budget check and the reservation below.
       const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-      const liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+      let liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
       if (this.#closed || this.#roster.get(name)?.status !== "stopped") return null;
+      if (liveNow >= limit) {
+        await this.reclaimSlots(liveNow - limit + 1, new Set([name]));
+        if (this.#closed || this.#roster.get(name)?.status !== "stopped") return null;
+        liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
+      }
+      // No await between this budget check and the reservation below.
       if (liveNow >= limit) {
         const reason = `${liveNow} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`;
         return this.#announceFailedRevival(
@@ -1461,6 +1546,9 @@ export class WorkerRuntime {
           unbriefed: member.unbriefedSeq !== undefined,
           failing: false,
           disposed: false,
+          switching: false,
+          done: false,
+          lastActivityAt: Date.now(),
         };
         this.#live.set(name, live);
         let killedDuringRevive = false;
@@ -1507,5 +1595,120 @@ export class WorkerRuntime {
     } catch (error) {
       return `${warning}; the board notice could not be posted: ${detail(error)}`;
     }
+  }
+
+  #isHibernateEligible(name: string, exclude?: ReadonlySet<string>): boolean {
+    if (name === COORDINATOR || isMonitorName(name)) return false;
+    if (exclude?.has(name) || this.#hibernating.has(name) || this.#spawning.has(name)) return false;
+    const member = this.#roster.get(name);
+    if (
+      member === undefined ||
+      member.status !== "active" ||
+      member.state !== "waiting" ||
+      member.sessionFile === null
+    ) {
+      return false;
+    }
+    const live = this.#live.get(name);
+    return (
+      live !== undefined &&
+      !live.disposed &&
+      !live.switching &&
+      live.done &&
+      !live.dispatching &&
+      !live.failing &&
+      !live.unbriefed &&
+      live.spawnChecks !== true &&
+      !live.session.isStreaming &&
+      live.pending.length === 0
+    );
+  }
+
+  #hibernateCandidates(exclude?: ReadonlySet<string>): string[] {
+    const candidates: { name: string; lastActivityAt: number }[] = [];
+    for (const [name, live] of this.#live) {
+      if (!this.#isHibernateEligible(name, exclude)) continue;
+      candidates.push({ name, lastActivityAt: live.lastActivityAt });
+    }
+    candidates.sort((left, right) => left.lastActivityAt - right.lastActivityAt);
+    return candidates.map((entry) => entry.name);
+  }
+
+  #hibernateOne(name: string, exclude?: ReadonlySet<string>): Promise<boolean> {
+    if (this.#closed || !this.#isHibernateEligible(name, exclude)) return Promise.resolve(false);
+    const run = this.#doHibernate(name, exclude).finally(() => {
+      if (this.#hibernating.get(name) === run) this.#hibernating.delete(name);
+    });
+    this.#hibernating.set(name, run);
+    this.#track(
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
+  }
+
+  async #doHibernate(name: string, exclude?: ReadonlySet<string>): Promise<boolean> {
+    const sessionFile = this.#roster.get(name)?.sessionFile ?? null;
+    const parkBefore = this.#board.parkState(name);
+    if (sessionFile === null || !(await exists(sessionFile))) return false;
+    if (this.#closed) return false;
+    // If a wake consumed the worker's park during the disk probe, keep it live for that wake.
+    if (parkBefore !== undefined && !this.#board.isParked(name)) return false;
+    // Re-check eligibility synchronously after the disk probe before persisting stopped.
+    const member = this.#roster.get(name);
+    const live = this.#live.get(name);
+    if (
+      member === undefined ||
+      member.status !== "active" ||
+      member.state !== "waiting" ||
+      member.sessionFile !== sessionFile ||
+      live === undefined ||
+      live.disposed ||
+      live.switching ||
+      !live.done ||
+      live.dispatching ||
+      live.failing ||
+      live.unbriefed ||
+      live.spawnChecks === true ||
+      live.session.isStreaming ||
+      live.pending.length > 0 ||
+      exclude?.has(name) ||
+      this.#spawning.has(name)
+    ) {
+      return false;
+    }
+
+    const park = this.#board.parkState(name) ?? parkBefore;
+    const { readSeq } = this.#board.counters(name);
+    const parkedOn = park?.since ?? Math.max(readSeq, this.#board.head());
+    const parkedMode: ParkedMode =
+      park === undefined ? "mentions" : park.mentionsOnly ? "mentions" : "anything";
+    // Persist `stopped` before disposing so a failed roster write never leaves a live row without
+    // a session; `#wake` and `switchModel` await `#hibernating` so nothing dispatches mid-write.
+    try {
+      await this.#roster.update(name, {
+        status: "stopped",
+        parkedOn,
+        parkedMode,
+      });
+    } catch {
+      return false;
+    }
+    if (!live.disposed) {
+      live.disposed = true;
+      live.unsubscribe();
+      if (this.#live.get(name) === live) this.#live.delete(name);
+      live.session.dispose();
+    }
+    if (
+      park === undefined &&
+      this.#roster.get(name)?.status === "stopped" &&
+      !this.#board.isParked(name)
+    ) {
+      this.#board.park(name, parkedOn, parkedMode === "mentions");
+    }
+    return true;
   }
 }

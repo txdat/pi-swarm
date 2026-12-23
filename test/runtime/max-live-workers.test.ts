@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
 import { test } from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { BoardStore } from "../../src/board/board-store.ts";
 import { createSwarmActions, type ModelRef } from "../../src/extension/session.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
@@ -346,4 +347,279 @@ test("a batch that fills the cap never exceeds it while its workers spawn", asyn
       }),
     refusal(/cannot add 1 worker: 4 live \(maxLiveWorkers 4\)/),
   );
+});
+
+test("auto-hibernates idle [done] workers to stopped when maxLiveWorkers is reached and revives them with history", async (t) => {
+  const harness = await createSpawnHarness({ maxLiveWorkers: 2 });
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] round 1 from w1" })]),
+    fauxAssistantMessage("w1 finished round 1"),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] round 1 from w2" })]),
+    fauxAssistantMessage("w2 finished round 1"),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] work from w3" })]),
+    fauxAssistantMessage("w3 finished"),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] round 2 from w1" })]),
+    fauxAssistantMessage("w1 finished round 2"),
+  ]);
+
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "review round 1",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w1")?.state,
+    (state) => state === "waiting",
+    "w1 waiting",
+  );
+  const w1FirstSession = harness.sessions.get("w1");
+  assert.ok(w1FirstSession !== undefined);
+
+  await harness.actions.add("coordinator", {
+    name: "w2",
+    brief: "execute task 2",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w2")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w2")?.state,
+    (state) => state === "waiting",
+    "w2 waiting",
+  );
+
+  // Spawning w3 at cap=2 auto-hibernates the oldest idle [done] worker (w1) to stopped.
+  await harness.actions.add("coordinator", {
+    name: "w3",
+    brief: "execute task 3",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w3")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w3")?.state,
+    (state) => state === "waiting",
+    "w3 waiting",
+  );
+
+  assert.equal(harness.roster.get("w1")?.state, "stopped");
+  assert.equal(harness.roster.get("w2")?.state, "waiting");
+  assert.equal(harness.roster.get("w3")?.state, "waiting");
+  assert.equal(liveWorkerCount(harness.roster.members()), 2);
+
+  // Mentioning the hibernated w1 for round 2 revives it with its session history,
+  // auto-hibernating w2 to keep live count within maxLiveWorkers=2.
+  await harness.runtime.post("coordinator", "@w1 review round 2");
+  const w1Revived = await waitFor(
+    () => harness.sessions.get("w1"),
+    (session) => session !== undefined && session !== w1FirstSession,
+    "w1 revived session",
+  );
+  assert.ok(w1Revived !== undefined);
+  await w1Revived.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w1")?.state,
+    (state) => state === "waiting",
+    "w1 waiting after round 2",
+  );
+
+  assert.equal(harness.roster.get("w1")?.state, "waiting");
+  assert.equal(harness.roster.get("w2")?.state, "stopped");
+  assert.equal(harness.roster.get("w3")?.state, "waiting");
+  assert.equal(liveWorkerCount(harness.roster.members()), 2);
+
+  const assistantTexts = w1Revived.messages
+    .filter((message) => message.role === "assistant")
+    .flatMap((message) =>
+      message.content
+        .filter((block): block is { type: "text"; text: string } => block.type === "text")
+        .map((block) => block.text),
+    );
+  assert.deepEqual(assistantTexts, ["w1 finished round 1", "w1 finished round 2"]);
+});
+
+test("waiting workers without [done] and monitors are not auto-hibernated", async (t) => {
+  const harness = await createSpawnHarness({ maxLiveWorkers: 2 });
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("watching"), fauxAssistantMessage("still thinking")]);
+  await harness.actions.add("coordinator", {
+    name: "monitor",
+    brief: "watch",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("monitor")?.waitForIdle();
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "work",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+
+  await assert.rejects(
+    () =>
+      harness.actions.add("coordinator", {
+        name: "w2",
+        brief: "work",
+        model: "faux/faux-1",
+        workspace: "inherit",
+      }),
+    refusal(/cannot add 1 worker: 2 live \(maxLiveWorkers 2\)/),
+  );
+  assert.equal(harness.roster.get("monitor")?.state, "waiting");
+  assert.equal(harness.roster.get("w1")?.state, "waiting");
+});
+
+test("reclaimSlots skips an ineligible oldest candidate (missing sessionFile) and hibernates the next one", async (t) => {
+  const harness = await createSpawnHarness({ maxLiveWorkers: 2 });
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] w1 done" })]),
+    fauxAssistantMessage("w1 ok"),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] w2 done" })]),
+    fauxAssistantMessage("w2 ok"),
+    fauxAssistantMessage("w3 ok"),
+  ]);
+
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "task 1",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w1")?.state,
+    (state) => state === "waiting",
+    "w1 waiting",
+  );
+  const w1SessionFile = harness.roster.get("w1")?.sessionFile;
+  assert.ok(w1SessionFile !== null && w1SessionFile !== undefined);
+  await rm(w1SessionFile);
+
+  await harness.actions.add("coordinator", {
+    name: "w2",
+    brief: "task 2",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w2")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w2")?.state,
+    (state) => state === "waiting",
+    "w2 waiting",
+  );
+
+  await harness.actions.add("coordinator", {
+    name: "w3",
+    brief: "task 3",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w3")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w3")?.state,
+    (state) => state === "waiting",
+    "w3 waiting",
+  );
+
+  assert.equal(harness.roster.get("w1")?.state, "waiting");
+  assert.equal(harness.roster.get("w2")?.state, "stopped");
+  assert.equal(harness.roster.get("w3")?.state, "waiting");
+});
+
+test("a failed roster write during hibernation keeps the live session intact", async (t) => {
+  const harness = await createSpawnHarness({ maxLiveWorkers: 1 });
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] w1 done" })]),
+    fauxAssistantMessage("w1 ok"),
+    fauxAssistantMessage("w1 round 2"),
+  ]);
+
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "task 1",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w1")?.state,
+    (state) => state === "waiting",
+    "w1 waiting",
+  );
+
+  const originalUpdate = harness.roster.update.bind(harness.roster);
+  let failNextStop = true;
+  harness.roster.update = async (name, patch) => {
+    if (failNextStop && name === "w1" && patch.status === "stopped") {
+      failNextStop = false;
+      throw new Error("simulated EIO");
+    }
+    return originalUpdate(name, patch);
+  };
+
+  assert.equal(await harness.runtime.reclaimSlots(1), 0);
+  assert.equal(harness.roster.get("w1")?.status, "active");
+  assert.equal(harness.roster.get("w1")?.state, "waiting");
+  assert.equal(harness.runtime.isLive("w1"), true);
+
+  // w1 still wakes cleanly on a subsequent mention.
+  await harness.runtime.post("coordinator", "@w1 follow up");
+  await waitFor(
+    () =>
+      harness.sessions
+        .get("w1")
+        ?.messages.some(
+          (m) =>
+            m.role === "assistant" &&
+            m.content.some((b) => b.type === "text" && b.text === "w1 round 2"),
+        ),
+    (done) => done === true,
+    "w1 handled round 2",
+  );
+});
+
+test("switchModel racing with hibernation cleanly switches the stopped worker without throwing", async (t) => {
+  const harness = await createSpawnHarness({ maxLiveWorkers: 1 });
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] w1 done" })]),
+    fauxAssistantMessage("w1 ok"),
+  ]);
+
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "task 1",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w1")?.state,
+    (state) => state === "waiting",
+    "w1 waiting",
+  );
+
+  const [reclaimed, switched] = await Promise.all([
+    harness.runtime.reclaimSlots(1),
+    harness.runtime.switchModel("coordinator", "w1", "faux/faux-2"),
+  ]);
+  assert.equal(switched.model, "faux/faux-2");
+  if (reclaimed === 1) {
+    assert.equal(switched.state, "stopped");
+    assert.equal(switched.switched, "stopped");
+  } else {
+    assert.equal(harness.roster.get("w1")?.status, "active");
+  }
 });

@@ -331,3 +331,62 @@ test("a capped tail read points at a page that returns the older posts", async (
     range(1, 5),
   );
 });
+
+test("addressedOnly filters tail, since, and seqs reads to posts addressing the caller", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("w1", { spawner: "coordinator", depth: 1 }),
+      member("w2", { spawner: "coordinator", depth: 1 }),
+      member("h1", { spawner: "w1", depth: 2 }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  await store.postMessage({ member: "coordinator", text: "@w1 brief 1" }); // #1
+  await store.postMessage({ member: "coordinator", text: "@w2 brief 2" }); // #2
+  await store.postMessage({ member: "w2", text: "progress on unit 2" }); // #3
+  await store.postMessage({ member: "h1", text: "[done] helper finished" }); // #4 (addresses w1)
+  await store.postMessage({ member: "w1", text: "[done] unit 1 finished" }); // #5 (addresses coordinator)
+  await store.postMessage({ member: "w2", text: "@all heads up" }); // #6 (addresses all except w2)
+
+  assert.deepEqual(postSeqs(store.readPosts({ member: "w1", addressedOnly: true })), [1, 4, 6]);
+  assert.deepEqual(
+    postSeqs(store.readPosts({ member: "w1", since: 1, addressedOnly: true })),
+    [4, 6],
+  );
+  assert.deepEqual(
+    postSeqs(store.readPosts({ member: "w1", seqs: [1, 2, 3, 4], addressedOnly: true })),
+    [1, 4],
+  );
+  assert.deepEqual(
+    postSeqs(store.readPosts({ member: "coordinator", addressedOnly: true })),
+    [5, 6],
+  );
+});
+
+test("default tail read for a worker starts after its spawnSeq while explicit since/seqs still reach earlier posts", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("author", { spawner: "coordinator", depth: 1 }),
+      member("reviewer", { spawner: "coordinator", depth: 1, spawnSeq: 2 }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  await store.postMessage({ member: "coordinator", text: "@author build feature" }); // #1
+  await store.postMessage({ member: "author", text: "author discussion" }); // #2
+  await store.postMessage({ member: "coordinator", text: "@reviewer review diff" }); // #3
+  await store.postMessage({ member: "author", text: "more chatter" }); // #4
+
+  // Default tail read excludes #1 and #2 (<= spawnSeq 2).
+  assert.deepEqual(postSeqs(store.readPosts({ member: "reviewer" })), [3, 4]);
+  // Explicit since or seqs can still read earlier posts when requested.
+  assert.deepEqual(postSeqs(store.readPosts({ member: "reviewer", since: 0 })), [1, 2, 3, 4]);
+  assert.deepEqual(postSeqs(store.readPosts({ member: "reviewer", seqs: [1, 3] })), [1, 3]);
+  // Coordinator (no spawnSeq) still sees everything.
+  assert.deepEqual(postSeqs(store.readPosts({ member: "coordinator" })), [1, 2, 3, 4]);
+});

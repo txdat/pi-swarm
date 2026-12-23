@@ -318,8 +318,10 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         );
       }
       const limit = deps.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+      const exclude = new Set<string>([caller, ...(input.fork === undefined ? [] : [input.fork])]);
       const live = liveWorkerCount(deps.roster.members()) + (deps.runtime.reservedCount?.() ?? 0);
-      if (live + count > limit) {
+      const reclaimable = deps.runtime.reclaimableCount?.(exclude) ?? 0;
+      if (live + count - reclaimable > limit) {
         throw new Error(
           `cannot add ${count} worker${count === 1 ? "" : "s"}: ${live} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
         );
@@ -349,8 +351,13 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
           ? names.map(() => input.brief)
           : input.tasks.map((task) => taskBrief(input.brief, task));
       const workspace = input.workspace ?? "inherit";
-      const liveAfterFork =
+      let liveAfterFork =
         liveWorkerCount(deps.roster.members()) + (deps.runtime.reservedCount?.() ?? 0);
+      if (liveAfterFork + names.length > limit) {
+        await deps.runtime.reclaimSlots?.(liveAfterFork + names.length - limit, exclude);
+        liveAfterFork =
+          liveWorkerCount(deps.roster.members()) + (deps.runtime.reservedCount?.() ?? 0);
+      }
       if (liveAfterFork + names.length > limit) {
         throw new Error(
           `cannot add ${names.length} worker${names.length === 1 ? "" : "s"}: ${liveAfterFork} live (maxLiveWorkers ${limit}); kill a worker or raise maxLiveWorkers`,
@@ -493,7 +500,11 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
     async status(caller: string): Promise<SwarmStatus> {
       decide({ action: "status", caller: actor(caller) });
       const table = deps.board.memberTable();
-      return { title: deps.roster.title, ...table };
+      const members = table.members.map((row) => {
+        const lastActivityAt = deps.runtime.lastActivityAt?.(row.name);
+        return lastActivityAt === undefined ? row : { ...row, lastActivityAt };
+      });
+      return { title: deps.roster.title, ...table, members };
     },
 
     async models(caller: string, options?: { all?: boolean }): Promise<SwarmModels> {
@@ -535,21 +546,30 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       return { ...result, posts: result.posts.map((post) => expanded.get(post.seq) ?? post) };
     },
 
-    wait(caller: string, since: number | undefined, mentionsOnly?: boolean) {
+    wait(
+      caller: string,
+      since: number | undefined,
+      mentionsOnly?: boolean,
+      from?: readonly string[],
+    ) {
       activeActor(caller);
       const result = deps.board.wait({
         member: caller,
         ...(since === undefined ? {} : { since }),
         ...(mentionsOnly === undefined ? {} : { mentionsOnly }),
+        ...(from === undefined ? {} : { from }),
         scanFromCursor: true,
       });
+      const hasFrom = from?.some((name) => name.length > 0) === true;
       if (result.status === "unread") {
         const lastSeq = result.posts.at(-1)?.seq ?? 0;
         const seen = new Set(result.posts.map((post) => post.seq));
         deps.board.markDelivered(caller, seen);
         if (result.omitted !== undefined && result.omitted > 0) {
           // The cap's omission hint documents the older skipped posts: read_board can page them.
-          deps.board.advanceReadSeq(caller, result.head);
+          // With `from`, keep unread mentions from other members deliverable.
+          if (hasFrom) deps.board.advanceReadUntilMention(caller, result.head, seen);
+          else deps.board.advanceReadSeq(caller, result.head);
         } else if (lastSeq > 0) {
           // Every waking post at or before lastSeq is in this delivery (or was already read);
           // posts that do not wake this member may be crossed without losing a mention.
@@ -559,8 +579,8 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         // A `since` past the cursor skips posts unread; a skipped mention must stay deliverable.
         deps.board.advanceReadUntilMention(caller, result.since);
       }
-      // Parking, or asking for mentions only, is the member choosing what wakes it from here.
-      if (mentionsOnly !== false || result.status === "parked") {
+      // Parking, asking for mentions only, or scoping with `from` ends global catch-up.
+      if (mentionsOnly !== false || hasFrom || result.status === "parked") {
         if (caller === COORDINATOR) deps.endCoordinatorCatchUp?.();
         else deps.runtime.endCatchUp(caller);
       }
