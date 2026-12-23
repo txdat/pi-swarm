@@ -320,3 +320,133 @@ test("a tail or seqs read never moves the cursor past an unread mention, so swar
   store.readPosts({ member: "bob", since: 5 });
   assert.equal(store.counters("bob").readSeq, 30);
 });
+
+test("wait with from wakes only on posts from named members and preserves unread mentions from others", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("w1", { spawner: "coordinator", depth: 1 }),
+      member("w2", { spawner: "coordinator", depth: 1 }),
+      member("w3", { spawner: "coordinator", depth: 1 }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  await store.postMessage({ member: "w3", text: "@coordinator urgent from w3" }); // #1
+  fx.wakes.length = 0;
+
+  // Waiting on w1/w2 skips #1 without advancing readSeq past it.
+  const parked = store.wait({ member: "coordinator", from: ["w1", "w2"], scanFromCursor: true });
+  assert.deepEqual(parked, {
+    status: "parked",
+    since: 0,
+    mentionsOnly: false,
+    from: ["w1", "w2"],
+  });
+  assert.equal(store.counters("coordinator").readSeq, 0);
+
+  // w3 posting again does not wake the from=[w1,w2] park.
+  await store.postMessage({ member: "w3", text: "@coordinator still w3" }); // #2
+  assert.equal(fx.wakes.length, 0);
+  assert.equal(store.isParked("coordinator"), true);
+
+  // w2 posting (even without @coordinator) wakes the park.
+  await store.postMessage({ member: "w2", text: "progress from w2" }); // #3
+  assert.equal(fx.wakes.length, 1);
+  assert.equal(fx.wakes[0]?.member, "coordinator");
+  assert.deepEqual(
+    fx.wakes[0]?.posts.map((post) => post.seq),
+    [3],
+  );
+  // Unread mentions from w3 (#1, #2) are still deliverable on a normal wait.
+  const missed = store.wait({ member: "coordinator", scanFromCursor: true });
+  assert.equal(missed.status, "unread");
+  assert.deepEqual(missed.status === "unread" ? postSeqs(missed) : [], [1, 2]);
+});
+
+test("wait with from and explicit mentionsOnly: true requires both sender and addressing", async (t) => {
+  const fx = await createBoardFixture({
+    members: [coordinator(), member("w1", { spawner: "coordinator", depth: 1 })],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  const parked = store.wait({ member: "coordinator", from: ["w1"], mentionsOnly: true });
+  assert.deepEqual(parked, {
+    status: "parked",
+    since: 0,
+    mentionsOnly: true,
+    from: ["w1"],
+  });
+
+  await store.postMessage({ member: "w1", text: "plain chatter" }); // #1
+  assert.equal(fx.wakes.length, 0);
+
+  await store.postMessage({ member: "w1", text: "[done] finished" }); // #2
+  assert.equal(fx.wakes.length, 1);
+  assert.deepEqual(
+    fx.wakes[0]?.posts.map((post) => post.seq),
+    [2],
+  );
+});
+
+test("from-scoped park reports mentionsOnly: true in parkState/memberTable, rejects blank names, and marks capped omitted posts delivered", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("w1", { spawner: "coordinator", depth: 1 }),
+      member("w3", { spawner: "coordinator", depth: 1 }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  assert.throws(
+    () => store.wait({ member: "coordinator", from: ["", "  "] }),
+    /requires at least one non-empty member name/,
+  );
+
+  store.wait({ member: "coordinator", from: ["w1"] });
+  assert.deepEqual(store.parkState("coordinator"), { since: 0, mentionsOnly: true });
+  assert.equal(statusOf(store.memberTable(), "coordinator")?.parkedMode, "mentions");
+  store.unregisterWait("coordinator");
+
+  // #1 is an unread mention from w3; #2..#31 are 30 posts from w1 (> MAX_WAIT_POSTS = 25).
+  await store.postMessage({ member: "w3", text: "@coordinator urgent" });
+  for (let seq = 2; seq <= 31; seq += 1) {
+    await store.postMessage({ member: "w1", text: `m${seq}` });
+  }
+
+  const first = store.wait({ member: "coordinator", from: ["w1"], scanFromCursor: true });
+  assert.equal(first.status, "unread");
+  if (first.status === "unread") {
+    assert.equal(first.omitted, 5);
+    assert.equal(first.posts[0]?.seq, 7);
+    assert.equal(first.posts.at(-1)?.seq, 31);
+    store.markDelivered(
+      "coordinator",
+      first.posts.map((post) => post.seq),
+    );
+    store.advanceReadUntilMention(
+      "coordinator",
+      first.head,
+      new Set(first.posts.map((post) => post.seq)),
+    );
+  }
+  assert.equal(store.counters("coordinator").readSeq, 0);
+
+  // Second from=["w1"] wait parks instead of re-delivering the 5 omitted posts (#2..#6).
+  const second = store.wait({ member: "coordinator", from: ["w1"], scanFromCursor: true });
+  assert.deepEqual(second, {
+    status: "parked",
+    since: 0,
+    mentionsOnly: false,
+    from: ["w1"],
+  });
+
+  // Unread mention from w3 (#1) is still deliverable on a normal wait.
+  const missed = store.wait({ member: "coordinator", scanFromCursor: true });
+  assert.equal(missed.status, "unread");
+  assert.deepEqual(missed.status === "unread" ? postSeqs(missed) : [], [1]);
+});

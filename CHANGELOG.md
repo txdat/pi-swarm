@@ -8,6 +8,15 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.4.7] - 2026-12-23
+
+### Added
+
+- **Auto-hibernate idle `[done]` workers on `maxLiveWorkers` saturation:** when spawning or reviving hits `maxLiveWorkers`, `WorkerRuntime` LRU-hibernates idle `waiting` workers that have posted `[done]` (and have a `sessionFile`) to `stopped`, preserving their session history and park state for transparent revival on later mentions without manual `kill`.
+- **Live worker activity (`active`) in `status`:** `WorkerRuntime` tracks in-memory `lastActivityAt` on session events, dispatches, and posts (zero disk I/O), and `status` renders an `active` elapsed-time column beside `lastPost` to distinguish active work from stalled workers.
+- **Unaddressed worker post warning:** `post_message` warns non-monitor workers when a post has neither an `@mention` nor a leading `[done]` and does not wake their spawner.
+- **Member-scoped `read_board` and `swarm_wait` filtering:** `read_board` adds `addressed_only: true` (bounded reverse tail / early-exit scan) and defaults worker tail reads to start after `spawnSeq`; `swarm_wait` adds `from: string[]` to wait on specific members without dropping unread mentions from others or widening into a global anything-mode park.
+
 ## [0.4.6] - 2026-12-21
 
 ### Fixed

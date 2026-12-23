@@ -75,7 +75,12 @@ export interface SwarmActionHandler {
     caller: string,
     input: Omit<ReadBoardInput, "member">,
   ): { kind: "posts"; head: number; cursor: number | null; posts: BoardPost[]; notice?: string };
-  wait(caller: string, since: number | undefined, mentionsOnly?: boolean): WaitResult;
+  wait(
+    caller: string,
+    since: number | undefined,
+    mentionsOnly?: boolean,
+    from?: readonly string[],
+  ): WaitResult;
 }
 
 export interface WorkerToolBinding {
@@ -114,11 +119,15 @@ const readParameters = Type.Object({
   limit: Type.Optional(Type.Number({ maximum: MAX_READ_POSTS })),
   seqs: Type.Optional(Type.Array(Type.Number(), { maxItems: MAX_READ_POSTS })),
   status: Type.Optional(Type.Boolean()),
+  addressed_only: Type.Optional(Type.Boolean()),
 });
 
 const waitParameters = Type.Object({
   since: Type.Optional(Type.Number()),
   mentions_only: Type.Optional(Type.Boolean()),
+  from: Type.Optional(
+    Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_READ_POSTS }),
+  ),
 });
 
 const textResult = (text: string) => ({
@@ -145,6 +154,17 @@ const formatPosts = (head: number, posts: readonly BoardPost[]): string => {
   return `head: ${head} | cursor: ${cursor}\n${posts.map(formatPostLine).join("\n")}`;
 };
 
+const formatElapsed = (sinceMs: number | undefined, nowMs = Date.now()): string => {
+  if (sinceMs === undefined) return "-";
+  const seconds = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+};
+
 const formatRow = (m: RosterRow): string => {
   const from = m.spawner === null ? "-" : `${m.spawner}(d${m.depth})`;
   const model = m.model ?? "-";
@@ -155,7 +175,8 @@ const formatRow = (m: RosterRow): string => {
       : `${m.parkedOn}(${m.parkedMode === "anything" ? "any" : "mentions"})`;
   const time = m.lastPostTs ? m.lastPostTs.slice(11, 16) : "";
   const last = m.lastPostSeq === 0 ? "-" : `#${m.lastPostSeq}${time ? `@${time}` : ""}`;
-  return `${m.name}  ${m.state}  ${from}  ${model}  ${ws}  ${park}  ${m.readSeq}  ${last}`;
+  const active = formatElapsed(m.lastActivityAt);
+  return `${m.name}  ${m.state}  ${from}  ${model}  ${ws}  ${park}  ${m.readSeq}  ${last}  ${active}`;
 };
 
 export const MAX_STATUS_ROWS = 40;
@@ -183,14 +204,17 @@ export const formatStatusTable = (table: SwarmStatus): string => {
       : table.members;
   const rows = ordered.slice(0, MAX_STATUS_ROWS).map(formatRow);
   if (ordered.length > rows.length) rows.push(`… (${ordered.length - rows.length} more)`);
-  return `${header}\nname  state  from  model  workspace  park  read  lastPost\n${rows.join("\n")}`;
+  return `${header}\nname  state  from  model  workspace  park  read  lastPost  active\n${rows.join("\n")}`;
 };
 
 const formatWait = (wait: WaitResult): string => {
   if (wait.status === "parked") {
-    return wait.note === undefined
-      ? `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly})`
-      : `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly}) — ${wait.note}`;
+    const fromPart =
+      wait.from !== undefined && wait.from.length > 0
+        ? `, from=${summarizeNames(wait.from, 10)}`
+        : "";
+    const base = `parked (since=${wait.since}, mentions_only=${wait.mentionsOnly}${fromPart})`;
+    return wait.note === undefined ? base : `${base} — ${wait.note}`;
   }
   const body = formatPosts(wait.head, wait.posts);
   if (wait.omitted === undefined || wait.omitted === 0) return body;
@@ -316,7 +340,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "read_board",
     label: "Read Board",
     description:
-      "Read board posts: 20 newest without `since`, up to `limit` (default 50) after `since` (pass `cursor` to page without skipping), or exact `seqs`; `status: true` returns the status table.",
+      "Read board posts: 20 newest without `since` (after your spawn seq for workers), up to `limit` (default 50) after `since` (pass `cursor` to page without skipping), or exact `seqs`; `addressed_only: true` filters to posts addressing you; `status: true` returns the status table.",
     parameters: readParameters,
     execute: async (_toolCallId, params) => {
       if (params.status === true) {
@@ -326,6 +350,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
         ...(params.since === undefined ? {} : { since: params.since }),
         ...(params.limit === undefined ? {} : { limit: params.limit }),
         ...(params.seqs === undefined ? {} : { seqs: params.seqs }),
+        ...(params.addressed_only === undefined ? {} : { addressedOnly: params.addressed_only }),
       });
       const body = formatPosts(res.head, res.posts);
       return textResult(res.notice === undefined ? body : `${body}\n${res.notice}`);
@@ -336,10 +361,10 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm_wait",
     label: "Swarm Wait",
     description:
-      "Park on posts after your read cursor, or after `since` if it is later (`mentions_only` default true); never returns posts you already read (re-read with `read_board`). Returns unread posts or parked status immediately; once parked, end your turn to wait (never `sleep`).",
+      "Park on posts after your read cursor, or after `since` if it is later (`mentions_only` default true, or false when `from` is set to wait on specific members); never returns posts you already read (re-read with `read_board`). Returns unread posts or parked status immediately; once parked, end your turn to wait (never `sleep`).",
     parameters: waitParameters,
     execute: async (_toolCallId, params) =>
-      textResult(formatWait(actions.wait(caller, params.since, params.mentions_only))),
+      textResult(formatWait(actions.wait(caller, params.since, params.mentions_only, params.from))),
   };
 
   return [swarm, postMessage, readBoard, swarmWait];

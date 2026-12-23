@@ -176,3 +176,69 @@ test("a member's own post never wakes it", async (t) => {
   await store.postMessage({ member: "coordinator", text: "plain" });
   assert.equal(fx.wakes.filter((wake) => wake.member === "bob").length, 1);
 });
+
+test("a non-monitor worker post with neither @mention nor leading [done] warns its caller", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("w1", { spawner: "coordinator", depth: 1 }),
+      member("h1", { spawner: "w1", depth: 2 }),
+      member("dead", { state: "killed", spawner: "coordinator", depth: 1 }),
+      member("h2", { spawner: "dead", depth: 2 }),
+      member("monitor", { spawner: "coordinator", depth: 1 }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  const w1Plain = await store.postMessage({ member: "w1", text: "wrote note.md" });
+  assert.deepEqual(w1Plain.warnings, [
+    "no @mention or leading [done] — nobody was woken (mention @coordinator or start with [done])",
+  ]);
+
+  const h1Plain = await store.postMessage({ member: "h1", text: "helper update" });
+  assert.deepEqual(h1Plain.warnings, [
+    "no @mention or leading [done] — nobody was woken (mention @w1 or start with [done])",
+  ]);
+
+  const h2Plain = await store.postMessage({ member: "h2", text: "orphan update" });
+  assert.deepEqual(h2Plain.warnings, [
+    "no @mention or leading [done] — nobody was woken (mention @coordinator or start with [done])",
+  ]);
+
+  // Leading [done], explicit @mention, coordinator posts, and monitor posts do not warn.
+  assert.deepEqual(
+    (await store.postMessage({ member: "w1", text: "[done] finished" })).warnings,
+    [],
+  );
+  assert.deepEqual(
+    (await store.postMessage({ member: "w1", text: "@coordinator finished" })).warnings,
+    [],
+  );
+  assert.deepEqual(
+    (await store.postMessage({ member: "coordinator", text: "general note" })).warnings,
+    [],
+  );
+  assert.deepEqual(
+    (await store.postMessage({ member: "monitor", text: "quiet check" })).warnings,
+    [],
+  );
+
+  // When a mentions_only: false subscriber (e.g. monitor) is woken, the warning states @coordinator
+  // was not woken rather than claiming nobody was woken; when coordinator itself is woken, no warning.
+  assert.equal(
+    store.wait({ member: "monitor", since: store.head(), mentionsOnly: false }).status,
+    "parked",
+  );
+  const wokenMonitor = await store.postMessage({ member: "w1", text: "status update" });
+  assert.deepEqual(wokenMonitor.warnings, [
+    "no @mention or leading [done] — @coordinator was not woken (mention @coordinator or start with [done])",
+  ]);
+
+  assert.equal(
+    store.wait({ member: "coordinator", since: store.head(), mentionsOnly: false }).status,
+    "parked",
+  );
+  const wokenCoord = await store.postMessage({ member: "w1", text: "another update" });
+  assert.deepEqual(wokenCoord.warnings, []);
+});
