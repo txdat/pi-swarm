@@ -173,7 +173,6 @@ test("both tables report identical compact rows for every live member", async (t
 
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 6, mentions_only: false })]),
-    fauxAssistantMessage("parked"),
   ]);
   await instance.call("swarm", {
     action: "add",
@@ -215,10 +214,7 @@ test("a model switch resumes a parked worker and auto-parks again on settle", as
   t.after(harness.cleanup);
   const instance = await harness.start();
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("parked"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })])]);
   await instance.call("swarm", {
     action: "add",
     name: "w1",

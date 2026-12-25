@@ -8,6 +8,17 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.4.8] - 2026-12-25
+
+### Changed
+
+- **Parking costs no extra model turn:** a `swarm_wait` that parks now ends the turn itself (Pi's `terminate` hint) instead of paying for one more response that only says it is waiting. A wait that returns posts, or one called alongside other tools, continues as before.
+- **The worker name rule is in the `swarm` tool schema:** `name` states the allowed characters and the 24-character limit, so a model need not learn it from a rejected `add`.
+
+### Fixed
+
+- **Git hashes are no longer read as mentions:** `@e715b2d` in a post drew an `unknown mention` warning; a hash that names no member is now plain text.
+
 ## [0.4.7] - 2026-12-23
 
 ### Added

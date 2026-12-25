@@ -182,6 +182,8 @@ const DONE_PREFIX = /^\[done\](?:\s|$)/;
 export const isDonePost = (text: string): boolean => DONE_PREFIX.test(text.trim());
 const COORDINATOR = "coordinator";
 const MENTION = /(?<![A-Za-z0-9_.%+\\/@-])@([a-z0-9][a-z0-9_-]*)/g;
+/** An abbreviated or full git hash, as in `test @e715b2d`; at least one digit keeps words out. */
+const GIT_HASH = /^(?=[a-f]*\d)[0-9a-f]{7,40}$/;
 const FENCE = /^[ \t]*(`{3,}|~{3,})/;
 
 function tailCount(limit: number): number {
@@ -440,7 +442,14 @@ export class BoardStore {
   postMessage(input: PostInput): Promise<PostReceipt> {
     if (this.#closed) return Promise.reject(new Error("the board is closed"));
     const offload = input.offload !== false && input.text.length > MAX_POST_CHARS;
-    const mentions = addressedNames(input.text).filter((name) => name !== input.member);
+    const members = this.#lazyMembers();
+    // A hash that names no member is a commit reference, not a mistyped mention.
+    const mentions = addressedNames(input.text).filter(
+      (name) =>
+        name !== input.member &&
+        (!GIT_HASH.test(name) ||
+          members().some((member) => matchesMentionToken(name, member.name))),
+    );
     return new Promise<PostReceipt>((resolve, reject) => {
       this.#pendingWrites.push({
         member: input.member,
@@ -1248,7 +1257,7 @@ export class BoardStore {
     return mentionsOnly ? this.#addresses(name, post, members) : true;
   }
 
-  /** The member list, read at most once per scan and only if a `[done]` post needs its lineage. */
+  /** The member list, read at most once per scan and only if something in it needs the list. */
   #lazyMembers(): () => readonly BoardMember[] {
     let members: readonly BoardMember[] | undefined;
     return () => {

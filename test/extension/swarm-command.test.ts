@@ -35,10 +35,7 @@ const fakeTui = (): TUI => ({ requestRender: () => undefined }) as unknown as TU
 const sorted = (values: readonly string[]): string[] => [...values].sort();
 
 /** A worker turn that parks itself, so no silent-worker notice moves the board the UI shows. */
-const standingBy = (text: string) => [
-  fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
-  fauxAssistantMessage(text),
-];
+const standingBy = () => [fauxAssistantMessage([fauxToolCall("swarm_wait", {})])];
 
 const spawn = async (instance: ExtensionInstance, model: string, name: string): Promise<void> => {
   await instance.call("swarm", { action: "add", name, brief: "work", model });
@@ -200,7 +197,7 @@ test("/swarm with no goal activates visibly and dispatches nothing", async (t) =
 test("the widget and status mount only for an active swarm in the TUI", async (t) => {
   const mounted = await createExtensionHarness();
   t.after(mounted.cleanup);
-  mounted.respond(standingBy("acknowledged"));
+  mounted.respond(standingBy());
   const tui = await mounted.start({ mode: "tui" });
   await spawn(tui, mounted.modelRef, "w1");
   await mounted.sessionFor("w1").waitForIdle();
@@ -262,7 +259,7 @@ const spawnTwo = async (
   instance: ExtensionInstance,
   title: string,
 ): Promise<void> => {
-  harness.respond([...standingBy("acknowledged"), ...standingBy("ready")]);
+  harness.respond([...standingBy(), ...standingBy()]);
   await spawn(instance, harness.modelRef, "w1");
   await harness.sessionFor("w1").waitForIdle();
   await spawn(instance, harness.modelRef, "w2");
@@ -436,7 +433,7 @@ const deferredTui = (): { tui: TUI; next: () => Promise<void>; count: () => numb
 test("the mounted widget refreshes on board and roster changes without waiting for the interval", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
-  harness.respond(standingBy("acknowledged"));
+  harness.respond(standingBy());
   const instance = await harness.start({ mode: "tui" });
   await spawn(instance, harness.modelRef, "w1");
   await harness.sessionFor("w1").waitForIdle();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { rm, stat } from "node:fs/promises";
 import test from "node:test";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { createAgentSession } from "@earendil-works/pi-coding-agent";
 import {
   addWorker,
@@ -28,8 +28,10 @@ test("a stopped worker revives from its session file with its history and the wa
   t.after(harness.cleanup);
 
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("the first turn is done"),
+    fauxAssistantMessage([
+      fauxText("the first turn is done"),
+      fauxToolCall("swarm_wait", { since: 1 }),
+    ]),
   ]);
   await addWorker(harness, { name: "w1", brief: "remember the plan" });
   await idle(harness, "w1");
@@ -85,10 +87,7 @@ test("a mention of a stopped worker that cannot be revived notifies the swarm", 
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("parked"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })])]);
   await addWorker(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
   const parked = await awaitRow(
@@ -119,8 +118,7 @@ test("a revival past the live-worker cap is refused and retried once a slot is f
   t.after(harness.cleanup);
 
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("parked"),
+    fauxAssistantMessage([fauxText("parked"), fauxToolCall("swarm_wait", { since: 1 })]),
     fauxAssistantMessage("holding the slot"),
     fauxAssistantMessage("back on the plan"),
   ]);
@@ -167,10 +165,8 @@ test("two mentions sharing one free slot open one revival and refuse the other",
   t.after(harness.cleanup);
 
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("parked"),
+    fauxAssistantMessage([fauxText("parked"), fauxToolCall("swarm_wait", { since: 1 })]),
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 2 })]),
-    fauxAssistantMessage("parked"),
     fauxAssistantMessage("awake"),
   ]);
   await addWorker(harness, { name: "w1", brief: "first" });

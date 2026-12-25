@@ -133,10 +133,7 @@ test("tools return compact text outputs for post_message, read_board, swarm_wait
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
   // The worker parks itself, so no silent-worker notice lands among the posts below.
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("ready"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })])]);
 
   const addText = await callTool(harness, "coordinator", "swarm", {
     action: "add",

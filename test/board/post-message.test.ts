@@ -25,6 +25,56 @@ test("postMessage records mentions and warns about unresolved targets", async (t
   assert.deepEqual(lines[0].mentions, ["bob", "all", "ghost", "dead"]);
 });
 
+test("a git hash is a mention only when it names a member", async (t) => {
+  const fx = await createBoardFixture({
+    members: [
+      coordinator(),
+      member("w1", { spawner: "coordinator", depth: 1 }),
+      member("abc1234", { state: "waiting" }),
+    ],
+  });
+  t.after(fx.cleanup);
+  const store = await fx.open();
+
+  const cited = await store.postMessage({
+    member: "w1",
+    text: "[done] @coordinator red @e715b2d pass; tip @d9403c933f50c2e069dea2a3dcede8a0a02503af",
+  });
+  assert.deepEqual([cited.mentions, cited.warnings], [["coordinator"], []]);
+
+  // Hashes alone address no one, so the unaddressed-post warning still fires.
+  const unaddressed = await store.postMessage({ member: "w1", text: "red @e715b2d pass" });
+  assert.equal(unaddressed.warnings.length, 1);
+  assert.match(unaddressed.warnings[0], /^no @mention or leading \[done\]/);
+
+  const named = await store.postMessage({ member: "coordinator", text: "@abc1234 go @defaced" });
+  assert.deepEqual(named.mentions, ["abc1234", "defaced"]);
+  assert.deepEqual(named.warnings, ["unknown mention @defaced"]);
+});
+
+test("citing many git hashes reads the member list no more often than citing one", async (t) => {
+  const fx = await createBoardFixture({ members: [coordinator(), member("w1")] });
+  t.after(fx.cleanup);
+  let reads = 0;
+  const store = await fx.open({
+    members: () => {
+      reads += 1;
+      return fx.members;
+    },
+  });
+  const readsFor = async (count: number): Promise<number> => {
+    const hashes = Array.from({ length: count }, (_, i) => `@${(0xabc0000 + i).toString(16)}`);
+    reads = 0;
+    const receipt = await store.postMessage({
+      member: "w1",
+      text: `[done] @coordinator ${hashes.join(" ")}`,
+    });
+    assert.deepEqual(receipt.mentions, ["coordinator"]);
+    return reads;
+  };
+  assert.equal(await readsFor(50), await readsFor(1));
+});
+
 test("a huge mention list is bounded on the stored post while every live target still routes (F86)", async (t) => {
   const fx = await createBoardFixture({
     members: [coordinator(), member("bob", { state: "waiting" })],
