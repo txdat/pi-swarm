@@ -159,10 +159,7 @@ test("briefs and wakeups are dispatched with prompt templates disabled and #seq 
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("first"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })])]);
   await add(harness, { name: "w1", brief: "/literal-brief" });
   await idle(harness, "w1");
 
@@ -207,7 +204,6 @@ test("explicit swarm_wait keeps its mode while plain settle auto-parks mentions-
 
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3, mentions_only: false })]),
-    fauxAssistantMessage("parked now"),
   ]);
   await add(harness, { name: "w1", brief: "wait" });
   await idle(harness, "w1");
@@ -227,6 +223,8 @@ test("explicit swarm_wait keeps its mode while plain settle auto-parks mentions-
   assert.ok(session !== undefined);
   const toolResults = transcriptText(session, "toolResult");
   assert.deepEqual(toolResults, ["parked (since=3, mentions_only=false)"]);
+  // The park ended the run: the model was not asked for a closing reply.
+  assert.equal(session.messages.at(-1)?.role, "toolResult");
 });
 
 test("a monitor that parks with mentions_only: false wakes on an unmentioned post", async (t) => {
@@ -235,7 +233,6 @@ test("a monitor that parks with mentions_only: false wakes on an unmentioned pos
 
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
-    fauxAssistantMessage("parked for any post"),
   ]);
   await add(harness, { name: "monitor", brief: "watch" });
   await idle(harness, "monitor");
@@ -301,7 +298,11 @@ test("a post that arrives before the settle is dispatched once after it", async 
   t.after(harness.cleanup);
 
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
+    // A second tool call keeps the turn going after the park.
+    fauxAssistantMessage([
+      fauxToolCall("swarm_wait", { since: 1 }),
+      fauxToolCall("read_board", { status: true }),
+    ]),
     async () => {
       await harness.runtime.post("coordinator", "@w1 race");
       return fauxAssistantMessage("settling");
@@ -703,10 +704,7 @@ test("a worker that posts its result, or parks itself, sends no silent-worker no
   await add(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })]),
-    fauxAssistantMessage("parked"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })])]);
   await add(harness, { name: "w2", brief: "wait for a mention" });
   await idle(harness, "w2");
   await awaitRow(harness, "w2", (member) => member.state === "waiting");
@@ -833,10 +831,7 @@ test("a failed turn after its spawner was killed notifies the coordinator", asyn
   await add(harness, { name: "w1", brief: "lead" });
   await idle(harness, "w1");
   await awaitSilentNotice(harness.swarmDir, "w1");
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })]),
-    fauxAssistantMessage("helper parked"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 3 })])]);
   await harness.actions.add("w1", { name: "h1", brief: "help", model: MODEL });
   await idle(harness, "h1");
   await awaitRow(harness, "h1", (member) => member.state === "waiting" && member.parkedOn === 3);
@@ -864,10 +859,7 @@ test("kill tears down one member and leaves the helper manageable", async (t) =>
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("parked now"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })])]);
   await add(harness, { name: "w1", brief: "wait", workspace: "share" });
   await idle(harness, "w1");
   assert.equal((await status(harness)).members.find((member) => member.name === "w1")?.parkedOn, 1);
@@ -911,10 +903,7 @@ test("a denied kill changes no roster, board, or park state", async (t) => {
   await add(harness, { name: "w2", brief: "peer" });
   await idle(harness, "w2");
   await awaitSilentNotice(harness.swarmDir, "w2");
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 5 })]),
-    fauxAssistantMessage("parked"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 5 })])]);
   await harness.actions.add("w1", { name: "h1", brief: "help", model: MODEL });
   await idle(harness, "h1");
 
@@ -1379,6 +1368,8 @@ test("a swarm_wait whose since skips a mid-turn mention returns it instead of lo
   );
   assert.equal(harness.board.counters("w1").readSeq, 2);
   assert.equal((harness.prompts.get("w1") ?? []).length, 1);
+  // A wait that returned posts leaves the turn running so the model can act on them.
+  assert.deepEqual(transcriptText(session, "assistant").at(-1), "brief done");
 });
 
 test("a read mention in an anything-mode turn does not keep the worker watching", async (t) => {
@@ -1387,7 +1378,6 @@ test("a read mention in an anything-mode turn does not keep the worker watching"
 
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
-    fauxAssistantMessage("parked for any post"),
   ]);
   await add(harness, { name: "w1", brief: "watch" });
   await idle(harness, "w1");

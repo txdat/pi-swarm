@@ -88,10 +88,7 @@ test("switching a waiting worker switches its session and wakes it to resume", a
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("parked"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })])]);
   await addWorker(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn === 1);

@@ -642,10 +642,7 @@ test("restore wake with >25 unread posts surfaces omitted-posts hint for worker 
   await writeFile(path.join(harness.swarmDir, "board.jsonl"), boardFile(lines));
 
   // w1 parks itself, so no silent-worker notice joins the coordinator's capped burst.
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
-    fauxAssistantMessage("caught up"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", {})])]);
   const second = await harness.start({ sessionId: harness.sessionId });
   await waitFor(
     () => (harness.prompts.get("w1") ?? []).length,

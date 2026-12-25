@@ -122,10 +122,7 @@ test("the post observer does not hand a post back to the member that wrote it", 
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   // w1 parks itself, so no silent-worker notice reaches the coordinator.
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
-    fauxAssistantMessage("acknowledged"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", {})])]);
   const instance = await harness.start();
   await instance.call("swarm", {
     action: "add",
@@ -156,10 +153,7 @@ test("the post observer does not hand a post back to the member that wrote it", 
 test("a parked worker is woken exactly once by a mention and the post counts as read", async (t) => {
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })]),
-    fauxAssistantMessage("parked"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1 })])]);
   const instance = await harness.start();
   await instance.call("swarm", {
     action: "add",
@@ -654,9 +648,7 @@ test("rapid sibling @coordinator posts coalesce into a single swarm_wake sendMes
   // Each worker parks itself, so no silent-worker notice reaches the coordinator under test.
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
-    fauxAssistantMessage("ready-1"),
     fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
-    fauxAssistantMessage("ready-2"),
   ]);
   const instance = await harness.start();
   await instance.call("swarm", { action: "add", name: "w1", brief: "s1", model: harness.modelRef });
@@ -746,9 +738,7 @@ test("mid-turn read_board or swarm_wait suppresses redundant swarm_wake follow-u
   // Each worker parks itself, so no silent-worker notice reaches the coordinator under test.
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
-    fauxAssistantMessage("ready-1"),
     fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
-    fauxAssistantMessage("ready-2"),
   ]);
   const instance = await harness.start();
   await instance.call("swarm", { action: "add", name: "w1", brief: "s1", model: harness.modelRef });
@@ -800,8 +790,10 @@ test("a parked monitor's own alert posts no prompt and the next plain post wakes
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "alert" })]),
+    fauxAssistantMessage([
+      fauxToolCall("swarm_wait", { since: 1, mentions_only: false }),
+      fauxToolCall("post_message", { text: "alert" }),
+    ]),
     fauxAssistantMessage("standing by"),
   ]);
   const instance = await harness.start();
@@ -866,7 +858,6 @@ test("posts made during an anything-park wake turn reach the worker when it ends
   t.after(harness.cleanup);
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
-    fauxAssistantMessage("parked"),
   ]);
   const instance = await harness.start();
   await instance.call("swarm", {
@@ -1003,7 +994,6 @@ test("a mentions-only swarm_wait ends a worker's catch-up", async (t) => {
   t.after(harness.cleanup);
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
-    fauxAssistantMessage("parked"),
   ]);
   const instance = await harness.start();
   await instance.call("swarm", {
@@ -1021,7 +1011,11 @@ test("a mentions-only swarm_wait ends a worker's catch-up", async (t) => {
     release = resolve;
   });
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 2 })]),
+    // A second tool call keeps the turn going after the park.
+    fauxAssistantMessage([
+      fauxToolCall("swarm_wait", { since: 2 }),
+      fauxToolCall("read_board", { status: true }),
+    ]),
     async () => {
       reparked = true;
       await held;
@@ -1087,7 +1081,6 @@ test("a catch-up counts each omitted post once", async (t) => {
   t.after(harness.cleanup);
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
-    fauxAssistantMessage("parked"),
   ]);
   const instance = await harness.start();
   await instance.call("swarm", {
@@ -1105,7 +1098,11 @@ test("a catch-up counts each omitted post once", async (t) => {
     release = resolve;
   });
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 2, mentions_only: false })]),
+    // A second tool call keeps the turn going after the park.
+    fauxAssistantMessage([
+      fauxToolCall("swarm_wait", { since: 2, mentions_only: false }),
+      fauxToolCall("read_board", { status: true }),
+    ]),
     async () => {
       reparked = true;
       await held;

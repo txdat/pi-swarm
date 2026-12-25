@@ -153,7 +153,6 @@ test("a shutdown during a turn an anything park started keeps the mode for reviv
   });
   harness.respond([
     fauxAssistantMessage([fauxToolCall("swarm_wait", { mentions_only: false })]),
-    fauxAssistantMessage("parked"),
     async () => {
       started = true;
       await held;

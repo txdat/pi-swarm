@@ -16,7 +16,7 @@ import {
   type WaitResult,
 } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
-import { clipText, MAX_BATCH_WORKERS } from "./names.ts";
+import { clipText, MAX_BATCH_WORKERS, MAX_NAME_LENGTH } from "./names.ts";
 import type { RosterState } from "./roster.ts";
 import type { KilledWorker, SpawnedWorker } from "./worker-runtime.ts";
 
@@ -97,7 +97,9 @@ const swarmParameters = Type.Object({
     Type.Literal("kill"),
     Type.Literal("title"),
   ]),
-  name: Type.Optional(Type.String()),
+  name: Type.Optional(
+    Type.String({ description: `lowercase a-z, 0-9, _ or -; at most ${MAX_NAME_LENGTH} chars` }),
+  ),
   brief: Type.Optional(Type.String()),
   model: Type.Optional(Type.String()),
   workspace: Type.Optional(
@@ -361,10 +363,15 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm_wait",
     label: "Swarm Wait",
     description:
-      "Park on posts after your read cursor, or after `since` if it is later (`mentions_only` default true, or false when `from` is set to wait on specific members); never returns posts you already read (re-read with `read_board`). Returns unread posts or parked status immediately; once parked, end your turn to wait (never `sleep`).",
+      "Park on posts after your read cursor, or after `since` if it is later (`mentions_only` default true, or false when `from` is set to wait on specific members); never returns posts you already read (re-read with `read_board`). Returns unread posts or parked status immediately; parking ends your turn, so call it last and alone (never `sleep`).",
     parameters: waitParameters,
-    execute: async (_toolCallId, params) =>
-      textResult(formatWait(actions.wait(caller, params.since, params.mentions_only, params.from))),
+    execute: async (_toolCallId, params) => {
+      const wait = actions.wait(caller, params.since, params.mentions_only, params.from);
+      const result = textResult(formatWait(wait));
+      // Parked means nothing is left to do: end the run here instead of paying for one more model
+      // turn. Pi ignores this when another tool call in the same batch still needs an answer.
+      return wait.status === "parked" ? { ...result, terminate: true } : result;
+    },
   };
 
   return [swarm, postMessage, readBoard, swarmWait];

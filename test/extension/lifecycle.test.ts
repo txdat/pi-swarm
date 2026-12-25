@@ -589,10 +589,7 @@ test("a settle never replaces an explicit swarm_wait with mentions_only false", 
   const harness = await createExtensionHarness();
   t.after(harness.cleanup);
   // w1 parks itself, so no silent-worker notice wakes the coordinator under test.
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("swarm_wait", {})]),
-    fauxAssistantMessage("acknowledged"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("swarm_wait", {})])]);
   const instance = await harness.start();
   await spawn(instance, harness.modelRef, "w1");
   await harness.sessionFor("w1").waitForIdle();
