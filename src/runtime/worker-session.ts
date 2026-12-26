@@ -108,6 +108,28 @@ const THINKING_LEVELS: ReadonlySet<string> = new Set<WorkerThinkingLevel>([
 export const isWorkerThinkingLevel = (v: unknown): v is WorkerThinkingLevel =>
   typeof v === "string" && THINKING_LEVELS.has(v);
 
+/**
+ * The session surface the worker runtime drives. A structural type is used instead of `AgentSession`
+ * or a wrapper: a cast hides a missing member until runtime, and a wrapper adds a layer that every
+ * read passes through. Pi's session satisfies it unchanged.
+ */
+export interface WorkerSession {
+  prompt: AgentSession["prompt"];
+  sendCustomMessage: AgentSession["sendCustomMessage"];
+  abort: AgentSession["abort"];
+  waitForIdle: AgentSession["waitForIdle"];
+  subscribe: AgentSession["subscribe"];
+  setModel: AgentSession["setModel"];
+  messages: AgentSession["messages"];
+  model: AgentSession["model"];
+  sessionId: AgentSession["sessionId"];
+  sessionFile: AgentSession["sessionFile"];
+  isStreaming: AgentSession["isStreaming"];
+  state: Pick<AgentSession["state"], "streamingMessage" | "pendingToolCalls">;
+  setThinkingLevel(level: WorkerThinkingLevel): void | Promise<void>;
+  dispose(graceMs?: number): void | Promise<void>;
+}
+
 interface ModelIdentity {
   provider: string;
   id: string;
@@ -498,7 +520,7 @@ const createWorkerSession = async (
     worker: WorkerPromptContext;
   },
   sessionManager: SessionManager,
-): Promise<AgentSession> => {
+): Promise<WorkerSession> => {
   const settingsManager = SettingsManager.create(input.cwd, config.agentDir);
   const extensionOptions = workerExtensionLoaderOptions(config.workerExtensions);
   const result = await runInWorkerSpawnContext(async () => {
@@ -531,13 +553,13 @@ const createWorkerSession = async (
 export const startWorkerSession = (
   config: WorkerSessionConfig,
   input: StartWorkerSessionInput,
-): Promise<AgentSession> =>
+): Promise<WorkerSession> =>
   createWorkerSession(config, input, sessionManagerFor(config.sessionDir, input));
 
 export const reopenWorkerSession = (
   config: WorkerSessionConfig,
   input: ReopenWorkerSessionInput,
-): Promise<AgentSession> =>
+): Promise<WorkerSession> =>
   createWorkerSession(
     config,
     input,
