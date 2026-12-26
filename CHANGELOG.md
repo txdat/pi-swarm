@@ -8,6 +8,17 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.5.0] - 2026-12-26
+
+### Added
+
+- **Run a swarm worker on `agy` over ACP (`agy#<model>[:<thinking>]`):** writing a worker's `model` with the `agy#` prefix runs it on the user's `agy` CLI instead of a Pi session, keeping the prefix in `roster.json` for revival. Each turn's last reply text is posted automatically to its spawner (or the coordinator once the spawner is killed), unchanged and mentioning only that target, so a reply that names others wakes none of them; a turn with no reply text posts `worker "<name>" ended its turn without a reply` there; a failed turn is reported once; each turn records its usage with provider `agy` at zero cost. Saved transcripts, hibernation, revival, and `agy#`-to-`agy#` model switches keep working, and `kill` and `shutdown` await the process's exit before removing a workspace or meeting the deadline.
+- **Explicit mentions on a board post:** `PostInput.mentions` and `WorkerRuntime.post` take an optional list that replaces the names parsed from the text.
+
+### Changed
+
+- **Unsupported `agy#` uses fail before anything changes:** `fork` into an `agy#` model or from an `agy#` worker, switching a worker between Pi and `agy#` (live or stopped), an `agy#` coordinator, and `agy#` monitors are refused, with no fallback to a Pi worker; `swarm(models)` never lists `agy#` references, with or without `all`.
+
 ## [0.4.9] - 2026-12-26
 
 ### Changed

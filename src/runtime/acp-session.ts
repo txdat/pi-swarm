@@ -42,7 +42,7 @@ Your final reply is posted to the swarm board automatically.
 Start your final reply with "[done]" when finished.
 In a "share" or "branch" workspace, commit your changes before that final reply.`;
 
-const modelFor = (id: string): WorkerModel => ({
+export const agyModelFor = (id: string): WorkerModel => ({
   id,
   name: id,
   api: ACP_API,
@@ -234,7 +234,7 @@ export class AcpAgentSession implements WorkerSession {
   ) {
     this.#config = config;
     this.#input = input;
-    this.#model = modelFor(input.model);
+    this.#model = agyModelFor(input.model);
     this.#currentLevel = input.thinkingLevel;
     if (mode === "new") {
       this.#manager = SessionManager.create(input.cwd, config.sessionDir);

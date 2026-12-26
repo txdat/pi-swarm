@@ -127,6 +127,8 @@ export type WaitResult =
 export interface PostInput {
   member: string;
   text: string;
+  /** Replaces the names parsed from `text` as the post's mentions. */
+  mentions?: readonly string[];
   /** `false` keeps over-limit text on the board itself (spawn briefs); otherwise it moves to a note. */
   offload?: boolean;
   /** Optional gate evaluated at commit: a returned reason rejects the post without writing it. */
@@ -444,12 +446,15 @@ export class BoardStore {
     const offload = input.offload !== false && input.text.length > MAX_POST_CHARS;
     const members = this.#lazyMembers();
     // A hash that names no member is a commit reference, not a mistyped mention.
-    const mentions = addressedNames(input.text).filter(
-      (name) =>
-        name !== input.member &&
-        (!GIT_HASH.test(name) ||
-          members().some((member) => matchesMentionToken(name, member.name))),
-    );
+    const mentions =
+      input.mentions !== undefined
+        ? [...new Set(input.mentions.map(String))]
+        : addressedNames(input.text).filter(
+            (name) =>
+              name !== input.member &&
+              (!GIT_HASH.test(name) ||
+                members().some((member) => matchesMentionToken(name, member.name))),
+          );
     return new Promise<PostReceipt>((resolve, reject) => {
       this.#pendingWrites.push({
         member: input.member,

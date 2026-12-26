@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 interface Turn {
   updates?: unknown[];
   response?: { stopReason?: string; usage?: Record<string, number> };
+  promptError?: string;
   holdUntilFile?: string;
   holdUntilCancel?: boolean;
   incomingRequests?: { method: string; params?: unknown }[];
@@ -20,12 +21,18 @@ interface Scenario {
   resumeErrors?: (string | null)[];
   ignoreCancel?: boolean;
   exitOnStdinCloseMs?: number;
+  recordCloseCwd?: boolean;
   ignoreStdinClose?: boolean;
 }
 
+const rawArgs = process.argv.slice(2);
+const argFor = (flag: string): string | undefined => {
+  const index = rawArgs.indexOf(flag);
+  return index >= 0 ? rawArgs[index + 1] : undefined;
+};
 const cwd = process.cwd();
-const scenarioPath = path.join(cwd, ".fake-acp-scenario.json");
-const logPath = path.join(cwd, ".fake-acp.log");
+const scenarioPath = argFor("--scenario") ?? path.join(cwd, ".fake-acp-scenario.json");
+const logPath = argFor("--log") ?? path.join(cwd, ".fake-acp.log");
 const scenario: Scenario = existsSync(scenarioPath)
   ? (JSON.parse(readFileSync(scenarioPath, "utf8")) as Scenario)
   : {};
@@ -160,6 +167,10 @@ const runPrompt = async (
     }
     if (promptResponded) return;
     promptResponded = true;
+    if (turn.promptError !== undefined) {
+      respondError(id, -32603, turn.promptError);
+      return;
+    }
     const response = turn.response ?? {};
     respond(id, {
       stopReason: response.stopReason ?? "end_turn",
@@ -258,6 +269,9 @@ lines.on("line", (line) => {
 lines.on("close", () => {
   if (scenario.ignoreStdinClose === true) return;
   setTimeout(() => {
+    if (scenario.recordCloseCwd === true) {
+      log({ kind: "close", pid: process.pid, cwdExists: existsSync(cwd) });
+    }
     process.exit(0);
   }, scenario.exitOnStdinCloseMs ?? 0);
 });
