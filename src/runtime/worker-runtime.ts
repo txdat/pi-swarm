@@ -96,6 +96,7 @@ export interface WorkerRuntimeOptions {
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
   createBaseLoader?: BaseResourceLoaderFactory;
+  acpCommand?: readonly string[];
 }
 
 export interface SpawnBriefOrder {
