@@ -80,12 +80,16 @@ const withAgyHarness = async (
   options: {
     acpCommand?: readonly string[];
     maxLiveWorkers?: number;
+    workerThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
   } = {},
 ): Promise<{ env: AgyEnv; harness: SpawnHarness }> => {
   const env = await createAgyEnv(scenario);
   const harness = await createSpawnHarness({
     acpCommand: options.acpCommand ?? env.command,
     ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
+    ...(options.workerThinkingLevel === undefined
+      ? {}
+      : { workerThinkingLevel: options.workerThinkingLevel }),
   });
   t.after(async () => {
     await harness.cleanup();
@@ -883,5 +887,204 @@ test("a crashed agy worker reports the crash and refused resume, then recovers o
   assert.equal(
     promptTexts(lastMessages).some((text) => text.includes("three")),
     true,
+  );
+});
+
+const holdBoardPost = (
+  harness: SpawnHarness,
+  match: (input: Parameters<SpawnHarness["board"]["postMessage"]>[0]) => boolean,
+): { held: Promise<void>; release: () => void } => {
+  const original = harness.board.postMessage.bind(harness.board);
+  let heldResolve!: () => void;
+  const held = new Promise<void>((resolve) => {
+    heldResolve = resolve;
+  });
+  let releaseResolve!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseResolve = resolve;
+  });
+  let matched = false;
+  harness.board.postMessage = async (input) => {
+    if (!matched && match(input)) {
+      matched = true;
+      heldResolve();
+      await gate;
+    }
+    return original(input);
+  };
+  return { held, release: () => releaseResolve() };
+};
+
+test("a delayed ACP reply post does not clobber the next turn's done flag", {
+  timeout: 10_000,
+}, async (t) => {
+  const { harness } = await withAgyHarness(t, {
+    turns: [{ updates: [chunk("[done] one")] }, { updates: [chunk("working")] }],
+  });
+  const gate = holdBoardPost(
+    harness,
+    (input) => input.member === "w1" && input.text === "[done] one",
+  );
+  t.after(gate.release);
+  await addWorker(harness, { name: "w1", brief: "one", model: "agy#m1" });
+  await gate.held;
+
+  await harness.runtime.post("coordinator", "@w1 two");
+  await postFrom(harness, "w1", (post) => post.text === "working", "the second turn reply");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  gate.release();
+  await postFrom(harness, "w1", (post) => post.text === "[done] one", "the delayed first reply");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  assert.equal(await harness.runtime.reclaimSlots(1), 0);
+  assert.equal((await row(harness, "w1")).state, "waiting");
+});
+
+test("killing an agy worker while its reply post is pending writes no handler error", {
+  timeout: 10_000,
+}, async (t) => {
+  const { harness } = await withAgyHarness(t, {
+    turns: [{ updates: [chunk("result")] }],
+  });
+  const gate = holdBoardPost(harness, (input) => input.member === "w1" && input.text === "result");
+  t.after(gate.release);
+  await addWorker(harness, { name: "w1", brief: "one", model: "agy#m1" });
+  await gate.held;
+
+  await harness.actions.kill("coordinator", "w1");
+  gate.release();
+  await harness.runtime.dispose();
+
+  const posts = (await readBoardFile(harness.swarmDir)).filter((post) => post.member === "w1");
+  assert.equal(
+    posts.some((post) => post.text.includes("left a session event")),
+    false,
+  );
+});
+
+test("shutting down while an agy reply post is pending writes no handler error", {
+  timeout: 10_000,
+}, async (t) => {
+  const { harness } = await withAgyHarness(t, {
+    turns: [{ updates: [chunk("result")] }],
+  });
+  const gate = holdBoardPost(harness, (input) => input.member === "w1" && input.text === "result");
+  t.after(gate.release);
+  await addWorker(harness, { name: "w1", brief: "one", model: "agy#m1" });
+  await gate.held;
+
+  const shutdown = harness.runtime.shutdown(1000);
+  gate.release();
+  await shutdown;
+
+  const posts = (await readBoardFile(harness.swarmDir)).filter((post) => post.member === "w1");
+  assert.equal(
+    posts.some((post) => post.text.includes("left a session event")),
+    false,
+  );
+});
+
+test("an unbriefed agy worker with a missing session file revives with a fresh session", {
+  timeout: 15_000,
+}, async (t) => {
+  const { env, harness } = await withAgyHarness(t, {
+    sessionId: "s-1",
+    turns: [
+      { updates: [chunk("[done] ok")] },
+      { updates: [chunk("[done] fresh")] },
+      { updates: [chunk("[done] again")] },
+    ],
+  });
+  await addWorker(harness, { name: "w1", brief: "SECRET-BRIEF", model: "agy#m1" });
+  await postFrom(harness, "w1", (post) => post.text === "[done] ok", "the first reply");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  const sessionFile = harness.roster.get("w1")?.sessionFile;
+  assert.ok(typeof sessionFile === "string");
+
+  await harness.runtime.dispose();
+  await harness.roster.update("w1", { status: "stopped", unbriefedSeq: 1 });
+  await rm(sessionFile);
+
+  await harness.runtime.post("coordinator", "@w1 again");
+  await postFrom(
+    harness,
+    "w1",
+    (post) => post.text === "[done] fresh",
+    "the fresh-session brief reply",
+  );
+  await postFrom(harness, "w1", (post) => post.text === "[done] again", "the revived wake reply");
+
+  const entries = await env.log();
+  const starts = startsOf(entries);
+  assert.equal(starts.length, 2);
+  const secondPid = starts[1]?.pid;
+  assert.ok(secondPid !== undefined);
+  const secondMessages = messagesOf(entries, secondPid);
+  assert.equal(requestsFor(secondMessages, "session/new").length, 1);
+  assert.equal(requestsFor(secondMessages, "session/resume").length, 0);
+  assert.equal(
+    promptTexts(secondMessages).some((text) => text.includes("SECRET-BRIEF")),
+    true,
+  );
+});
+
+test("switching a live agy model without a suffix clears its stale level and applies the default", {
+  timeout: 15_000,
+}, async (t) => {
+  const { env, harness } = await withAgyHarness(
+    t,
+    {
+      models: ["m1", "m2"],
+      levels: ["low", "medium", "high"],
+      turns: [
+        { updates: [chunk("[done] one")] },
+        { updates: [chunk("[done] continued")] },
+        { updates: [chunk("[done] two")] },
+      ],
+    },
+    { workerThinkingLevel: "high" },
+  );
+  await addWorker(harness, { name: "w1", brief: "one", model: "agy#m1:medium" });
+  await postFrom(harness, "w1", (post) => post.text === "[done] one", "the first reply");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const switched = await harness.actions.model("coordinator", { name: "w1", model: "agy#m2" });
+  assert.equal(switched.model, "agy#m2");
+  await postFrom(harness, "w1", (post) => post.text === "[done] continued", "the switched reply");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const firstEntries = await env.log();
+  const firstStarts = startsOf(firstEntries);
+  assert.equal(firstStarts.length, 1);
+  const firstPid = firstStarts[0]?.pid;
+  assert.ok(firstPid !== undefined);
+  const firstMessages = messagesOf(firstEntries, firstPid);
+  assert.deepEqual(
+    requestsFor(firstMessages, "session/set_config_option").map(
+      (message) => (message.params as { value?: unknown } | undefined)?.value,
+    ),
+    ["medium", "high"],
+  );
+
+  assert.equal(await harness.runtime.reclaimSlots(1), 1);
+  assert.equal((await row(harness, "w1")).state, "stopped");
+  await harness.runtime.post("coordinator", "@w1 two");
+  await postFrom(harness, "w1", (post) => post.text === "[done] two", "the revived reply");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const entries = await env.log();
+  const starts = startsOf(entries);
+  assert.equal(starts.length, 2);
+  const secondPid = starts[1]?.pid;
+  assert.ok(secondPid !== undefined);
+  const secondMessages = messagesOf(entries, secondPid);
+  assert.equal(requestsFor(secondMessages, "session/resume").length, 1);
+  assert.equal(requestsFor(secondMessages, "session/new").length, 0);
+  assert.deepEqual(
+    requestsFor(secondMessages, "session/set_config_option").map(
+      (message) => (message.params as { value?: unknown } | undefined)?.value,
+    ),
+    ["high"],
   );
 });

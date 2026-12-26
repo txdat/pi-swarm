@@ -127,6 +127,8 @@ export interface WorkerSession {
   isStreaming: AgentSession["isStreaming"];
   state: Pick<AgentSession["state"], "streamingMessage" | "pendingToolCalls">;
   setThinkingLevel(level: WorkerThinkingLevel): void | Promise<void>;
+  /** Reapply the configured default thinking level after a model switch, if the runtime has one. */
+  resetThinkingLevel?(): void | Promise<void>;
   dispose(graceMs?: number): void | Promise<void>;
 }
 

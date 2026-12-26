@@ -184,6 +184,8 @@ interface LiveWorker {
   switching: boolean;
   /** Whether the worker's last post since its latest prompt started with `[done]`. */
   done: boolean;
+  /** Dispatch generation, so a post that settles after the next turn starts cannot update `done`. */
+  turn: number;
   /** Whether this worker runs on the external agy runtime rather than a Pi session. */
   acp: boolean;
   /**
@@ -438,6 +440,8 @@ export class WorkerRuntime {
   ): Promise<{ seq: number; mentions: string[]; warnings: string[] }> {
     if (this.#closed) throw new Error("the swarm is shutting down");
     this.#assertActiveCaller(caller);
+    const liveBefore = this.#liveSession(caller);
+    const turnBefore = liveBefore?.turn;
     const receipt = await this.#board.postMessage({
       member: caller,
       text,
@@ -445,7 +449,8 @@ export class WorkerRuntime {
       allowed: () => (this.#closed ? "the swarm is shutting down" : this.#inactiveReason(caller)),
     });
     const live = this.#liveSession(caller);
-    if (live !== undefined) {
+    // A mention can start the next turn while the post is being written; that turn owns `done`.
+    if (live !== undefined && live === liveBefore && live.turn === turnBefore) {
       live.lastActivityAt = Date.now();
       if (!isMonitorName(caller)) live.done = isDonePost(text);
     }
@@ -644,6 +649,7 @@ export class WorkerRuntime {
       disposed: false,
       switching: false,
       done: false,
+      turn: 0,
       acp: resolved.acp,
       reply: null,
       lastActivityAt: Date.now(),
@@ -997,6 +1003,7 @@ export class WorkerRuntime {
       );
     }
 
+    const previousRef = member.model;
     live.switching = true;
     try {
       const previousModel = live.session.model;
@@ -1019,6 +1026,16 @@ export class WorkerRuntime {
             );
           }
           this.#assertActiveCaller(caller);
+        } else if (live.acp) {
+          // ACP's setModel cleared every explicit level; reapply the configured default (ignoring
+          // a level this model does not offer) just like a fresh connect.
+          await live.session.resetThinkingLevel?.();
+          if (live.disposed || this.#roster.get(name)?.status !== "active") {
+            throw new Error(
+              `member "${clipText(name)}" was killed while its model was being switched`,
+            );
+          }
+          this.#assertActiveCaller(caller);
         }
       } catch (error) {
         // `setModel` itself applies a default thinking level before returning; if that or the
@@ -1030,6 +1047,17 @@ export class WorkerRuntime {
           (current?.provider !== previousModel.provider || current?.id !== previousModel.id)
         ) {
           await live.session.setModel(previousModel).catch(() => undefined);
+          if (live.acp) {
+            const previousLevel =
+              previousRef === null ? undefined : parseAgyModelRef(previousRef)?.thinkingLevel;
+            if (previousLevel !== undefined) {
+              await Promise.resolve()
+                .then(() => live.session.setThinkingLevel(previousLevel))
+                .catch(() => undefined);
+            } else {
+              await Promise.resolve(live.session.resetThinkingLevel?.()).catch(() => undefined);
+            }
+          }
         }
         throw error;
       }
@@ -1424,7 +1452,16 @@ export class WorkerRuntime {
           reply !== null && reply.length > 0
             ? reply
             : `worker "${name}" ended its turn without a reply`;
-        await this.post(name, text, [target]);
+        try {
+          await this.post(name, text, [target]);
+        } catch (error) {
+          // A kill or shutdown while the reply write is pending is expected; reporting it would
+          // write a spurious handler error post to the board during teardown.
+          if (this.#closed || live.disposed || this.#roster.get(name)?.status !== "active") {
+            return;
+          }
+          throw error;
+        }
         if (live.disposed) return;
       }
     }
@@ -1499,6 +1536,7 @@ export class WorkerRuntime {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed) return false;
     live.dispatching = true;
+    live.turn += 1;
     live.done = false;
     live.reply = null;
     live.nudgedSeq = 0;
@@ -1809,13 +1847,21 @@ export class WorkerRuntime {
 
       this.#reserved.add(name);
       try {
-        const session = await resolved.reopen({
-          cwd: record.path,
-          repoRoot: this.#cacheRootFor(name),
-          model: resolved.model,
-          worker: { name },
-          sessionFile: member.sessionFile,
-        });
+        const fresh = missing && unread !== undefined;
+        const session = fresh
+          ? await resolved.open({
+              cwd: record.path,
+              repoRoot: this.#cacheRootFor(name),
+              model: resolved.model,
+              worker: { name },
+            })
+          : await resolved.reopen({
+              cwd: record.path,
+              repoRoot: this.#cacheRootFor(name),
+              model: resolved.model,
+              worker: { name },
+              sessionFile: member.sessionFile,
+            });
 
         // Kill-safe check: if member was killed or runtime closed during reopen, dispose immediately.
         if (this.#closed || this.#roster.get(name)?.status !== "stopped") {
@@ -1839,6 +1885,7 @@ export class WorkerRuntime {
           disposed: false,
           switching: false,
           done: false,
+          turn: 0,
           acp: resolved.acp,
           reply: null,
           lastActivityAt: Date.now(),

@@ -399,6 +399,28 @@ export class AcpAgentSession implements WorkerSession {
       modelId: model.id,
     });
     this.#model = model;
+    // The previous reference's explicit level does not carry to the new model; a reconnect must
+    // reapply only a level set for the new reference or the configured default.
+    this.#currentLevel = undefined;
+  }
+
+  /** Reapplies `workerThinkingLevel` after a model switch; an unsupported level is ignored. */
+  async resetThinkingLevel(): Promise<void> {
+    this.#assertOpen();
+    if (this.#config.workerThinkingLevel === undefined) return;
+    await this.#ensureConnected();
+    const client = this.#client;
+    if (client === undefined) throw new Error("the ACP session is not connected");
+    try {
+      await client.request("session/set_config_option", {
+        sessionId: this.#acpSessionId,
+        configId: "thought_level",
+        value: this.#config.workerThinkingLevel,
+      });
+    } catch (error) {
+      // The shared default may name a level this model does not offer.
+      if (!(error instanceof AcpRpcError)) throw error;
+    }
   }
 
   async setThinkingLevel(level: WorkerThinkingLevel): Promise<void> {
