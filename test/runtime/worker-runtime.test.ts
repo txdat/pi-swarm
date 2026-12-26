@@ -307,6 +307,7 @@ test("a post that arrives before the settle is dispatched once after it", async 
       await harness.runtime.post("coordinator", "@w1 race");
       return fauxAssistantMessage("settling");
     },
+    fauxAssistantMessage("settling without reading the notice"),
     fauxAssistantMessage("woken"),
   ]);
   await add(harness, { name: "w1", brief: "wait" });

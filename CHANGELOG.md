@@ -8,6 +8,12 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.4.9] - 2026-12-26
+
+### Changed
+
+- **A busy worker learns of new mentions mid-turn:** a post that mentions a `working` worker now sends it a one-line `[board]` notice after its current tool calls, as `agy` does, so it can `read_board` and change course instead of finishing outdated work first. The post itself stays queued and is still delivered when the worker settles if it was not read.
+
 ## [0.4.8] - 2026-12-25
 
 ### Changed

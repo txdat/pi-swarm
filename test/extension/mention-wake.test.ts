@@ -214,6 +214,7 @@ test("a mention posted while the worker is mid-turn is taken at once and deliver
       midTurn = { state: row.state, readSeq: row.readSeq };
       return fauxAssistantMessage("brief done");
     },
+    fauxAssistantMessage("settling without reading the notice"),
     fauxAssistantMessage("note taken"),
   ]);
   await instance.call("swarm", {
