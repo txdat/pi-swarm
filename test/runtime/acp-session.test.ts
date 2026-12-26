@@ -29,6 +29,7 @@ interface FakeTurn {
   holdUntilFile?: string;
   holdUntilCancel?: boolean;
   incomingRequests?: { method: string; params?: unknown }[];
+  lateRequest?: { delayMs: number; requestId: number; method: string; params?: unknown };
   crashAfterChunk?: { after: number; code: number; stderr?: string };
 }
 
@@ -42,6 +43,8 @@ interface FakeScenario {
   ignoreCancel?: boolean;
   exitOnStdinCloseMs?: number;
   ignoreStdinClose?: boolean;
+  holdStdioMs?: number;
+  holderPidFile?: string;
 }
 
 interface LogMessage {
@@ -53,7 +56,7 @@ interface LogMessage {
 }
 
 interface LogEntry {
-  kind: "start" | "message";
+  kind: "start" | "message" | "stdin-close";
   pid?: number;
   argv?: string[];
   cwd?: string;
@@ -1118,4 +1121,367 @@ test("a process exit between turns emits nothing and the next prompt resumes it"
   assert.equal(resumeParams?.sessionId, "s-1");
   assert.equal(requestsFor(serverMessages(entries), "session/new").length, 1);
   await session.dispose();
+});
+
+const waitForStdinClose = async (env: AcpEnv, pid: number): Promise<void> => {
+  await waitFor(
+    async () =>
+      (await env.log()).filter((entry) => entry.kind === "stdin-close" && entry.pid === pid),
+    (entries) => entries.length > 0,
+    `stdin close for process ${pid}`,
+  );
+};
+
+test("dispose resolves within grace when a grandchild keeps inherited stdio open", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, {});
+  const holderPidFile = path.join(env.workspace, ".holder.pid");
+  t.after(async () => {
+    try {
+      const pid = Number((await readFile(holderPidFile, "utf8")).trim());
+      if (Number.isFinite(pid) && pid > 0) process.kill(pid, "SIGKILL");
+    } catch {
+      // The holder may never have been spawned or may already be gone.
+    }
+  });
+  await env.setScenario({ holdStdioMs: 2000, holderPidFile });
+  const session = await openSession(t, env);
+  const serverPid = logPids(await env.log())[0];
+  assert.ok(serverPid !== undefined);
+
+  const started = performance.now();
+  await session.dispose(300);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 900, `dispose took ${elapsed} ms`);
+  assert.equal(pidAlive(serverPid), false);
+});
+
+test("setModel waits for a force-aborted client to close before spawning another process", {
+  timeout: 15_000,
+}, async (t) => {
+  const env = await createEnv(t, {
+    models: ["m1", "m2"],
+    ignoreCancel: true,
+    ignoreStdinClose: true,
+    turns: [{ holdUntilCancel: true }],
+  });
+  const session = await openSession(t, env);
+  let acceptedResolve!: () => void;
+  const accepted = new Promise<void>((resolve) => {
+    acceptedResolve = resolve;
+  });
+  const prompt = session.prompt("go", {
+    preflightResult: () => {
+      acceptedResolve();
+    },
+  });
+  await accepted;
+  await waitFor(
+    async () => serverMessages(await env.log()),
+    (messages) => messages.some((message) => message.method === "session/prompt"),
+    "the prompt request",
+  );
+  const firstPid = logPids(await env.log())[0];
+  assert.ok(firstPid !== undefined);
+
+  const aborted = session.abort();
+  await waitForStdinClose(env, firstPid);
+  assert.equal(pidAlive(firstPid), true);
+
+  await session.setModel(modelFor("m2"));
+  assert.equal(session.model?.id, "m2");
+  assert.equal(pidAlive(firstPid), false);
+  const pids = logPids(await env.log());
+  assert.equal(pids.length, 2);
+  assert.notEqual(pids[0], pids[1]);
+
+  await aborted;
+  await prompt;
+  await session.dispose(200);
+});
+
+test("dispose waits for an in-flight forced close and escalates its grace", {
+  timeout: 15_000,
+}, async (t) => {
+  const env = await createEnv(t, {
+    ignoreCancel: true,
+    ignoreStdinClose: true,
+    turns: [{ holdUntilCancel: true }],
+  });
+  const session = await openSession(t, env);
+  let acceptedResolve!: () => void;
+  const accepted = new Promise<void>((resolve) => {
+    acceptedResolve = resolve;
+  });
+  const prompt = session.prompt("go", {
+    preflightResult: () => {
+      acceptedResolve();
+    },
+  });
+  await accepted;
+  await waitFor(
+    async () => serverMessages(await env.log()),
+    (messages) => messages.some((message) => message.method === "session/prompt"),
+    "the prompt request",
+  );
+  const firstPid = logPids(await env.log())[0];
+  assert.ok(firstPid !== undefined);
+
+  const aborted = session.abort();
+  await waitForStdinClose(env, firstPid);
+  assert.equal(pidAlive(firstPid), true);
+
+  const started = performance.now();
+  await session.dispose(100);
+  const elapsed = performance.now() - started;
+  assert.equal(pidAlive(firstPid), false);
+  assert.ok(elapsed < 800, `dispose took ${elapsed} ms`);
+
+  await aborted;
+  await prompt;
+});
+
+test("dispose waits for an in-flight reconnect and closes its late client with its grace", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, { ignoreStdinClose: true });
+  const session = await openSession(t, env);
+  const firstPid = logPids(await env.log())[0];
+  assert.ok(firstPid !== undefined);
+  process.kill(firstPid, "SIGKILL");
+  await waitForDead(firstPid);
+
+  const prompt = session.prompt("again");
+  const rejected = prompt.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  const started = performance.now();
+  await session.dispose(300);
+  const elapsed = performance.now() - started;
+
+  const pids = await waitFor(
+    async () => logPids(await env.log()),
+    (value) => value.length >= 2,
+    "the late process start",
+  );
+  const latePid = pids[1];
+  assert.ok(latePid !== undefined);
+  assert.equal(pidAlive(latePid), false);
+  assert.ok(elapsed < 1500, `dispose took ${elapsed} ms`);
+  const error = await rejected;
+  assert.ok(error instanceof Error && error.message.includes("disposed"));
+  await session.dispose();
+});
+
+test("a persistence failure during turn settlement still settles the turn", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, {});
+  const releaseFile = path.join(env.workspace, "release");
+  await env.setScenario({
+    turns: [
+      {
+        holdUntilFile: releaseFile,
+        updates: [
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
+        ],
+      },
+    ],
+  });
+  const session = await openSession(t, env);
+  const seen = watch(session);
+  const sessionFile = session.sessionFile;
+  assert.ok(sessionFile !== undefined);
+  let acceptedResolve!: () => void;
+  const accepted = new Promise<void>((resolve) => {
+    acceptedResolve = resolve;
+  });
+  const prompt = session.prompt("go", {
+    preflightResult: () => {
+      acceptedResolve();
+    },
+  });
+  await accepted;
+  await waitFor(
+    async () => serverMessages(await env.log()),
+    (messages) => messages.some((message) => message.method === "session/prompt"),
+    "the prompt request",
+  );
+
+  await rm(sessionFile);
+  await mkdir(sessionFile);
+  await writeFile(releaseFile, "go");
+  await prompt;
+
+  assert.equal(session.isStreaming, false);
+  const types = seen.map(({ event }) => event.type);
+  assert.ok(types.includes("agent_end"));
+  assert.ok(types.includes("agent_settled"));
+  const last = lastAssistant(session);
+  assert.ok(last !== undefined);
+  assert.equal(contentText(last), "answer");
+  assert.equal(last.stopReason, "stop");
+  await session.dispose(200);
+});
+
+test("a user message persistence failure rejects prompt before sending it or starting a turn", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, {});
+  const session = await openSession(t, env);
+  const sessionFile = session.sessionFile;
+  assert.ok(sessionFile !== undefined);
+  // The session file is created lazily on the first message; a directory at that path makes the
+  // first append fail.
+  await mkdir(sessionFile);
+  const seen = watch(session);
+  let preflightCalls = 0;
+
+  await assert.rejects(
+    session.prompt("go", {
+      preflightResult: () => {
+        preflightCalls += 1;
+      },
+    }),
+  );
+  await sleep(50);
+  assert.equal(preflightCalls, 0);
+  assert.equal(session.isStreaming, false);
+  assert.equal(seen.length, 0);
+  assert.equal(session.messages.length, 0);
+  const messages = serverMessages(await env.log());
+  assert.equal(requestsFor(messages, "session/prompt").length, 0);
+  await session.dispose(200);
+});
+
+test("a turn ending on an already-ended text message re-emits finalized metadata", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, {
+    turns: [
+      {
+        updates: [
+          {
+            sessionUpdate: "tool_call",
+            toolCallId: "c1",
+            name: "run_command",
+            rawInput: { CommandLine: "sleep 1" },
+          },
+          {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "s1",
+            content: { type: "text", text: "Waiting" },
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "c1",
+            status: "completed",
+            content: [{ type: "text", text: "ok" }],
+          },
+        ],
+        response: {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 7,
+            outputTokens: 3,
+            cachedReadTokens: 0,
+            cachedWriteTokens: 0,
+            thoughtTokens: 0,
+            totalTokens: 10,
+          },
+        },
+      },
+    ],
+  });
+  const session = await openSession(t, env);
+  const assistantEnds: { text: string; stopReason: string; usage: unknown }[] = [];
+  session.subscribe((event) => {
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      assistantEnds.push({
+        text: contentText(event.message),
+        stopReason: event.message.stopReason,
+        usage: structuredClone(event.message.usage),
+      });
+    }
+  });
+
+  await session.prompt("go");
+  const waitingEnds = assistantEnds.filter((entry) => entry.text === "Waiting");
+  assert.ok(waitingEnds.length >= 1);
+  const finalEnd = waitingEnds.at(-1);
+  assert.ok(finalEnd !== undefined);
+  assert.equal(finalEnd.stopReason, "stop");
+  assert.deepEqual(finalEnd.usage, {
+    input: 7,
+    output: 3,
+    cacheRead: 0,
+    cacheWrite: 0,
+    reasoning: 0,
+    totalTokens: 10,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+
+  const file = session.sessionFile;
+  assert.ok(file !== undefined);
+  const reader = new TranscriptFileReader();
+  const transcript = await reader.read(file);
+  assert.equal(transcript.kind, "messages");
+  if (transcript.kind !== "messages") return;
+  const saved = [...transcript.messages]
+    .reverse()
+    .find((message): message is AssistantMessage => message.role === "assistant");
+  assert.ok(saved !== undefined);
+  assert.equal(contentText(saved), "Waiting");
+  assert.deepEqual(saved.usage, finalEnd.usage);
+  await session.dispose(200);
+});
+
+test("a permission request arriving after the turn settled is answered cancelled", {
+  timeout: 10_000,
+}, async (t) => {
+  const requestId = 910;
+  const env = await createEnv(t, {
+    turns: [
+      {
+        updates: [
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } },
+        ],
+        lateRequest: {
+          delayMs: 20,
+          requestId,
+          method: "session/request_permission",
+          params: {
+            sessionId: "s-1",
+            toolCall: {
+              toolCallId: "c1",
+              title: "Run command",
+              kind: "execute",
+              status: "pending",
+            },
+            options: [{ optionId: "a", name: "Allow once", kind: "allow_once" }],
+          },
+        },
+      },
+    ],
+  });
+  const session = await openSession(t, env);
+  await session.prompt("go");
+
+  await waitFor(
+    async () => {
+      const reply = serverMessages(await env.log()).find(
+        (message) => message.id === requestId && message.result !== undefined,
+      );
+      return reply?.result;
+    },
+    (result) => result !== undefined,
+    "the late permission reply",
+  );
+  const reply = serverMessages(await env.log()).find(
+    (message) => message.id === requestId && message.result !== undefined,
+  );
+  assert.deepEqual(reply?.result, { outcome: { outcome: "cancelled" } });
+  await session.dispose(200);
 });

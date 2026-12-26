@@ -1,4 +1,5 @@
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
@@ -8,6 +9,7 @@ interface Turn {
   holdUntilFile?: string;
   holdUntilCancel?: boolean;
   incomingRequests?: { method: string; params?: unknown }[];
+  lateRequest?: { delayMs: number; requestId: number; method: string; params?: unknown };
   crashAfterChunk?: { after: number; code: number; stderr?: string };
 }
 
@@ -21,6 +23,8 @@ interface Scenario {
   ignoreCancel?: boolean;
   exitOnStdinCloseMs?: number;
   ignoreStdinClose?: boolean;
+  holdStdioMs?: number;
+  holderPidFile?: string;
 }
 
 const cwd = process.cwd();
@@ -165,6 +169,17 @@ const runPrompt = async (
       stopReason: response.stopReason ?? "end_turn",
       usage: response.usage ?? defaultUsage(),
     });
+    if (turn.lateRequest !== undefined) {
+      const late = turn.lateRequest;
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          id: late.requestId,
+          method: late.method,
+          ...(late.params === undefined ? {} : { params: late.params }),
+        });
+      }, late.delayMs);
+    }
   } finally {
     if (activeCancel !== undefined) activeCancel = undefined;
   }
@@ -256,6 +271,18 @@ lines.on("line", (line) => {
   void handle(message);
 });
 lines.on("close", () => {
+  log({ kind: "stdin-close", pid: process.pid });
+  if (scenario.holdStdioMs !== undefined) {
+    const holder = spawn(
+      process.execPath,
+      ["-e", `setTimeout(() => process.exit(0), ${scenario.holdStdioMs})`],
+      { stdio: ["ignore", "inherit", "inherit"] },
+    );
+    if (scenario.holderPidFile !== undefined && holder.pid !== undefined) {
+      writeFileSync(scenario.holderPidFile, String(holder.pid));
+    }
+    holder.unref();
+  }
   if (scenario.ignoreStdinClose === true) return;
   setTimeout(() => {
     process.exit(0);
