@@ -3,6 +3,9 @@ import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 /** How much of the child's stderr an exit error keeps. */
 const STDERR_TAIL_LIMIT = 4096;
 
+/** How long stdio may drain after the child exits before the close is settled. */
+const EXIT_DRAIN_MS = 50;
+
 export interface AcpExitInfo {
   code: number | null;
   signal: NodeJS.Signals | null;
@@ -52,13 +55,20 @@ export class AcpClient {
   readonly #handlers: AcpClientHandlers;
   readonly #pending = new Map<number, PendingRequest>();
   readonly #exitPromise: Promise<AcpExitInfo>;
+  #resolveExit: (info: AcpExitInfo) => void = () => undefined;
   #nextId = 1;
   #buffer = "";
   #stderr = "";
   #exited = false;
+  #exitCode: number | null | undefined;
+  #exitSignal: NodeJS.Signals | null | undefined;
   #exitInfo: AcpExitInfo | undefined;
   #closing: Promise<void> | undefined;
+  #drainTimer: ReturnType<typeof setTimeout> | undefined;
   #forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+  #forceKillAt: number | undefined;
+  #closeDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  #closeDeadlineAt: number | undefined;
 
   static spawn(
     argv: readonly string[],
@@ -110,27 +120,74 @@ export class AcpClient {
     child.stderr.on("data", (chunk: string) => {
       this.#stderr = (this.#stderr + chunk).slice(-STDERR_TAIL_LIMIT);
     });
-    child.on("exit", () => {
+    child.on("exit", (code, signal) => {
       this.#exited = true;
+      if (this.#exitCode === undefined) {
+        this.#exitCode = code;
+        this.#exitSignal = signal;
+      }
+      // A grandchild that inherited stdout/stderr keeps the pipes open after this child exits, so
+      // "close" may never fire. Drain briefly, then finish with the recorded exit status.
+      if (this.#exitInfo === undefined && this.#drainTimer === undefined) {
+        this.#drainTimer = setTimeout(() => {
+          this.#drainTimer = undefined;
+          this.#finish(this.#exitCode ?? null, this.#exitSignal ?? null);
+        }, EXIT_DRAIN_MS);
+      }
     });
     this.#exitPromise = new Promise<AcpExitInfo>((resolve) => {
-      child.on("close", (code, signal) => {
-        this.#exited = true;
-        if (this.#forceKillTimer !== undefined) {
-          clearTimeout(this.#forceKillTimer);
-          this.#forceKillTimer = undefined;
-        }
-        const info: AcpExitInfo = { code, signal, stderr: this.#stderr };
-        this.#exitInfo = info;
-        try {
-          this.#handlers.onExit(info);
-        } catch {
-          // A listener failure must not leave the process lifecycle unsettled.
-        }
-        this.#rejectPending(new AcpProcessError(this.exitMessage(info)));
-        resolve(info);
-      });
+      this.#resolveExit = resolve;
     });
+    child.on("close", (code, signal) => {
+      this.#exited = true;
+      if (this.#exitCode === undefined) {
+        this.#exitCode = code;
+        this.#exitSignal = signal;
+      }
+      this.#finish(this.#exitCode ?? code, this.#exitSignal ?? signal);
+    });
+  }
+
+  #finish(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.#exitInfo !== undefined) return;
+    this.#exited = true;
+    if (this.#drainTimer !== undefined) {
+      clearTimeout(this.#drainTimer);
+      this.#drainTimer = undefined;
+    }
+    if (this.#forceKillTimer !== undefined) {
+      clearTimeout(this.#forceKillTimer);
+      this.#forceKillTimer = undefined;
+    }
+    this.#forceKillAt = undefined;
+    if (this.#closeDeadlineTimer !== undefined) {
+      clearTimeout(this.#closeDeadlineTimer);
+      this.#closeDeadlineTimer = undefined;
+    }
+    this.#closeDeadlineAt = undefined;
+    const info: AcpExitInfo = { code, signal, stderr: this.#stderr };
+    this.#exitInfo = info;
+    try {
+      this.#handlers.onExit(info);
+    } catch {
+      // A listener failure must not leave the process lifecycle unsettled.
+    }
+    this.#rejectPending(new AcpProcessError(this.exitMessage(info)));
+    // Destroy our pipe ends so a background grandchild holding the inherited stdio cannot keep
+    // the parent's event loop alive.
+    for (const stream of [this.#child.stdin, this.#child.stdout, this.#child.stderr]) {
+      try {
+        stream.destroy();
+      } catch {
+        // The stream may already be closed.
+      }
+    }
+    try {
+      this.#child.unref();
+    } catch {
+      // The child may already be reaped.
+    }
+    this.#resolveExit(info);
   }
 
   get pid(): number | undefined {
@@ -196,12 +253,17 @@ export class AcpClient {
 
   /**
    * Close stdin, wait for exit, and send SIGKILL 100 ms before graceMs elapses (at once when less
-   * remains). Idempotent; resolves only after the process has exited.
+   * remains). Idempotent; a later call with a tighter grace pulls the deadlines in. Resolves once
+   * the child has exited (or the grace deadline is reached with only inherited pipes left open).
    */
   close(graceMs = 2000): Promise<void> {
-    if (this.#closing !== undefined) return this.#closing;
+    if (this.#closing !== undefined) {
+      this.#scheduleClose(graceMs);
+      return this.#closing;
+    }
     const closing = this.#close(graceMs);
     this.#closing = closing;
+    this.#scheduleClose(graceMs);
     return closing;
   }
 
@@ -209,14 +271,6 @@ export class AcpClient {
     // Closing stdin lets agy stop running commands cleanly on every platform; SIGKILL is only the
     // last resort because it orphans them.
     if (!this.#exited) {
-      const remaining = Math.max(0, graceMs - 100);
-      if (remaining <= 0) {
-        this.#kill();
-      } else {
-        this.#forceKillTimer = setTimeout(() => {
-          this.#kill();
-        }, remaining);
-      }
       try {
         this.#child.stdin.end();
       } catch {
@@ -224,10 +278,54 @@ export class AcpClient {
       }
     }
     await this.#exitPromise;
-    if (this.#forceKillTimer !== undefined) {
-      clearTimeout(this.#forceKillTimer);
-      this.#forceKillTimer = undefined;
+    void graceMs;
+  }
+
+  #scheduleClose(graceMs: number): void {
+    if (this.#exitInfo !== undefined) return;
+    const now = performance.now();
+    const killAt = now + Math.max(0, graceMs - 100);
+    if (this.#forceKillAt === undefined || killAt < this.#forceKillAt) {
+      if (this.#forceKillTimer !== undefined) clearTimeout(this.#forceKillTimer);
+      this.#forceKillAt = killAt;
+      const delay = Math.max(0, killAt - now);
+      if (delay <= 0) {
+        this.#forceKillTimer = undefined;
+        this.#forceKillAt = undefined;
+        this.#kill();
+      } else {
+        this.#forceKillTimer = setTimeout(() => {
+          this.#forceKillTimer = undefined;
+          this.#forceKillAt = undefined;
+          this.#kill();
+        }, delay);
+      }
     }
+    const deadlineAt = now + Math.max(0, graceMs);
+    if (this.#closeDeadlineAt === undefined || deadlineAt < this.#closeDeadlineAt) {
+      if (this.#closeDeadlineTimer !== undefined) clearTimeout(this.#closeDeadlineTimer);
+      this.#closeDeadlineAt = deadlineAt;
+      const delay = Math.max(0, deadlineAt - now);
+      if (delay <= 0) {
+        this.#closeDeadlineTimer = undefined;
+        this.#closeDeadlineAt = undefined;
+        this.#finishDeadline();
+      } else {
+        this.#closeDeadlineTimer = setTimeout(() => {
+          this.#closeDeadlineTimer = undefined;
+          this.#closeDeadlineAt = undefined;
+          this.#finishDeadline();
+        }, delay);
+      }
+    }
+  }
+
+  #finishDeadline(): void {
+    if (this.#exitInfo !== undefined) return;
+    if (!this.#exited) this.#kill();
+    // The child was sent SIGKILL at least 100 ms before the grace; finish with the recorded exit
+    // status so an inherited pipe held by a grandchild cannot extend close past graceMs.
+    this.#finish(this.#exitCode ?? null, this.#exitSignal ?? "SIGKILL");
   }
 
   #kill(): void {

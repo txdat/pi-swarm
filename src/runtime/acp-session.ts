@@ -217,8 +217,11 @@ export class AcpAgentSession implements WorkerSession {
   #acpSessionId: string | undefined;
   #client: AcpClient | undefined;
   #connecting: Promise<void> | undefined;
+  #closing: Promise<void> | undefined;
+  #closingClient: AcpClient | undefined;
   #disposed = false;
   #disposePromise: Promise<void> | undefined;
+  #disposeGraceMs = 2000;
   #turn: Turn | undefined;
   #isStreaming = false;
   #streaming: StreamingAssistant | undefined;
@@ -302,14 +305,14 @@ export class AcpAgentSession implements WorkerSession {
     const client = this.#client;
     if (client === undefined) throw new Error("the ACP session is not connected");
 
-    // Acceptance is signaled after the request is written, not when the answer arrives: the
-    // runtime waits for preflightResult before `swarm(add)` returns, while agy answers only at
-    // turn end. After acceptance, failures settle the turn as one error assistant message and
-    // never reject the prompt, so one failure reaches the runtime by one path.
-    const responsePromise = client.request("session/prompt", {
-      sessionId: this.#acpSessionId,
-      prompt: [{ type: "text", text }],
-    });
+    const userMessage: UserMessage = {
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp: Date.now(),
+    };
+    // Persist before sending the prompt or mutating turn state: a failing append rejects prompt
+    // cleanly without a sent request, a stuck turn, or an unmatched agent_start.
+    this.#manager.appendMessage(userMessage as Parameters<SessionManager["appendMessage"]>[0]);
 
     let resolvePrompt: () => void = () => undefined;
     const promptDone = new Promise<void>((resolve) => {
@@ -324,19 +327,16 @@ export class AcpAgentSession implements WorkerSession {
       startIndex: this.#messages.length,
       resolvePrompt,
     };
-    this.#turn = turn;
-    this.#isStreaming = true;
-    this.#emit({ type: "agent_start" });
-    const userMessage: UserMessage = {
-      role: "user",
-      content: [{ type: "text", text }],
-      timestamp: Date.now(),
-    };
-    this.#messages.push(userMessage);
-    this.#manager.appendMessage(userMessage);
-    this.#emit({ type: "message_start", message: userMessage });
-    this.#emit({ type: "message_end", message: userMessage });
-    options?.preflightResult?.("started");
+    // Acceptance is signaled after the request is written, not when the answer arrives: the
+    // runtime waits for preflightResult before `swarm(add)` returns, while agy answers only at
+    // turn end. After acceptance, failures settle the turn as one error assistant message and
+    // never reject the prompt, so one failure reaches the runtime by one path.
+    const responsePromise = client.request("session/prompt", {
+      sessionId: this.#acpSessionId,
+      prompt: [{ type: "text", text }],
+    });
+    // Attach both outcomes before any later step can throw (listeners or preflightResult), so a
+    // rejected response is never left unhandled.
     responsePromise.then(
       (result) => {
         this.#onPromptResponse(turn, result);
@@ -345,6 +345,13 @@ export class AcpAgentSession implements WorkerSession {
         this.#onPromptFailure(turn, error);
       },
     );
+    this.#turn = turn;
+    this.#isStreaming = true;
+    this.#emit({ type: "agent_start" });
+    this.#messages.push(userMessage);
+    this.#emit({ type: "message_start", message: userMessage });
+    this.#emit({ type: "message_end", message: userMessage });
+    options?.preflightResult?.("started");
     await promptDone;
   }
 
@@ -409,20 +416,38 @@ export class AcpAgentSession implements WorkerSession {
 
   /** Idempotent: closes stdin, waits for exit within graceMs, and resolves only after exit. */
   dispose(graceMs = 2000): Promise<void> {
-    if (this.#disposePromise !== undefined) return this.#disposePromise;
-    this.#disposed = true;
-    const client = this.#client;
-    this.#client = undefined;
-    const turn = this.#turn;
-    this.#disposePromise = (async () => {
-      if (turn !== undefined && !turn.done) {
-        turn.forceAbort = true;
-        if (turn.abortTimer !== undefined) {
-          clearTimeout(turn.abortTimer);
-          turn.abortTimer = undefined;
-        }
+    if (this.#disposePromise !== undefined) {
+      if (graceMs < this.#disposeGraceMs) {
+        this.#disposeGraceMs = graceMs;
+        this.#tightenClose(graceMs);
       }
-      if (client !== undefined) await client.close(graceMs);
+      return this.#disposePromise;
+    }
+    this.#disposed = true;
+    this.#disposeGraceMs = graceMs;
+    const turn = this.#turn;
+    if (turn !== undefined && !turn.done) {
+      turn.forceAbort = true;
+      if (turn.abortTimer !== undefined) {
+        clearTimeout(turn.abortTimer);
+        turn.abortTimer = undefined;
+      }
+    }
+    const connecting = this.#connecting;
+    this.#disposePromise = (async () => {
+      // Close an active client first so a connect awaiting its request settles; a client spawned
+      // after dispose sees #disposed and closes with this grace in #connect.
+      if (this.#client !== undefined) {
+        await this.#closeClient(this.#client, this.#disposeGraceMs);
+      } else if (this.#closing !== undefined) {
+        await this.#tightenAndAwaitClose();
+      }
+      if (connecting !== undefined) await connecting.catch(() => undefined);
+      if (this.#client !== undefined) {
+        await this.#closeClient(this.#client, this.#disposeGraceMs);
+      } else if (this.#closing !== undefined) {
+        await this.#tightenAndAwaitClose();
+      }
       if (turn !== undefined && !turn.done) this.#settleTurn(turn, { kind: "abort" });
     })();
     return this.#disposePromise;
@@ -432,12 +457,52 @@ export class AcpAgentSession implements WorkerSession {
     if (this.#disposed) throw new Error("the ACP session is disposed");
   }
 
+  #closeClient(client: AcpClient, graceMs: number): Promise<void> {
+    if (this.#client === client) this.#client = undefined;
+    if (this.#closing !== undefined && this.#closingClient === client) {
+      // A tighter grace pulls the in-flight close's kill deadline in; the close promise itself
+      // stays the same and remains awaited by every caller.
+      void client.close(graceMs);
+      return this.#closing;
+    }
+    this.#closingClient = client;
+    const closing = client
+      .close(graceMs)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.#closing === closing) {
+          this.#closing = undefined;
+          this.#closingClient = undefined;
+        }
+      });
+    this.#closing = closing;
+    return closing;
+  }
+
+  #tightenClose(graceMs: number): void {
+    const client = this.#closingClient;
+    if (client !== undefined) void client.close(graceMs);
+  }
+
+  #tightenAndAwaitClose(): Promise<void> {
+    const closing = this.#closing;
+    if (closing === undefined) return Promise.resolve();
+    this.#tightenClose(this.#disposeGraceMs);
+    return closing;
+  }
+
   #ensureConnected(): Promise<void> {
     if (this.#disposed) return Promise.reject(new Error("the ACP session is disposed"));
     if (this.#client !== undefined && !this.#client.exited) return Promise.resolve();
     if (this.#connecting !== undefined) return this.#connecting;
     let tracked: Promise<void>;
-    tracked = this.#connect().finally(() => {
+    tracked = (async () => {
+      // A client still exiting from a forced abort must finish closing before a new process is
+      // started for the same session.
+      if (this.#closing !== undefined) await this.#closing;
+      if (this.#disposed) throw new Error("the ACP session is disposed");
+      await this.#connect();
+    })().finally(() => {
       if (this.#connecting === tracked) this.#connecting = undefined;
     });
     this.#connecting = tracked;
@@ -463,7 +528,7 @@ export class AcpAgentSession implements WorkerSession {
     });
     holder.client = spawned;
     if (this.#disposed) {
-      await spawned.close();
+      await this.#closeClient(spawned, this.#disposeGraceMs);
       throw new Error("the ACP session is disposed");
     }
     this.#client = spawned;
@@ -517,7 +582,9 @@ export class AcpAgentSession implements WorkerSession {
       }
     } catch (error) {
       if (this.#client === spawned) this.#client = undefined;
-      await spawned.close().catch(() => undefined);
+      await this.#closeClient(spawned, this.#disposed ? this.#disposeGraceMs : 2000).catch(
+        () => undefined,
+      );
       throw error;
     }
   }
@@ -560,7 +627,7 @@ export class AcpAgentSession implements WorkerSession {
     // cancelled or when no allow option exists, answer cancelled.
     if (method === "session/request_permission") {
       const turn = this.#turn;
-      if (turn?.aborted === true || turn?.forceAbort === true) {
+      if (turn === undefined || turn.done || turn.aborted || turn.forceAbort) {
         return { outcome: { outcome: "cancelled" } };
       }
       const record =
@@ -633,8 +700,9 @@ export class AcpAgentSession implements WorkerSession {
     turn.forceAbort = true;
     const client = this.#client;
     if (client !== undefined) {
-      this.#client = undefined;
-      await client.close(500).catch(() => undefined);
+      await this.#closeClient(client, 500);
+    } else if (this.#closing !== undefined) {
+      await this.#closing;
     }
     if (!turn.done && this.#turn === turn) this.#settleTurn(turn, { kind: "abort" });
   }
@@ -681,6 +749,10 @@ export class AcpAgentSession implements WorkerSession {
           lastText.stopReason = finalStop;
           lastText.usage = finalUsage;
           finalMessage = lastText;
+          // This message already emitted message_end with provisional stop/usage when a tool or
+          // messageId ended it; re-emit its finalized metadata so live subscribers match agent_end
+          // and the saved transcript.
+          this.#emit({ type: "message_end", message: lastText });
         } else {
           finalMessage = this.#appendEmptyAssistant(finalStop, finalUsage);
         }
@@ -709,10 +781,18 @@ export class AcpAgentSession implements WorkerSession {
   }
 
   #flushPersisted(): void {
-    for (const message of this.#persistQueue) {
-      this.#manager.appendMessage(message as Parameters<SessionManager["appendMessage"]>[0]);
+    while (this.#persistQueue.length > 0) {
+      const message = this.#persistQueue[0];
+      if (message === undefined) break;
+      try {
+        this.#manager.appendMessage(message as Parameters<SessionManager["appendMessage"]>[0]);
+      } catch {
+        // A persistence failure must not abort turn settlement; stop here so earlier persisted
+        // entries are not replayed on a later flush and the rest remain queued.
+        return;
+      }
+      this.#persistQueue.shift();
     }
-    this.#persistQueue = [];
   }
 
   #newAssistantMessage(): AssistantMessage {
