@@ -136,6 +136,11 @@ interface LiveWorker {
   /** Spawn-window seqs below the brief: accepting the brief moves the cursor past them unread. */
   heldBelowCursor: Set<number>;
   omitted: number;
+  /**
+   * Highest queued seq a board notice has announced, so a retry or continuation repeats none;
+   * `Infinity` while a notice waits in Pi's queue, since it covers every post until delivered.
+   */
+  nudgedSeq: number;
   /** The current turns were started by an anything-mode park. */
   watching: boolean;
   failure: string | null;
@@ -165,6 +170,7 @@ interface Revival {
 }
 
 const COORDINATOR = "coordinator";
+const NUDGE_TYPE = "swarm_nudge";
 
 const isInside = (container: string, candidate: string): boolean => {
   const parent = path.resolve(container);
@@ -552,6 +558,7 @@ export class WorkerRuntime {
       pending: [],
       heldBelowCursor: new Set(),
       omitted: 0,
+      nudgedSeq: 0,
       watching: false,
       failure: null,
       dispatching: false,
@@ -963,12 +970,46 @@ export class WorkerRuntime {
     if (mentionsOnly === false) target.watching = true;
     target.pending.push(...posts);
     if (omitted > 0) target.omitted += omitted;
+    this.#nudge(member, target);
     this.#track(
       this.#flushWakes(member).catch((error: unknown) =>
         this.#failWorker(member, detail(error)).catch((err: unknown) =>
           this.#reportHandlerFailure(member, err),
         ),
       ),
+    );
+  }
+
+  /**
+   * Tells a worker mid-turn, before its next model request, that posts mention it. The posts stay
+   * queued: `read_board` drops them, and settling delivers whatever the worker did not read.
+   */
+  #nudge(name: string, live: LiveWorker): void {
+    if (live.disposed || live.failing || !live.session.isStreaming) return;
+    const { readSeq } = this.#board.counters(name);
+    const first = live.pending.find(
+      (post) =>
+        post.seq > readSeq &&
+        !live.heldBelowCursor.has(post.seq) &&
+        !this.#board.isDelivered(name, post.seq),
+    );
+    if (first === undefined || !live.pending.some((post) => post.seq > live.nudgedSeq)) return;
+    live.nudgedSeq = Number.POSITIVE_INFINITY;
+    this.#track(
+      live.session
+        .sendCustomMessage(
+          {
+            customType: NUDGE_TYPE,
+            content: `[board] New posts mention you. Before continuing, call read_board({ since: ${first.seq - 1}, addressed_only: true }); if you already read them, carry on.`,
+            display: true,
+            details: undefined,
+          },
+          { deliverAs: "steer" },
+        )
+        .catch(() => {
+          // The posts are still queued, so settling delivers them.
+          live.nudgedSeq = 0;
+        }),
     );
   }
 
@@ -1099,6 +1140,21 @@ export class WorkerRuntime {
   }
 
   async #onEvent(name: string, event: AgentSessionEvent): Promise<void> {
+    if (event.type === "agent_start") {
+      // A post that landed while the prompt was still being prepared could not be steered yet.
+      const live = this.#live.get(name);
+      if (live !== undefined) this.#nudge(name, live);
+      return;
+    }
+    if (event.type === "message_start") {
+      if (event.message.role === "custom" && event.message.customType === NUDGE_TYPE) {
+        const live = this.#live.get(name);
+        if (live !== undefined) {
+          live.nudgedSeq = live.pending.reduce((max, post) => Math.max(max, post.seq), 0);
+        }
+      }
+      return;
+    }
     if (event.type === "agent_end") {
       let last: (typeof event.messages)[number] | undefined;
       for (const message of event.messages) {
@@ -1114,10 +1170,12 @@ export class WorkerRuntime {
           });
         }
       }
-      if (last?.role === "assistant" && last.stopReason === "error" && !event.willRetry) {
+      if (last?.role === "assistant" && !event.willRetry) {
         const live = this.#live.get(name);
         if (live !== undefined && !live.disposed) {
-          live.failure = last.errorMessage ?? "the turn failed";
+          // Pi runs again after a failed run that left a notice queued, so the last run decides.
+          live.failure =
+            last.stopReason === "error" ? (last.errorMessage ?? "the turn failed") : null;
         }
       }
       return;
@@ -1219,6 +1277,7 @@ export class WorkerRuntime {
     if (live === undefined || live.disposed) return false;
     live.dispatching = true;
     live.done = false;
+    live.nudgedSeq = 0;
     live.lastActivityAt = Date.now();
     this.#roster.setLiveState(name, "working");
     const signal = started();
@@ -1540,6 +1599,7 @@ export class WorkerRuntime {
           pending: [],
           heldBelowCursor: new Set(),
           omitted: 0,
+          nudgedSeq: 0,
           watching: false,
           failure: null,
           dispatching: false,
