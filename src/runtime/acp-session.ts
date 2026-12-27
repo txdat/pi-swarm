@@ -283,9 +283,9 @@ export class AcpAgentSession implements WorkerSession {
   }
 
   get state(): WorkerSession["state"] {
+    const streaming = this.#streaming?.message ?? this.#pendingEnd;
     return {
-      streamingMessage:
-        this.#streaming === undefined ? undefined : cloneAssistant(this.#streaming.message),
+      streamingMessage: streaming === undefined ? undefined : cloneAssistant(streaming),
       pendingToolCalls: new Set(this.#pendingTools.keys()),
     };
   }
@@ -770,21 +770,12 @@ export class AcpAgentSession implements WorkerSession {
       const pending = this.#pendingEnd;
       if (outcome.kind === "response") {
         if (qualifiesAsFinalText(pending)) {
-          this.#pendingEnd = undefined;
-          pending.stopReason = finalStop;
-          pending.usage = finalUsage;
-          finalMessage = pending;
-          this.#emit({ type: "message_end", message: pending });
+          finalMessage = this.#endPending(finalStop, finalUsage, errorMessage);
         } else {
           this.#flushPendingEnd();
         }
       } else {
-        this.#pendingEnd = undefined;
-        pending.stopReason = finalStop;
-        pending.usage = finalUsage;
-        if (errorMessage !== undefined) pending.errorMessage = errorMessage;
-        finalMessage = pending;
-        this.#emit({ type: "message_end", message: pending });
+        finalMessage = this.#endPending(finalStop, finalUsage, errorMessage);
       }
     }
     this.#closeOpenTools();
@@ -825,10 +816,21 @@ export class AcpAgentSession implements WorkerSession {
   }
 
   #flushPendingEnd(): void {
+    if (this.#pendingEnd === undefined) return;
+    this.#endPending("stop", zeroUsage());
+  }
+
+  #endPending(stopReason: StopReason, usage: Usage, errorMessage?: string): AssistantMessage {
     const message = this.#pendingEnd;
-    if (message === undefined) return;
+    if (message === undefined) throw new Error("no assistant message is pending its end");
     this.#pendingEnd = undefined;
+    message.stopReason = stopReason;
+    message.usage = usage;
+    if (errorMessage !== undefined) message.errorMessage = errorMessage;
+    this.#messages.push(message);
+    this.#persistQueue.push(message);
     this.#emit({ type: "message_end", message });
+    return message;
   }
 
   #newAssistantMessage(): AssistantMessage {
@@ -848,12 +850,7 @@ export class AcpAgentSession implements WorkerSession {
     const streaming = this.#streaming;
     if (streaming === undefined) return;
     this.#streaming = undefined;
-    const message = streaming.message;
-    message.stopReason = streamingStopReason(message);
-    message.usage = zeroUsage();
-    this.#messages.push(message);
-    this.#persistQueue.push(message);
-    this.#pendingEnd = message;
+    this.#pendingEnd = streaming.message;
   }
 
   #finishStreaming(stopReason: StopReason, usage: Usage, errorMessage?: string): AssistantMessage {
