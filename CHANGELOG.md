@@ -8,6 +8,21 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.5.1] - 2026-12-27
+
+### Added
+
+- **Configurable ACP agent profiles (`<agent>#<model>[:<thinking>]`):** `<agentDir>/pi-swarm.json` accepts an optional `acpAgents` map of profiles (`command`, optional `systemPromptMode`: `"antigravity-meta"` or `"prepend"`, optional `thinkingConfigId`, optional `steer`: `"cancel"` or `"queue"`). Entries replace the built-in defaults whole-profile per agent, invalid entries warn and are ignored, and the built-in `agy` profile keeps working with no configuration. Each profile's command runs verbatim, `prepend` delivers the worker system prompt on the first wire prompt of a new session only, an optional thinking config drives explicit and default thinking levels, and usage records and assistant messages carry `provider: <agent>` and `api: "<agent>-acp"`.
+- **Mid-turn cancel-and-reprompt steering for ACP workers:** a running ACP worker that receives a mid-turn `@mention` cancels its active turn with `session/cancel` and starts the next turn with the queued mentions, skipping partial or empty reply posts; burst mentions coalesce into one cancel, and a per-agent `steer: "queue"` opt-out lets the active turn finish first on both initial spawn and revival.
+
+### Changed
+
+- **ACP model references and guards:** model requests still validate strictly, while persisted `#`-bearing references always count as ACP for cross-runtime switch and fork guards even when their agent was removed from `acpAgents`; `fork` into or from ACP workers, ACP coordinators, and ACP monitors remain refused, and `swarm(models)` never lists ACP references.
+
+### Fixed
+
+- Invalid `acpAgents` commands reject whitespace-only entries, and a stopped ACP worker whose agent was removed is rejected on a Pi switch or an ACP fork instead of being mistaken for a Pi worker.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

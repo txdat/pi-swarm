@@ -277,3 +277,24 @@ test("workerSkills, workerContextFiles, and workerThinkingLevel parse, warn on i
   await harness.sessionFor("w1").waitForIdle();
   assert.equal(recordedOptions[0]?.thinkingLevel, "low");
 });
+
+test("acpAgents steer accepts cancel and queue and warns on an invalid value", async (t) => {
+  const dir = await agentDirWith(
+    JSON.stringify({
+      acpAgents: {
+        q: { command: ["x"], steer: "queue" },
+        c: { command: ["x"], steer: "cancel" },
+        bad: { command: ["x"], steer: "abort" },
+      },
+    }),
+  );
+  t.after(dir.cleanup);
+
+  const loaded = await loadUserSettings(dir.dir);
+  assert.deepEqual(Object.keys(loaded.settings.acpAgents ?? {}).sort(), ["c", "q"]);
+  assert.deepEqual(loaded.settings.acpAgents?.q, { command: ["x"], steer: "queue" });
+  assert.deepEqual(loaded.settings.acpAgents?.c, { command: ["x"], steer: "cancel" });
+  assert.equal(loaded.warnings.length, 1);
+  assert.ok(loaded.warnings[0]?.includes("bad"), JSON.stringify(loaded.warnings));
+  assert.ok(loaded.warnings[0]?.includes("steer"), JSON.stringify(loaded.warnings));
+});
