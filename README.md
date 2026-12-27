@@ -32,7 +32,7 @@ pi install .
 pi -e .
 ```
 
-npm sources publish `dist/` and git sources build it, both through `prepare`, so no extra step is needed there. The Pi packages are optional peers that the host provides: they are never installed into this package's `node_modules`, where they would shadow the host's own copy. The SDK that typecheck and tests use lives in `devtools/node_modules` instead (`npm run devtools`). After editing `src/`, run `npm run build` again before `pi install .`, `pi -e .`, or `/reload`.
+npm sources publish `dist/` and git sources build it, both through `prepare`, so no extra step is needed there. The Pi packages are optional peers that the host provides: they are never installed into this package's `node_modules`, where they would shadow the host's own copy. The SDK that typecheck and tests use lives in `devtools/node_modules` instead (`npm run devtools`; `npm run build`, `typecheck`, and `test` install it automatically when missing). After editing `src/`, run `npm run build` again before `pi install .`, `pi -e .`, or `/reload`.
 
 ## Usage
 

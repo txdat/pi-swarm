@@ -15,7 +15,7 @@ The system design contract lives in [`docs/architecture/0_pi-swarm-extension.htm
 
 - **Runtime:** Node.js 24+ (ESM) and Pi 1.10.0+.
 - **Build:** `src/` stays the source of truth and runs unbundled under Node 24 type-stripping (tests) — no bundler. `npm run build` runs `tsc -p tsconfig.build.json` to emit plain ESM JavaScript plus source maps into `dist/`, the artifact Pi and npm consumers load. `tsconfig.build.json` sets `rewriteRelativeImportExtensions`, so the `.ts` relative imports are emitted as `.js`.
-- **Pi entry point:** `package.json` `pi.extensions` points at `./dist/extension/index.js`, so `dist/` must exist before `pi install .` / `pi -e .` for a local checkout; `prepare` (which also runs `npm run devtools`) builds it for `npm install`, `npm pack`, and git/npm installs. Never point `pi.extensions` back at `src/`.
+- **Pi entry point:** `package.json` `pi.extensions` points at `./dist/extension/index.js`, so `dist/` must exist before `pi install .` / `pi -e .` for a local checkout; `prepare` runs `npm run build` for `npm install`, `npm pack`, and git/npm installs, and the `prebuild`/`pretypecheck`/`pretest` hooks install `devtools/node_modules` when missing. Never point `pi.extensions` back at `src/`.
 - **Erasable TypeScript:** Use `import type` (`verbatimModuleSyntax`), `.ts` extensions in relative imports, and no `enum`, `namespace`, or constructor parameter properties.
 - **Dependencies:**
   - `dependencies`: empty (Node built-ins only: `node:async_hooks`, `node:fs/promises`, `node:path`, `node:child_process`, `node:url`).
