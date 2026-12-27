@@ -127,6 +127,8 @@ export interface WorkerSession {
   isStreaming: AgentSession["isStreaming"];
   state: Pick<AgentSession["state"], "streamingMessage" | "pendingToolCalls">;
   setThinkingLevel(level: WorkerThinkingLevel): void | Promise<void>;
+  /** Reapply the configured default thinking level after a model switch, if the runtime has one. */
+  resetThinkingLevel?(): void | Promise<void>;
   dispose(graceMs?: number): void | Promise<void>;
 }
 
@@ -149,6 +151,26 @@ const thinkingSuffix = (
   return isWorkerThinkingLevel(thinkingLevel)
     ? { base: ref.slice(0, colon), thinkingLevel }
     : undefined;
+};
+
+export interface AgyModelRef {
+  model: string;
+  thinkingLevel?: WorkerThinkingLevel;
+}
+
+/**
+ * Parses an external-runtime reference `agy#<model>[:<thinking>]`, keeping the prefix out of the
+ * model ID. `undefined` for any other reference or a reference naming no model; `agy` itself
+ * validates the model ID and level when the session opens.
+ */
+export const parseAgyModelRef = (ref: string): AgyModelRef | undefined => {
+  if (!ref.startsWith("agy#")) return undefined;
+  const rest = ref.slice("agy#".length);
+  if (rest.length === 0) return undefined;
+  const suffix = thinkingSuffix(rest);
+  return suffix === undefined || suffix.base.length === 0
+    ? { model: rest }
+    : { model: suffix.base, thinkingLevel: suffix.thinkingLevel };
 };
 
 /**

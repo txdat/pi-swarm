@@ -7,6 +7,7 @@ import {
   clipText,
   expandNames,
   groupMembers,
+  isMonitorName,
   MAX_BATCH_WORKERS,
   taskNames,
 } from "../runtime/names.ts";
@@ -34,6 +35,7 @@ import {
   WorkerRuntime,
 } from "../runtime/worker-runtime.ts";
 import {
+  parseAgyModelRef,
   resolveModelRef,
   type WorkerContextFiles,
   type WorkerExtensions,
@@ -260,6 +262,12 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
    * exactly, so the runtime, `roster.json`, revival, and inheriting helpers never re-resolve an id.
    */
   const knownModel = (ref: string): { canonical: string; bare: string } => {
+    // An external-runtime reference keeps its prefix in the canonical form so revival and every
+    // later lookup route the same way; agy validates the model ID and level when it opens.
+    if (parseAgyModelRef(ref) !== undefined) return { canonical: ref, bare: ref };
+    if (ref.startsWith("agy#")) {
+      throw new Error(`model "${clipText(ref)}" needs a model name after "agy#"`);
+    }
     const models = deps.availableModels();
     const resolution = resolveModelRef(ref, models);
     if (resolution.status === "resolved") {
@@ -334,6 +342,28 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         decide({ action: "add", caller: callerMember, spawnName: name });
       }
       const model = resolveModel(input.model ?? callerMember.model, caller);
+      const modelIsAgy = parseAgyModelRef(model) !== undefined;
+      if (modelIsAgy) {
+        if (input.fork !== undefined) {
+          throw new Error(
+            `cannot fork into the agy model "${clipText(model)}": agy workers start a fresh session`,
+          );
+        }
+        const monitorName = names.find((name) => isMonitorName(name));
+        if (monitorName !== undefined) {
+          throw new Error(
+            `cannot add monitor "${clipText(monitorName)}" on the agy model "${clipText(model)}": an agy worker posts its reply every turn and would wake its spawner`,
+          );
+        }
+      }
+      if (input.fork !== undefined) {
+        const sourceMember = deps.roster.get(input.fork);
+        if (sourceMember?.model != null && parseAgyModelRef(sourceMember.model) !== undefined) {
+          throw new Error(
+            `cannot fork from agy worker "${clipText(input.fork)}": its agy history is not interchangeable with a Pi worker's`,
+          );
+        }
+      }
       const forkFrom = input.fork === undefined ? undefined : await forkSource(input.fork);
       const callerNow = deps.roster.get(callerMember.name);
       if (
@@ -474,6 +504,20 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         throw new Error(`"${clipText(caller)}" has no model to switch to: pass model`);
       }
       const { canonical: ref, bare } = knownModel(rawRef);
+      const requestedAgy = parseAgyModelRef(ref) !== undefined;
+      if (target.name === COORDINATOR && requestedAgy) {
+        throw new Error(
+          `the coordinator cannot run on the agy model "${clipText(ref)}": the coordinator is Pi's own session`,
+        );
+      }
+      if (
+        target.name !== COORDINATOR &&
+        (target.model !== null && parseAgyModelRef(target.model) !== undefined) !== requestedAgy
+      ) {
+        throw new Error(
+          `cannot switch "${clipText(target.name)}" between agy and Pi models: their session histories are not interchangeable; add a new worker instead`,
+        );
+      }
 
       if (target.name === COORDINATOR) {
         if (!(await deps.setCoordinatorModel(ref))) {

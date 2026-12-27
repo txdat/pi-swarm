@@ -21,14 +21,23 @@ import {
   type WorkspaceMode,
   type WorkspaceRecord,
 } from "../workspace/workspace-manager.ts";
+import {
+  type AcpSessionConfig,
+  agyModelFor,
+  reopenAcpSession,
+  startAcpSession,
+} from "./acp-session.ts";
 import { clipText, isMonitorName } from "./names.ts";
 import type { ParkedMode, RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import {
   type BaseResourceLoaderFactory,
+  parseAgyModelRef,
   parseModelRef,
+  type ReopenWorkerSessionInput,
   ResourceLoaderCache,
   reopenWorkerSession,
   type SessionFactory,
+  type StartWorkerSessionInput,
   startWorkerSession,
   type WorkerContextFiles,
   type WorkerExtensions,
@@ -96,6 +105,7 @@ export interface WorkerRuntimeOptions {
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
   createBaseLoader?: BaseResourceLoaderFactory;
+  acpCommand?: readonly string[];
 }
 
 export interface SpawnBriefOrder {
@@ -130,6 +140,24 @@ export interface KilledWorker {
   orphans?: string[];
 }
 
+interface ResolvedModel {
+  model: WorkerModel;
+  thinkingLevel?: WorkerThinkingLevel;
+  /** Whether the reference selected the external agy runtime instead of a Pi session. */
+  acp: boolean;
+  open(input: StartWorkerSessionInput): Promise<WorkerSession>;
+  reopen(input: ReopenWorkerSessionInput): Promise<WorkerSession>;
+}
+
+/** The assistant message's text blocks joined in order. */
+const assistantText = (message: { content: readonly { type: string }[] }): string => {
+  let text = "";
+  for (const block of message.content) {
+    if (block.type === "text") text += (block as { text?: string }).text ?? "";
+  }
+  return text;
+};
+
 interface LiveWorker {
   session: WorkerSession;
   unsubscribe: () => void;
@@ -156,6 +184,15 @@ interface LiveWorker {
   switching: boolean;
   /** Whether the worker's last post since its latest prompt started with `[done]`. */
   done: boolean;
+  /** Dispatch generation, so a post that settles after the next turn starts cannot update `done`. */
+  turn: number;
+  /** Whether this worker runs on the external agy runtime rather than a Pi session. */
+  acp: boolean;
+  /**
+   * Last assistant text of the current turn: `null` none yet, `undefined` a cancelled turn that
+   * posts nothing, a string the reply to post when the turn settles cleanly.
+   */
+  reply: string | null | undefined;
   /** Epoch ms of the latest session event or dispatch for liveness reporting and LRU eviction. */
   lastActivityAt: number;
   /**
@@ -401,16 +438,21 @@ export class WorkerRuntime {
   async post(
     caller: string,
     text: string,
+    mentions?: readonly string[],
   ): Promise<{ seq: number; mentions: string[]; warnings: string[] }> {
     if (this.#closed) throw new Error("the swarm is shutting down");
     this.#assertActiveCaller(caller);
+    const liveBefore = this.#liveSession(caller);
+    const turnBefore = liveBefore?.turn;
     const receipt = await this.#board.postMessage({
       member: caller,
       text,
+      ...(mentions === undefined ? {} : { mentions }),
       allowed: () => (this.#closed ? "the swarm is shutting down" : this.#inactiveReason(caller)),
     });
     const live = this.#liveSession(caller);
-    if (live !== undefined) {
+    // A mention can start the next turn while the post is being written; that turn owns `done`.
+    if (live !== undefined && live === liveBefore && live.turn === turnBefore) {
       live.lastActivityAt = Date.now();
       if (!isMonitorName(caller)) live.done = isDonePost(text);
     }
@@ -462,8 +504,19 @@ export class WorkerRuntime {
       parentCwd = spawnerPath;
     }
 
-    const { model, sessions } = await this.#resolveModel(input.model);
+    const resolved = await this.#resolveModel(input.model);
     if (this.#closed) throw new Error("the swarm is shutting down and cannot spawn a worker");
+    // Unsupported agy uses fail before a row or workspace exists, never by falling back to Pi.
+    if (resolved.acp && input.forkFrom !== undefined) {
+      throw new Error(
+        `cannot fork into the agy model "${clipText(input.model)}": agy workers start a fresh session`,
+      );
+    }
+    if (resolved.acp && isMonitorName(input.name)) {
+      throw new Error(
+        `monitor "${clipText(input.name)}" cannot run on the agy model "${clipText(input.model)}": an agy worker posts its reply every turn and would wake its spawner`,
+      );
+    }
     const spawnStartSeq = this.#board.head();
     if (this.#reserved.has(input.name) || this.#starting.has(input.name)) {
       throw new Error(`member "${input.name}" is already starting or reviving`);
@@ -565,10 +618,10 @@ export class WorkerRuntime {
         if (this.#roster.get(input.name)?.status === "killed") {
           throw new Error(`worker "${clipText(input.name)}" was killed while starting`);
         }
-        session = await startWorkerSession(sessions, {
+        session = await resolved.open({
           cwd: workspaceRecord.path,
           repoRoot: this.#cacheRootFor(input.name),
-          model,
+          model: resolved.model,
           worker: { name: input.name },
           forkFrom: input.forkFrom,
         });
@@ -598,6 +651,9 @@ export class WorkerRuntime {
       disposed: false,
       switching: false,
       done: false,
+      turn: 0,
+      acp: resolved.acp,
+      reply: null,
       lastActivityAt: Date.now(),
       spawnChecks: true,
     };
@@ -888,6 +944,20 @@ export class WorkerRuntime {
   ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
     const callerIdentity = caller === COORDINATOR ? undefined : this.#roster.get(caller);
     const { model, thinkingLevel } = await this.#resolveModel(ref);
+    const assertRuntimeKind = (target: RosterMember): void => {
+      const requestedAgy = parseAgyModelRef(ref) !== undefined;
+      const currentAgy = target.model !== null && parseAgyModelRef(target.model) !== undefined;
+      if (target.name === COORDINATOR && requestedAgy) {
+        throw new Error(
+          `the coordinator cannot run on the agy model "${clipText(ref)}": the coordinator is Pi's own session`,
+        );
+      }
+      if (requestedAgy !== currentAgy) {
+        throw new Error(
+          `cannot switch "${clipText(target.name)}" between agy and Pi models: their session histories are not interchangeable; add a new worker instead`,
+        );
+      }
+    };
     const callerNow = caller === COORDINATOR ? undefined : this.#roster.get(caller);
     if (
       caller !== COORDINATOR &&
@@ -905,6 +975,7 @@ export class WorkerRuntime {
     let member = this.#roster.get(name);
     if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
     if (member.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
+    assertRuntimeKind(member);
 
     const hibernating = this.#hibernating.get(name);
     if (hibernating !== undefined) {
@@ -913,6 +984,7 @@ export class WorkerRuntime {
       member = this.#roster.get(name);
       if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
       if (member.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
+      assertRuntimeKind(member);
     }
 
     if (member.status === "stopped") {
@@ -925,10 +997,13 @@ export class WorkerRuntime {
         member = this.#roster.get(name);
         if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
         if (member.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
+        assertRuntimeKind(member);
       }
     }
 
     if (member.status === "stopped") {
+      // Store the reference without opening the session: starting agy to check an agy# model
+      // would open it; a wrong name is reported at revival, where it can be switched again.
       await this.#roster.update(name, { model: ref });
       return { model: ref, state: "stopped", switched: "stopped" };
     }
@@ -943,11 +1018,14 @@ export class WorkerRuntime {
       );
     }
 
+    const previousRef = member.model;
     live.switching = true;
     try {
       const previousModel = live.session.model;
+      let modelChanged = false;
       try {
         await live.session.setModel(model);
+        modelChanged = true;
         // A kill of the target or of the caller may have landed while the model was being set.
         if (live.disposed || this.#roster.get(name)?.status !== "active") {
           throw new Error(
@@ -965,17 +1043,45 @@ export class WorkerRuntime {
             );
           }
           this.#assertActiveCaller(caller);
+        } else if (live.acp) {
+          // ACP's setModel cleared every explicit level; reapply the configured default (ignoring
+          // a level this model does not offer) just like a fresh connect.
+          await live.session.resetThinkingLevel?.();
+          if (live.disposed || this.#roster.get(name)?.status !== "active") {
+            throw new Error(
+              `member "${clipText(name)}" was killed while its model was being switched`,
+            );
+          }
+          this.#assertActiveCaller(caller);
         }
       } catch (error) {
         // `setModel` itself applies a default thinking level before returning; if that or the
-        // explicit suffix throws, restore the previous model so the live and roster models agree.
-        const current = live.session.model;
-        if (
-          !live.disposed &&
-          previousModel !== undefined &&
-          (current?.provider !== previousModel.provider || current?.id !== previousModel.id)
-        ) {
-          await live.session.setModel(previousModel).catch(() => undefined);
+        // explicit suffix throws, restore the previous model and level so the live and roster
+        // models agree. ACP `setModel` clears the level even when the model id is unchanged, so
+        // that level still needs restoring after a failed same-model switch.
+        if (!live.disposed && previousModel !== undefined) {
+          let restoreLevel = live.acp && modelChanged;
+          const current = live.session.model;
+          if (current?.provider !== previousModel.provider || current?.id !== previousModel.id) {
+            try {
+              await live.session.setModel(previousModel);
+            } catch {
+              restoreLevel = false;
+            }
+          }
+          if (restoreLevel) {
+            const previousLevel =
+              previousRef === null ? undefined : parseAgyModelRef(previousRef)?.thinkingLevel;
+            if (previousLevel !== undefined) {
+              await Promise.resolve()
+                .then(() => live.session.setThinkingLevel(previousLevel))
+                .catch(() => undefined);
+            } else {
+              await Promise.resolve()
+                .then(() => live.session.resetThinkingLevel?.())
+                .catch(() => undefined);
+            }
+          }
         }
         throw error;
       }
@@ -1208,14 +1314,42 @@ export class WorkerRuntime {
   }
 
   /**
-   * Resolves `provider/id[:<thinking>]`, creating the model runtime on the first call that needs
-   * one. An explicit thinking level overrides `workerThinkingLevel` for the session it opens.
+   * Resolves a reference into the model to drive and one opener shared by spawn and revival.
+   * `agy#<model>[:<thinking>]` selects the external runtime and never creates Pi's ModelRuntime;
+   * every other reference takes the `provider/id[:<thinking>]` path, creating the runtime on the
+   * first call that needs one. An explicit thinking level overrides `workerThinkingLevel` for the
+   * session it opens.
    */
-  async #resolveModel(ref: string): Promise<{
-    model: WorkerModel;
-    thinkingLevel?: WorkerThinkingLevel;
-    sessions: WorkerSessionConfig;
-  }> {
+  async #resolveModel(ref: string): Promise<ResolvedModel> {
+    const agy = parseAgyModelRef(ref);
+    if (agy !== undefined) {
+      const config: AcpSessionConfig = {
+        sessionDir: this.#sessions.sessionDir,
+        ...(this.#sessions.workerThinkingLevel === undefined
+          ? {}
+          : { workerThinkingLevel: this.#sessions.workerThinkingLevel }),
+        ...(this.#options.acpCommand === undefined ? {} : { command: this.#options.acpCommand }),
+      };
+      const input = {
+        model: agy.model,
+        ...(agy.thinkingLevel === undefined ? {} : { thinkingLevel: agy.thinkingLevel }),
+      };
+      return {
+        model: agyModelFor(agy.model),
+        ...(agy.thinkingLevel === undefined ? {} : { thinkingLevel: agy.thinkingLevel }),
+        acp: true,
+        open: (request) => startAcpSession(config, { ...input, cwd: request.cwd }),
+        reopen: (request) =>
+          reopenAcpSession(config, {
+            ...input,
+            cwd: request.cwd,
+            sessionFile: request.sessionFile,
+          }),
+      };
+    }
+    if (ref.startsWith("agy#")) {
+      throw new Error(`model "${clipText(ref)}" needs a model name after "agy#"`);
+    }
     const slash = ref.indexOf("/");
     if (slash <= 0 || slash === ref.length - 1) {
       throw new Error(`model "${clipText(ref)}" must be "provider/id"`);
@@ -1225,7 +1359,13 @@ export class WorkerRuntime {
     if (parsed === undefined) throw new Error(`unknown model "${clipText(ref)}"`);
     const sessions: WorkerSessionConfig = { ...this.#sessions, modelRuntime };
     if (parsed.thinkingLevel !== undefined) sessions.workerThinkingLevel = parsed.thinkingLevel;
-    return { ...parsed, sessions };
+    return {
+      model: parsed.model,
+      ...(parsed.thinkingLevel === undefined ? {} : { thinkingLevel: parsed.thinkingLevel }),
+      acp: false,
+      open: (request) => startWorkerSession(sessions, request),
+      reopen: (request) => reopenWorkerSession(sessions, request),
+    };
   }
 
   #track(promise: Promise<void>): void {
@@ -1288,6 +1428,14 @@ export class WorkerRuntime {
           // Pi runs again after a failed run that left a notice queued, so the last run decides.
           live.failure =
             last.stopReason === "error" ? (last.errorMessage ?? "the turn failed") : null;
+          if (live.acp) {
+            live.reply =
+              last.stopReason === "aborted"
+                ? undefined
+                : last.stopReason === "error"
+                  ? null
+                  : assistantText(last);
+          }
         }
       }
       return;
@@ -1318,6 +1466,37 @@ export class WorkerRuntime {
       await this.#failWorker(name, failure);
       return;
     }
+    if (live.acp) {
+      // Take the turn's reply before the first await: a mention may start the next turn while the
+      // board write is pending. Post through `post` so it checks the worker is still active and
+      // records the leading `[done]` that lets an idle worker free its slot. The explicit mention
+      // replaces parsing the text: rewriting it would break existing code marks, and two agy
+      // workers naming each other would otherwise wake each other forever. An empty turn still
+      // needs a notice, or its spawner waits for a result that never comes.
+      const reply = live.reply;
+      live.reply = null;
+      if (reply !== undefined) {
+        const turn = live.turn;
+        const target = this.#reportTarget(name);
+        const text =
+          reply !== null && reply.length > 0
+            ? reply
+            : `worker "${name}" ended its turn without a reply`;
+        try {
+          await this.post(name, text, [target]);
+        } catch (error) {
+          // A kill or shutdown while the reply write is pending is expected; reporting it would
+          // write a spurious handler error post to the board during teardown.
+          if (this.#closed || live.disposed || this.#roster.get(name)?.status !== "active") {
+            return;
+          }
+          throw error;
+        }
+        // A mention may have started the next turn while the reply write was pending; do not let
+        // this settled turn's continuation wait, auto-park, or flush wakes against that turn.
+        if (live.disposed || live.turn !== turn) return;
+      }
+    }
     // Prune first, so catch-up decides whether to keep watching from unread posts only.
     this.#dropRead(name, live);
     if (live.watching) this.#catchUp(name, live);
@@ -1333,6 +1512,7 @@ export class WorkerRuntime {
     // posted would leave its spawner waiting forever, so the spawner hears once. A worker that parked
     // itself with swarm_wait chose to wait, and a monitor posts only alerts; neither is reported.
     const silent =
+      !live.acp &&
       !isMonitorName(name) &&
       !this.#board.isParked(name) &&
       this.#board.counters(name).lastPostSeq <= (this.#roster.get(name)?.spawnSeq ?? 0);
@@ -1388,7 +1568,9 @@ export class WorkerRuntime {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed) return false;
     live.dispatching = true;
+    live.turn += 1;
     live.done = false;
+    live.reply = null;
     live.nudgedSeq = 0;
     live.lastActivityAt = Date.now();
     this.#roster.setLiveState(name, "working");
@@ -1524,12 +1706,18 @@ export class WorkerRuntime {
     }
   }
 
-  async #report(name: string, text: string): Promise<void> {
+  /** The spawner, or the coordinator once the spawner is killed. */
+  #reportTarget(name: string): string {
     const member = this.#roster.get(name);
     const spawner = member?.spawner ?? null;
-    const target =
-      spawner === null || this.#roster.get(spawner)?.status === "killed" ? COORDINATOR : spawner;
-    await this.#board.postMessage({ member: name, text: `@${target} ${text}` });
+    return spawner === null || this.#roster.get(spawner)?.status === "killed"
+      ? COORDINATOR
+      : spawner;
+  }
+
+  async #report(name: string, text: string): Promise<void> {
+    const target = this.#reportTarget(name);
+    await this.#board.postMessage({ member: name, text: `@${target} ${text}`, mentions: [target] });
   }
 
   #reportHandlerFailure(name: string, error: unknown): Promise<void> {
@@ -1673,7 +1861,7 @@ export class WorkerRuntime {
       const record = member.workspaceRecord;
       if (record === null) throw new Error(`member "${name}" has no workspace record`);
       if (!(await exists(record.path))) throw new Error(`workspace "${record.path}" is missing`);
-      const { model, sessions } = await this.#resolveModel(member.model);
+      const resolved = await this.#resolveModel(member.model);
       const limit = this.#options.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
       let liveNow = liveWorkerCount(this.#roster.members()) + this.#reserved.size;
       if (this.#closed || this.#roster.get(name)?.status !== "stopped") return null;
@@ -1694,13 +1882,21 @@ export class WorkerRuntime {
 
       this.#reserved.add(name);
       try {
-        const session = await reopenWorkerSession(sessions, {
-          cwd: record.path,
-          repoRoot: this.#cacheRootFor(name),
-          model,
-          worker: { name },
-          sessionFile: member.sessionFile,
-        });
+        const fresh = missing && unread !== undefined;
+        const session = fresh
+          ? await resolved.open({
+              cwd: record.path,
+              repoRoot: this.#cacheRootFor(name),
+              model: resolved.model,
+              worker: { name },
+            })
+          : await resolved.reopen({
+              cwd: record.path,
+              repoRoot: this.#cacheRootFor(name),
+              model: resolved.model,
+              worker: { name },
+              sessionFile: member.sessionFile,
+            });
 
         // Kill-safe check: if member was killed or runtime closed during reopen, dispose immediately.
         if (this.#closed || this.#roster.get(name)?.status !== "stopped") {
@@ -1724,6 +1920,9 @@ export class WorkerRuntime {
           disposed: false,
           switching: false,
           done: false,
+          turn: 0,
+          acp: resolved.acp,
+          reply: null,
           lastActivityAt: Date.now(),
         };
         this.#live.set(name, live);

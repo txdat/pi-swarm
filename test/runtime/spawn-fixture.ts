@@ -16,6 +16,7 @@ import {
   createAgentSession,
   ModelRuntime,
   type ToolDefinition,
+  type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore, type PostInput } from "../../src/board/board-store.ts";
 import { createSwarmActions, type ModelRef } from "../../src/extension/session.ts";
@@ -42,6 +43,8 @@ export interface SpawnHarnessOptions {
   allModels?: () => readonly ModelRef[];
   recordCommits?: boolean;
   workerThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+  acpCommand?: readonly string[];
+  recordUsage?: (record: UsageRecord) => void;
 }
 
 export interface RosterCommit {
@@ -73,6 +76,7 @@ export interface SpawnHarness {
   clearCommits: () => void;
   models: string[];
   coordinatorSwitches: string[];
+  usage: UsageRecord[];
   respond: (steps: FauxResponseStep[]) => void;
   cleanup: () => Promise<void>;
 }
@@ -149,6 +153,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
   const sessionOptions = new Map<string, CreateAgentSessionOptions>();
   const prompts = new Map<string, { text: string; options: unknown }[]>();
   const coordinatorSwitches: string[] = [];
+  const usage: UsageRecord[] = [];
   let runtime: WorkerRuntime | undefined;
   let actions: SwarmActionHandler | undefined;
 
@@ -215,6 +220,11 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
       return createWorkerTools({ caller: name, actions });
     },
     createSession: options.createSession ?? recordSession,
+    ...(options.acpCommand === undefined ? {} : { acpCommand: options.acpCommand }),
+    recordUsage: (record) => {
+      usage.push(record);
+      options.recordUsage?.(record);
+    },
   });
 
   const available = () => faux.models.map((entry) => ({ provider: entry.provider, id: entry.id }));
@@ -269,6 +279,7 @@ export async function createSpawnHarness(options: SpawnHarnessOptions = {}): Pro
     prompts,
     models,
     coordinatorSwitches,
+    usage,
     respond: (steps) => faux.appendResponses(steps),
     cleanup: async () => {
       await runtime?.dispose();
