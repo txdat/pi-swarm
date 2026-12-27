@@ -17,6 +17,11 @@ import {
   MAX_DELIVERED_POST_CHARS,
   MAX_POST_CHARS,
 } from "../board/board-store.ts";
+import {
+  type AcpAgentRegistry,
+  mergeAcpAgents,
+  validateAcpAgents,
+} from "../runtime/acp-registry.ts";
 import { isWorkerSpawn } from "../runtime/spawn-context.ts";
 import { createWorkerTools, type SwarmActionHandler } from "../runtime/tools.ts";
 import type { SessionFactory } from "../runtime/worker-runtime.ts";
@@ -91,6 +96,7 @@ export interface UserSettings {
   workerSkills?: WorkerSkills;
   workerContextFiles?: WorkerContextFiles;
   workerThinkingLevel?: WorkerThinkingLevel;
+  acpAgents?: AcpAgentRegistry;
   shutdownTimeoutMs?: number;
   watchdogIntervalMs?: number;
 }
@@ -119,6 +125,7 @@ const SETTING_KEYS = new Set([
   "workerSkills",
   "workerContextFiles",
   "workerThinkingLevel",
+  "acpAgents",
   "shutdownTimeoutMs",
   "watchdogIntervalMs",
 ]);
@@ -190,6 +197,13 @@ export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSett
       );
     }
   }
+  if (doc.acpAgents !== undefined) {
+    const validated = validateAcpAgents(doc.acpAgents);
+    for (const warning of validated.warnings) {
+      warnings.push(`${USER_CONFIG_FILE}: ${warning}`);
+    }
+    if (Object.keys(validated.agents).length > 0) settings.acpAgents = validated.agents;
+  }
   return { settings, warnings };
 };
 
@@ -218,12 +232,17 @@ export const resolveSettings = (
   const watchdogIntervalMs = isPosInt(explicit.watchdogIntervalMs)
     ? explicit.watchdogIntervalMs
     : file.watchdogIntervalMs;
+  const acpAgents =
+    explicit.acpAgents === undefined && file.acpAgents === undefined
+      ? undefined
+      : { ...file.acpAgents, ...explicit.acpAgents };
   return {
     ...(maxLiveWorkers === undefined ? {} : { maxLiveWorkers }),
     workerExtensions,
     workerSkills,
     workerContextFiles,
     ...(workerThinkingLevel === undefined ? {} : { workerThinkingLevel }),
+    ...(acpAgents === undefined ? {} : { acpAgents }),
     ...(shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs }),
     ...(watchdogIntervalMs === undefined ? {} : { watchdogIntervalMs }),
   };
@@ -625,6 +644,9 @@ export const createSwarmExtension = (
         ...(settings.workerThinkingLevel === undefined
           ? {}
           : { workerThinkingLevel: settings.workerThinkingLevel }),
+        ...(settings.acpAgents === undefined
+          ? {}
+          : { acpAgents: mergeAcpAgents(settings.acpAgents) }),
         ...(settings.watchdogIntervalMs === undefined
           ? {}
           : { watchdogIntervalMs: settings.watchdogIntervalMs }),

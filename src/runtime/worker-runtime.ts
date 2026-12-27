@@ -22,8 +22,14 @@ import {
   type WorkspaceRecord,
 } from "../workspace/workspace-manager.ts";
 import {
+  type AcpAgentRegistry,
+  DEFAULT_ACP_AGENTS,
+  mergeAcpAgents,
+  parseAcpModelRef,
+} from "./acp-registry.ts";
+import {
   type AcpSessionConfig,
-  agyModelFor,
+  acpModelFor,
   reopenAcpSession,
   startAcpSession,
 } from "./acp-session.ts";
@@ -31,7 +37,6 @@ import { clipText, isMonitorName } from "./names.ts";
 import type { ParkedMode, RosterMember, RosterPatch, RosterState, RosterStore } from "./roster.ts";
 import {
   type BaseResourceLoaderFactory,
-  parseAgyModelRef,
   parseModelRef,
   type ReopenWorkerSessionInput,
   ResourceLoaderCache,
@@ -105,6 +110,8 @@ export interface WorkerRuntimeOptions {
   customTools?: WorkerToolFactory;
   createSession?: SessionFactory;
   createBaseLoader?: BaseResourceLoaderFactory;
+  acpAgents?: AcpAgentRegistry;
+  /** Test/SDK fallback command for the built-in `agy` profile when `acpAgents` omits `agy`. */
   acpCommand?: readonly string[];
 }
 
@@ -273,6 +280,7 @@ export class WorkerRuntime {
   readonly #board: BoardStore;
   readonly #workspace: WorkspaceManager;
   readonly #agentDir: string;
+  readonly #acpAgents: AcpAgentRegistry;
   readonly #sessions: Omit<WorkerSessionConfig, "modelRuntime">;
   readonly #resources: ResourceLoaderCache;
   readonly #live = new Map<string, LiveWorker>();
@@ -297,6 +305,20 @@ export class WorkerRuntime {
     this.#workspace = options.workspace;
     this.#resources = new ResourceLoaderCache();
     this.#agentDir = agentDir;
+    // Retain acpCommand as a thin agy fallback for existing test/SDK harnesses; when acpAgents
+    // explicitly defines agy, that whole profile wins and the fallback command is ignored.
+    const provided = options.acpAgents;
+    let acpAgents = mergeAcpAgents(provided);
+    if (
+      options.acpCommand !== undefined &&
+      !(provided !== undefined && Object.hasOwn(provided, "agy"))
+    ) {
+      acpAgents = {
+        ...acpAgents,
+        agy: { ...DEFAULT_ACP_AGENTS.agy, command: options.acpCommand },
+      };
+    }
+    this.#acpAgents = acpAgents;
     this.#sessions = {
       agentDir,
       sessionDir: path.join(options.swarmDir, "sessions"),
@@ -506,15 +528,15 @@ export class WorkerRuntime {
 
     const resolved = await this.#resolveModel(input.model);
     if (this.#closed) throw new Error("the swarm is shutting down and cannot spawn a worker");
-    // Unsupported agy uses fail before a row or workspace exists, never by falling back to Pi.
+    // Unsupported ACP uses fail before a row or workspace exists, never by falling back to Pi.
     if (resolved.acp && input.forkFrom !== undefined) {
       throw new Error(
-        `cannot fork into the agy model "${clipText(input.model)}": agy workers start a fresh session`,
+        `cannot fork into the ACP model "${clipText(input.model)}": ACP workers start a fresh session`,
       );
     }
     if (resolved.acp && isMonitorName(input.name)) {
       throw new Error(
-        `monitor "${clipText(input.name)}" cannot run on the agy model "${clipText(input.model)}": an agy worker posts its reply every turn and would wake its spawner`,
+        `monitor "${clipText(input.name)}" cannot run on the ACP model "${clipText(input.model)}": an ACP worker posts its reply every turn and would wake its spawner`,
       );
     }
     const spawnStartSeq = this.#board.head();
@@ -944,17 +966,24 @@ export class WorkerRuntime {
   ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
     const callerIdentity = caller === COORDINATOR ? undefined : this.#roster.get(caller);
     const { model, thinkingLevel } = await this.#resolveModel(ref);
+    const acpAgentOf = (value: string | null | undefined): string | undefined => {
+      if (value === null || value === undefined) return undefined;
+      const parsed = parseAcpModelRef(value, this.#acpAgents);
+      return parsed.kind === "ok" ? parsed.ref.agent : undefined;
+    };
     const assertRuntimeKind = (target: RosterMember): void => {
-      const requestedAgy = parseAgyModelRef(ref) !== undefined;
-      const currentAgy = target.model !== null && parseAgyModelRef(target.model) !== undefined;
-      if (target.name === COORDINATOR && requestedAgy) {
+      const requestedAgent = acpAgentOf(ref);
+      const currentAgent = acpAgentOf(target.model);
+      if (target.name === COORDINATOR && requestedAgent !== undefined) {
         throw new Error(
-          `the coordinator cannot run on the agy model "${clipText(ref)}": the coordinator is Pi's own session`,
+          `the coordinator cannot run on the ACP model "${clipText(ref)}": the coordinator is Pi's own session`,
         );
       }
-      if (requestedAgy !== currentAgy) {
+      // Persisted session ids belong to the originating ACP server and cannot be resumed by a
+      // different CLI process, so switching is allowed only between Pi models or within one ACP agent.
+      if (requestedAgent !== currentAgent) {
         throw new Error(
-          `cannot switch "${clipText(target.name)}" between agy and Pi models: their session histories are not interchangeable; add a new worker instead`,
+          `cannot switch "${clipText(target.name)}" between ${currentAgent ?? "Pi"} and ${requestedAgent ?? "Pi"} models: their session histories are not interchangeable; add a new worker instead`,
         );
       }
     };
@@ -1002,8 +1031,8 @@ export class WorkerRuntime {
     }
 
     if (member.status === "stopped") {
-      // Store the reference without opening the session: starting agy to check an agy# model
-      // would open it; a wrong name is reported at revival, where it can be switched again.
+      // Store the reference without opening the session: starting an ACP server to check a
+      // model would open it; a wrong name is reported at revival, where it can be switched again.
       await this.#roster.update(name, { model: ref });
       return { model: ref, state: "stopped", switched: "stopped" };
     }
@@ -1070,8 +1099,10 @@ export class WorkerRuntime {
             }
           }
           if (restoreLevel) {
+            const previousParsed =
+              previousRef === null ? undefined : parseAcpModelRef(previousRef, this.#acpAgents);
             const previousLevel =
-              previousRef === null ? undefined : parseAgyModelRef(previousRef)?.thinkingLevel;
+              previousParsed?.kind === "ok" ? previousParsed.ref.thinkingLevel : undefined;
             if (previousLevel !== undefined) {
               await Promise.resolve()
                 .then(() => live.session.setThinkingLevel(previousLevel))
@@ -1315,28 +1346,51 @@ export class WorkerRuntime {
 
   /**
    * Resolves a reference into the model to drive and one opener shared by spawn and revival.
-   * `agy#<model>[:<thinking>]` selects the external runtime and never creates Pi's ModelRuntime;
-   * every other reference takes the `provider/id[:<thinking>]` path, creating the runtime on the
-   * first call that needs one. An explicit thinking level overrides `workerThinkingLevel` for the
-   * session it opens.
+   * `<agent>#<model>[:<thinking>]` selects the external runtime and never creates Pi's
+   * ModelRuntime; every other reference takes the `provider/id[:<thinking>]` path, creating the
+   * runtime on the first call that needs one. An explicit thinking level overrides
+   * `workerThinkingLevel` for the session it opens.
    */
   async #resolveModel(ref: string): Promise<ResolvedModel> {
-    const agy = parseAgyModelRef(ref);
-    if (agy !== undefined) {
+    const parsedAcp = parseAcpModelRef(ref, this.#acpAgents);
+    if (parsedAcp.kind === "unknown_agent") {
+      throw new Error(
+        `model "${clipText(ref)}" names unknown ACP agent "${clipText(parsedAcp.agent)}"; configured ACP agents: ${parsedAcp.configured.join(", ")}`,
+      );
+    }
+    if (parsedAcp.kind === "empty_model") {
+      throw new Error(`model "${clipText(ref)}" needs a model name after "${parsedAcp.agent}#"`);
+    }
+    if (parsedAcp.kind === "ok") {
+      const { agent, model: modelId, thinkingLevel } = parsedAcp.ref;
+      const profile = this.#acpAgents[agent];
+      if (profile === undefined) {
+        throw new Error(
+          `model "${clipText(ref)}" names unknown ACP agent "${clipText(agent)}"; configured ACP agents: ${Object.keys(this.#acpAgents).sort().join(", ")}`,
+        );
+      }
+      if (thinkingLevel !== undefined && profile.thinkingConfigId === undefined) {
+        // Reject before any mutation so an explicit thinking request is never silently ignored
+        // and no unrevivable reference is written to roster.json.
+        throw new Error(
+          `model "${clipText(ref)}" asks for thinking level "${thinkingLevel}", but ACP agent "${clipText(agent)}" has no thinkingConfigId`,
+        );
+      }
       const config: AcpSessionConfig = {
         sessionDir: this.#sessions.sessionDir,
+        agent,
+        profile,
         ...(this.#sessions.workerThinkingLevel === undefined
           ? {}
           : { workerThinkingLevel: this.#sessions.workerThinkingLevel }),
-        ...(this.#options.acpCommand === undefined ? {} : { command: this.#options.acpCommand }),
       };
       const input = {
-        model: agy.model,
-        ...(agy.thinkingLevel === undefined ? {} : { thinkingLevel: agy.thinkingLevel }),
+        model: modelId,
+        ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
       };
       return {
-        model: agyModelFor(agy.model),
-        ...(agy.thinkingLevel === undefined ? {} : { thinkingLevel: agy.thinkingLevel }),
+        model: acpModelFor(agent, modelId),
+        ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
         acp: true,
         open: (request) => startAcpSession(config, { ...input, cwd: request.cwd }),
         reopen: (request) =>
@@ -1346,9 +1400,6 @@ export class WorkerRuntime {
             sessionFile: request.sessionFile,
           }),
       };
-    }
-    if (ref.startsWith("agy#")) {
-      throw new Error(`model "${clipText(ref)}" needs a model name after "agy#"`);
     }
     const slash = ref.indexOf("/");
     if (slash <= 0 || slash === ref.length - 1) {

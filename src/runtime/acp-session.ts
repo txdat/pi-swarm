@@ -1,5 +1,4 @@
 import type {
-  Api,
   AssistantMessage,
   StopReason,
   TextContent,
@@ -15,12 +14,14 @@ import {
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { AcpClient, type AcpExitInfo, AcpRpcError } from "./acp-client.ts";
+import type { AcpAgentProfile } from "./acp-registry.ts";
 import type { WorkerModel, WorkerSession, WorkerThinkingLevel } from "./worker-session.ts";
 
 export interface AcpSessionConfig {
   sessionDir: string;
+  agent: string;
+  profile: AcpAgentProfile;
   workerThinkingLevel?: WorkerThinkingLevel;
-  command?: readonly string[];
 }
 
 export interface StartAcpSessionInput {
@@ -33,20 +34,22 @@ export interface ReopenAcpSessionInput extends StartAcpSessionInput {
   sessionFile: string;
 }
 
-const ACP_API: Api = "agy-acp";
-const ACP_PROVIDER = "agy";
 const ACP_SESSION_ENTRY = "pi-swarm.acp";
-const ACP_SYSTEM_PROMPT = `You are a pi-swarm worker running through the Agent Client Protocol (ACP).
+export const ACP_SYSTEM_PROMPT = `You are a pi-swarm worker running through the Agent Client Protocol (ACP).
 No swarm tools exist in this session; you cannot call swarm, post_message, read_board or swarm_wait.
 Your final reply is posted to the swarm board automatically.
 Start your final reply with "[done]" when finished.
 In a "share" or "branch" workspace, commit your changes before that final reply.`;
 
-export const agyModelFor = (id: string): WorkerModel => ({
+/**
+ * Each ACP agent owns its `provider` and `<agent>-acp` API so usage records stay consistent with
+ * `agy` and distinguish token usage across different ACP CLIs.
+ */
+export const acpModelFor = (agent: string, id: string): WorkerModel => ({
   id,
   name: id,
-  api: ACP_API,
-  provider: ACP_PROVIDER,
+  api: `${agent}-acp`,
+  provider: agent,
   baseUrl: "",
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -54,6 +57,9 @@ export const agyModelFor = (id: string): WorkerModel => ({
   contextWindow: 0,
   maxTokens: 0,
 });
+
+/** Thin `agy` alias kept so existing SDK callers and tests compile without churn. */
+export const agyModelFor = (id: string): WorkerModel => acpModelFor("agy", id);
 
 // agy reports no price and runs on a subscription, so every recorded cost is zero.
 const zeroUsage = (): Usage => ({
@@ -234,6 +240,8 @@ export class AcpAgentSession implements WorkerSession {
   #idleWaiters: (() => void)[] = [];
   #model: WorkerModel;
   #currentLevel: WorkerThinkingLevel | undefined;
+  /** One-shot prepend for the first prompt on a newly created standard ACP session. */
+  #prependSystemPrompt: boolean;
 
   constructor(
     config: AcpSessionConfig,
@@ -242,8 +250,10 @@ export class AcpAgentSession implements WorkerSession {
   ) {
     this.#config = config;
     this.#input = input;
-    this.#model = agyModelFor(input.model);
+    this.#model = acpModelFor(config.agent, input.model);
     this.#currentLevel = input.thinkingLevel;
+    this.#prependSystemPrompt =
+      mode === "new" && (config.profile.systemPromptMode ?? "prepend") === "prepend";
     if (mode === "new") {
       this.#manager = SessionManager.create(input.cwd, config.sessionDir);
     } else {
@@ -337,10 +347,15 @@ export class AcpAgentSession implements WorkerSession {
     // runtime waits for preflightResult before `swarm(add)` returns, while agy answers only at
     // turn end. After acceptance, failures settle the turn as one error assistant message and
     // never reject the prompt, so one failure reaches the runtime by one path.
+    // A newly created standard ACP session gets the system prompt prepended to its first prompt
+    // wire text only; the persisted transcript keeps the caller's text, and the one-shot flag
+    // clears only once `session/prompt` has actually been written.
+    const wireText = this.#prependSystemPrompt ? `${ACP_SYSTEM_PROMPT}\n\n${text}` : text;
     const responsePromise = client.request("session/prompt", {
       sessionId: this.#acpSessionId,
-      prompt: [{ type: "text", text }],
+      prompt: [{ type: "text", text: wireText }],
     });
+    this.#prependSystemPrompt = false;
     // Attach both outcomes before any later step can throw (listeners or preflightResult), so a
     // rejected response is never left unhandled.
     responsePromise.then(
@@ -413,14 +428,16 @@ export class AcpAgentSession implements WorkerSession {
   /** Reapplies `workerThinkingLevel` after a model switch; an unsupported level is ignored. */
   async resetThinkingLevel(): Promise<void> {
     this.#assertOpen();
-    if (this.#config.workerThinkingLevel === undefined) return;
+    const thinkingConfigId = this.#config.profile.thinkingConfigId;
+    // A profile without a thinking config option cannot receive a level: skip silently.
+    if (thinkingConfigId === undefined || this.#config.workerThinkingLevel === undefined) return;
     await this.#ensureConnected();
     const client = this.#client;
     if (client === undefined) throw new Error("the ACP session is not connected");
     try {
       await client.request("session/set_config_option", {
         sessionId: this.#acpSessionId,
-        configId: "thought_level",
+        configId: thinkingConfigId,
         value: this.#config.workerThinkingLevel,
       });
     } catch (error) {
@@ -431,12 +448,14 @@ export class AcpAgentSession implements WorkerSession {
 
   async setThinkingLevel(level: WorkerThinkingLevel): Promise<void> {
     this.#assertOpen();
+    const thinkingConfigId = this.#config.profile.thinkingConfigId;
+    if (thinkingConfigId === undefined) return;
     await this.#ensureConnected();
     const client = this.#client;
     if (client === undefined) throw new Error("the ACP session is not connected");
     await client.request("session/set_config_option", {
       sessionId: this.#acpSessionId,
-      configId: "thought_level",
+      configId: thinkingConfigId,
       value: level,
     });
     this.#currentLevel = level;
@@ -538,12 +557,12 @@ export class AcpAgentSession implements WorkerSession {
   }
 
   async #connect(): Promise<void> {
-    const command = [
-      ...(this.#config.command ?? ["agy"]),
-      "acp",
-      "--include-default-customizations=false",
-      "--dangerously-skip-permissions",
-    ];
+    const { profile } = this.#config;
+    // Profile-driven command and protocol behavior: standard ACP servers reject or ignore
+    // Antigravity-specific metadata and thought_level, so only `antigravity-meta` profiles send
+    // `_meta` and only profiles with `thinkingConfigId` send config options.
+    const command = [...profile.command];
+    const thinkingConfigId = profile.thinkingConfigId;
     const holder: { client?: AcpClient } = {};
     const spawned = await AcpClient.spawn(command, this.#input.cwd, {
       onNotification: (method, params) => {
@@ -569,37 +588,52 @@ export class AcpAgentSession implements WorkerSession {
       // history into the transcript a second time, and a failed resume is an error rather than a
       // new session, which would continue without the context the next instruction relies on.
       if (this.#acpSessionId === undefined) {
-        const result = await spawned.request("session/new", {
+        const params: Record<string, unknown> = {
           cwd: this.#input.cwd,
           mcpServers: [],
-          _meta: { antigravity: { systemPrompt: { append: ACP_SYSTEM_PROMPT } } },
-        });
+          ...((profile.systemPromptMode ?? "prepend") === "antigravity-meta"
+            ? { _meta: { antigravity: { systemPrompt: { append: ACP_SYSTEM_PROMPT } } } }
+            : {}),
+        };
+        const result = await spawned.request("session/new", params);
         const sessionId = extractSessionId(result);
         if (sessionId === undefined) throw new Error("the ACP server returned no session id");
         this.#acpSessionId = sessionId;
         this.#manager.appendCustomEntry(ACP_SESSION_ENTRY, { sessionId });
       } else {
-        await spawned.request("session/resume", {
-          sessionId: this.#acpSessionId,
-          cwd: this.#input.cwd,
-          mcpServers: [],
-        });
+        try {
+          await spawned.request("session/resume", {
+            sessionId: this.#acpSessionId,
+            cwd: this.#input.cwd,
+            mcpServers: [],
+          });
+        } catch (error) {
+          if (error instanceof AcpRpcError && error.code === -32601) {
+            throw new Error(
+              `ACP agent "${this.#config.agent}" does not support session/resume: ${error.message}`,
+              { cause: error },
+            );
+          }
+          throw error;
+        }
       }
       await spawned.request("session/set_model", {
         sessionId: this.#acpSessionId,
         modelId: this.#model.id,
       });
       if (this.#currentLevel !== undefined) {
-        await spawned.request("session/set_config_option", {
-          sessionId: this.#acpSessionId,
-          configId: "thought_level",
-          value: this.#currentLevel,
-        });
-      } else if (this.#config.workerThinkingLevel !== undefined) {
+        if (thinkingConfigId !== undefined) {
+          await spawned.request("session/set_config_option", {
+            sessionId: this.#acpSessionId,
+            configId: thinkingConfigId,
+            value: this.#currentLevel,
+          });
+        }
+      } else if (this.#config.workerThinkingLevel !== undefined && thinkingConfigId !== undefined) {
         try {
           await spawned.request("session/set_config_option", {
             sessionId: this.#acpSessionId,
-            configId: "thought_level",
+            configId: thinkingConfigId,
             value: this.#config.workerThinkingLevel,
           });
         } catch (error) {
@@ -837,8 +871,8 @@ export class AcpAgentSession implements WorkerSession {
     return {
       role: "assistant",
       content: [],
-      api: ACP_API,
-      provider: ACP_PROVIDER,
+      api: this.#model.api,
+      provider: this.#model.provider,
       model: this.#model.id,
       usage: zeroUsage(),
       stopReason: "stop",
