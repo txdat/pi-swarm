@@ -23,7 +23,6 @@ import {
 } from "../workspace/workspace-manager.ts";
 import {
   type AcpAgentRegistry,
-  type AcpSteerMode,
   DEFAULT_ACP_AGENTS,
   mergeAcpAgents,
   parseAcpModelRef,
@@ -153,8 +152,6 @@ interface ResolvedModel {
   thinkingLevel?: WorkerThinkingLevel;
   /** Whether the reference selected the external agy runtime instead of a Pi session. */
   acp: boolean;
-  /** How a mid-turn mention steers a live ACP turn; a Pi worker ignores it. */
-  acpSteer: AcpSteerMode;
   open(input: StartWorkerSessionInput): Promise<WorkerSession>;
   reopen(input: ReopenWorkerSessionInput): Promise<WorkerSession>;
 }
@@ -198,8 +195,6 @@ interface LiveWorker {
   turn: number;
   /** Whether this worker runs on the external agy runtime rather than a Pi session. */
   acp: boolean;
-  /** How a mid-turn mention steers this ACP worker's active turn; a Pi worker ignores it. */
-  acpSteer: AcpSteerMode;
   /**
    * Last assistant text of the current turn: `null` none yet, `undefined` a cancelled turn that
    * posts nothing, a string the reply to post when the turn settles cleanly.
@@ -680,7 +675,6 @@ export class WorkerRuntime {
       done: false,
       turn: 0,
       acp: resolved.acp,
-      acpSteer: resolved.acpSteer,
       reply: null,
       lastActivityAt: Date.now(),
       spawnChecks: true,
@@ -1225,18 +1219,6 @@ export class WorkerRuntime {
         !this.#board.isDelivered(name, post.seq),
     );
     if (first === undefined || !live.pending.some((post) => post.seq > live.nudgedSeq)) return;
-    if (live.acp) {
-      // `sendCustomMessage` is a delivery API, not a turn-cancellation API, so cooperative ACP
-      // cancel-and-reprompt lives here where `nudgedSeq` dedupe, `#track` draining, and the
-      // `steer: "queue"` opt-out stay in one place. Setting `nudgedSeq` to Infinity before the
-      // in-flight cancel coalesces burst mentions into one `session/cancel`; `agent_settled` then
-      // flushes `live.pending` into the next turn with no extra reprompt flag. A concurrent
-      // kill/shutdown sets `live.disposed`, so that settlement starts no reprompt turn.
-      if (live.acpSteer === "queue") return;
-      live.nudgedSeq = Number.POSITIVE_INFINITY;
-      this.#track(abortQuietly(live.session));
-      return;
-    }
     live.nudgedSeq = Number.POSITIVE_INFINITY;
     this.#track(
       live.session
@@ -1410,7 +1392,6 @@ export class WorkerRuntime {
         model: acpModelFor(agent, modelId),
         ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
         acp: true,
-        acpSteer: profile.steer ?? "cancel",
         open: (request) => startAcpSession(config, { ...input, cwd: request.cwd }),
         reopen: (request) =>
           reopenAcpSession(config, {
@@ -1433,7 +1414,6 @@ export class WorkerRuntime {
       model: parsed.model,
       ...(parsed.thinkingLevel === undefined ? {} : { thinkingLevel: parsed.thinkingLevel }),
       acp: false,
-      acpSteer: "cancel",
       open: (request) => startWorkerSession(sessions, request),
       reopen: (request) => reopenWorkerSession(sessions, request),
     };
@@ -1500,8 +1480,6 @@ export class WorkerRuntime {
           live.failure =
             last.stopReason === "error" ? (last.errorMessage ?? "the turn failed") : null;
           if (live.acp) {
-            // A cancelled turn posts no partial or empty reply; leaving `reply` undefined makes
-            // `agent_settled` skip the auto-post and flush queued mentions into the next turn.
             live.reply =
               last.stopReason === "aborted"
                 ? undefined
@@ -1995,7 +1973,6 @@ export class WorkerRuntime {
           done: false,
           turn: 0,
           acp: resolved.acp,
-          acpSteer: resolved.acpSteer,
           reply: null,
           lastActivityAt: Date.now(),
         };
