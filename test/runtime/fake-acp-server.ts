@@ -18,8 +18,10 @@ interface Scenario {
   sessionId?: string;
   models?: string[];
   levels?: string[];
+  thinkingConfigId?: string;
   turns?: Turn[];
   resumeError?: string;
+  resumeErrorCode?: number;
   resumeErrors?: (string | null)[];
   ignoreCancel?: boolean;
   exitOnStdinCloseMs?: number;
@@ -42,6 +44,7 @@ const scenario: Scenario = existsSync(scenarioPath)
   : {};
 const models = scenario.models ?? ["m1"];
 const levels = scenario.levels ?? ["low", "medium", "high"];
+const thinkingConfigId = scenario.thinkingConfigId ?? "thought_level";
 const sessionId = scenario.sessionId ?? "s-1";
 
 const log = (entry: Record<string, unknown>): void => {
@@ -227,7 +230,7 @@ const handle = async (message: Record<string, unknown>): Promise<void> => {
     const resumeIndex = countMethod("session/resume") - 1;
     const configured = scenario.resumeErrors?.[resumeIndex] ?? scenario.resumeError;
     if (configured !== undefined && configured !== null) {
-      respondError(id, -32002, configured);
+      respondError(id, scenario.resumeErrorCode ?? -32002, configured);
       return;
     }
     respond(id, {
@@ -246,7 +249,7 @@ const handle = async (message: Record<string, unknown>): Promise<void> => {
     return;
   }
   if (method === "session/set_config_option") {
-    if (params.configId !== "thought_level") {
+    if (params.configId !== thinkingConfigId) {
       respondError(id, -32602, `Unknown config option: ${String(params.configId)}`);
       return;
     }

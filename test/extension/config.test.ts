@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadUserSettings, resolveSettings, USER_CONFIG_FILE } from "../../src/extension/index.ts";
+import { DEFAULT_ACP_AGENTS, mergeAcpAgents } from "../../src/runtime/acp-registry.ts";
 import type { WatchdogScheduler } from "../../src/extension/watchdog.ts";
 import { coordinator, createExtensionHarness, member, writeRoster } from "./fixture.ts";
 
@@ -159,6 +160,61 @@ test("a bad user file is reported where the user can see it and the swarm still 
     instance.uiCalls.notify.some(([, type]) => type === "error"),
     false,
   );
+});
+
+test("acpAgents settings validate entries, merge whole profiles per agent, and keep the built-in agy profile", async (t) => {
+  const dir = await agentDirWith(
+    JSON.stringify({
+      acpAgents: {
+        claude: { command: ["claude-acp"], thinkingConfigId: "effort" },
+        codex: { command: ["codex-acp"], systemPromptMode: "prepend" },
+        badCmd: { command: [] },
+        badArg: { command: ["x", ""] },
+        "Bad Name": { command: ["x"] },
+        badMode: { command: ["x"], systemPromptMode: "other" },
+      },
+    }),
+  );
+  t.after(dir.cleanup);
+  const arrayDir = await agentDirWith(JSON.stringify({ acpAgents: [] }));
+  t.after(arrayDir.cleanup);
+
+  const loaded = await loadUserSettings(dir.dir);
+  assert.deepEqual(Object.keys(loaded.settings.acpAgents ?? {}).sort(), ["claude", "codex"]);
+  assert.deepEqual(loaded.settings.acpAgents?.claude, {
+    command: ["claude-acp"],
+    thinkingConfigId: "effort",
+  });
+  assert.deepEqual(loaded.settings.acpAgents?.codex, {
+    command: ["codex-acp"],
+    systemPromptMode: "prepend",
+  });
+  assert.equal(loaded.warnings.length, 4);
+  assert.ok(loaded.warnings.some((warning) => warning.includes("badCmd")));
+  assert.ok(loaded.warnings.some((warning) => warning.includes("badArg")));
+  assert.ok(loaded.warnings.some((warning) => warning.includes("Bad Name")));
+  assert.ok(loaded.warnings.some((warning) => warning.includes("badMode")));
+
+  const resolved = resolveSettings(
+    { acpAgents: { claude: { command: ["claude-override"] } } },
+    loaded.settings,
+  );
+  assert.deepEqual(resolved.acpAgents, {
+    claude: { command: ["claude-override"] },
+    codex: { command: ["codex-acp"], systemPromptMode: "prepend" },
+  });
+
+  const merged = mergeAcpAgents(resolved.acpAgents);
+  assert.deepEqual(merged.agy, DEFAULT_ACP_AGENTS.agy);
+  assert.deepEqual(merged.codex, { command: ["codex-acp"], systemPromptMode: "prepend" });
+  assert.deepEqual(merged.claude, { command: ["claude-override"] });
+  assert.equal("thinkingConfigId" in (merged.claude ?? {}), false);
+
+  assert.equal(Object.hasOwn(resolveSettings({}, {}), "acpAgents"), false);
+  const loadedArray = await loadUserSettings(arrayDir.dir);
+  assert.equal(loadedArray.warnings.length, 1);
+  assert.ok(loadedArray.warnings[0]?.includes("acpAgents"));
+  assert.equal(Object.hasOwn(loadedArray.settings, "acpAgents"), false);
 });
 
 test("workerSkills, workerContextFiles, and workerThinkingLevel parse, warn on invalid, and reach worker sessions", async (t) => {

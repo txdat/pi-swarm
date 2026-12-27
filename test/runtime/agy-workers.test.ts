@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { UsageRecord } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { SwarmSession } from "../../src/extension/session.ts";
+import { type AcpAgentRegistry, DEFAULT_ACP_AGENTS } from "../../src/runtime/acp-registry.ts";
 import { TranscriptFileReader } from "../../src/ui/transcript-source.ts";
 import {
   addWorker,
@@ -202,6 +205,594 @@ const contentText = (message: unknown): string => {
     )
     .join("");
 };
+
+const ACP_PROMPT_START =
+  "You are a pi-swarm worker running through the Agent Client Protocol (ACP).";
+
+interface SessionHarness {
+  session: SwarmSession;
+  usage: UsageRecord[];
+  coordinatorSwitches: string[];
+  coordinatorCwd: string;
+}
+
+const createSessionHarness = async (
+  t: TestContext,
+  options: {
+    acpAgents: AcpAgentRegistry;
+    workerThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+    coordinatorSessionFile?: () => string | undefined;
+  },
+): Promise<SessionHarness> => {
+  const base = await mkdtemp(path.join(tmpdir(), "pi-swarm-session-"));
+  const agentDir = path.join(base, "agent");
+  const coordinatorCwd = path.join(base, "workspace");
+  await mkdir(agentDir, { recursive: true });
+  await mkdir(coordinatorCwd, { recursive: true });
+  const usage: UsageRecord[] = [];
+  const coordinatorSwitches: string[] = [];
+  const piModels = [
+    { provider: "faux", id: "faux-1" },
+    { provider: "faux", id: "faux-2" },
+  ];
+  const session = await SwarmSession.open({
+    agentDir,
+    cwd: coordinatorCwd,
+    sessionId: "s1",
+    ...(options.coordinatorSessionFile === undefined
+      ? {}
+      : { coordinatorSessionFile: options.coordinatorSessionFile }),
+    availableModels: () => piModels,
+    allModels: () => piModels,
+    scopedModels: () => [],
+    coordinatorModel: "faux/faux-1",
+    setCoordinatorModel: async (ref) => {
+      coordinatorSwitches.push(ref);
+      return true;
+    },
+    ...(options.workerThinkingLevel === undefined
+      ? {}
+      : { workerThinkingLevel: options.workerThinkingLevel }),
+    shutdownTimeoutMs: 2000,
+    recordUsage: (record) => {
+      usage.push(record);
+    },
+    notify: () => undefined,
+    wakeCoordinator: () => undefined,
+    acpAgents: options.acpAgents,
+  });
+  t.after(async () => {
+    await session.close({ discard: true }).catch(() => undefined);
+    await rm(base, { recursive: true, force: true });
+  });
+  return { session, usage, coordinatorSwitches, coordinatorCwd };
+};
+
+const waitForState = (
+  session: SwarmSession,
+  name: string,
+  state: string,
+): Promise<unknown> =>
+  waitFor(
+    () => session.roster.get(name),
+    (member) => member !== undefined && member.state === state,
+    `roster state ${state} for ${name}`,
+  );
+
+test("a worker on a configured ACP agent runs its command verbatim, prepends the system prompt once, and records its own provider", {
+  timeout: 15_000,
+}, async (t) => {
+  const env = await createAgyEnv({
+    models: ["m1"],
+    turns: [
+      { updates: [chunk("first reply")] },
+      { updates: [chunk("second reply")] },
+    ],
+  });
+  t.after(async () => {
+    await rm(env.dir, { recursive: true, force: true });
+  });
+  const { session, usage } = await createSessionHarness(t, {
+    acpAgents: { custom: { command: env.command } },
+  });
+
+  const added = await session.actions.add("coordinator", {
+    name: "w1",
+    brief: "do task 1",
+    model: "custom#m1",
+  });
+  assert.equal(added.members[0]?.name, "w1");
+  await waitForState(session, "w1", "waiting");
+  const firstPosts = await waitFor(
+    () => readBoardFile(session.swarmDir),
+    (posts) => posts.some((post) => post.member === "w1" && post.text === "first reply"),
+    "the first reply post",
+  );
+  assert.deepEqual(
+    firstPosts.find((post) => post.member === "w1")?.mentions,
+    ["coordinator"],
+  );
+
+  await session.actions.post("coordinator", "@w1 follow up");
+  await waitFor(
+    () => readBoardFile(session.swarmDir),
+    (posts) => posts.some((post) => post.member === "w1" && post.text === "second reply"),
+    "the second reply post",
+  );
+  await waitForState(session, "w1", "waiting");
+
+  const entries = await env.log();
+  const starts = startsOf(entries);
+  assert.equal(starts.length, 1);
+  assert.deepEqual(starts[0]?.argv, env.command.slice(2));
+  assert.equal(starts[0]?.argv?.includes("acp"), false);
+  assert.equal(starts[0]?.argv?.includes("--dangerously-skip-permissions"), false);
+
+  const messages = messagesOf(entries);
+  const newParams = requestsFor(messages, "session/new")[0]?.params;
+  assert.ok(newParams !== undefined);
+  assert.equal(Object.hasOwn(newParams, "_meta"), false);
+  const prompts = promptTexts(messages);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[0]?.startsWith(ACP_PROMPT_START));
+  assert.ok(prompts[0]?.includes(`\n\nYou are "w1"`));
+  assert.ok(prompts[0]?.includes("do task 1"));
+  assert.ok(prompts[1]?.includes("follow up"));
+  assert.equal(prompts[1]?.includes("Agent Client Protocol (ACP)"), false);
+
+  const replies = (await readBoardFile(session.swarmDir)).filter(
+    (post) => post.member === "w1",
+  );
+  assert.equal(replies.length, 2);
+  for (const reply of replies) assert.deepEqual(reply.mentions, ["coordinator"]);
+
+  const records = usage.filter((record) => record.note === "w1");
+  assert.equal(records.length, 2);
+  for (const record of records) {
+    assert.equal(record.provider, "custom");
+    assert.equal(record.model, "m1");
+  }
+
+  const sessionFile = session.roster.get("w1")?.sessionFile;
+  assert.ok(typeof sessionFile === "string");
+  const transcript = await new TranscriptFileReader().read(sessionFile);
+  assert.equal(transcript.kind, "messages");
+  if (transcript.kind === "messages") {
+    const assistant = transcript.messages.find((message) => message.role === "assistant") as
+      | { api?: unknown; provider?: unknown }
+      | undefined;
+    assert.ok(assistant !== undefined);
+    assert.equal(assistant.api, "custom-acp");
+    assert.equal(assistant.provider, "custom");
+    const user = transcript.messages.find((message) => message.role === "user");
+    assert.ok(user !== undefined);
+    assert.ok(contentText(user).startsWith('You are "w1"'));
+  }
+});
+
+test("a custom thinkingConfigId applies explicit and default levels while an omitted one skips config options", {
+  timeout: 20_000,
+}, async (t) => {
+  const effortEnv = await createAgyEnv({
+    models: ["m1", "m2"],
+    levels: ["low", "medium", "high"],
+    thinkingConfigId: "reasoning_effort",
+    turns: [
+      { updates: [chunk("w1 reply")] },
+      { updates: [chunk("w1 continued")] },
+    ],
+  });
+  const plainEnv = await createAgyEnv({
+    models: ["m1", "m2"],
+    levels: ["low", "medium", "high"],
+    turns: [
+      { updates: [chunk("[done] w2 first")] },
+      { updates: [chunk("[done] w2 switched")] },
+    ],
+  });
+  t.after(async () => {
+    await rm(effortEnv.dir, { recursive: true, force: true });
+    await rm(plainEnv.dir, { recursive: true, force: true });
+  });
+  const { session } = await createSessionHarness(t, {
+    acpAgents: {
+      effort: { command: effortEnv.command, thinkingConfigId: "reasoning_effort" },
+      plain: { command: plainEnv.command },
+    },
+    workerThinkingLevel: "medium",
+  });
+
+  await session.actions.add("coordinator", {
+    name: "w1",
+    brief: "one",
+    model: "effort#m1:high",
+  });
+  await waitForState(session, "w1", "waiting");
+  const switchedEffort = await session.actions.model("coordinator", {
+    name: "w1",
+    model: "effort#m2",
+  });
+  assert.equal(switchedEffort.model, "effort#m2");
+  await waitForState(session, "w1", "waiting");
+  const effortMessages = messagesOf(await effortEnv.log());
+  assert.deepEqual(
+    requestsFor(effortMessages, "session/set_config_option").map((message) => message.params),
+    [
+      { sessionId: "s-1", configId: "reasoning_effort", value: "high" },
+      { sessionId: "s-1", configId: "reasoning_effort", value: "medium" },
+    ],
+  );
+  assert.equal(
+    requestsFor(effortMessages, "session/set_config_option").some(
+      (message) => (message.params as { configId?: unknown } | undefined)?.configId === "thought_level",
+    ),
+    false,
+  );
+
+  await session.actions.add("coordinator", {
+    name: "w2",
+    brief: "two",
+    model: "plain#m1",
+  });
+  await waitForState(session, "w2", "waiting");
+  assert.equal(
+    requestsFor(messagesOf(await plainEnv.log()), "session/set_config_option").length,
+    0,
+  );
+
+  await assert.rejects(
+    session.actions.model("coordinator", { name: "w2", model: "plain#m2:high" }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("plain") && message.includes("thinking");
+    },
+  );
+  assert.equal(session.roster.get("w2")?.model, "plain#m1");
+  assert.deepEqual(
+    requestsFor(messagesOf(await plainEnv.log()), "session/set_model").map(
+      (message) => (message.params as { modelId?: unknown } | undefined)?.modelId,
+    ),
+    ["m1"],
+  );
+
+  const switchedPlain = await session.actions.model("coordinator", {
+    name: "w2",
+    model: "plain#m2",
+  });
+  assert.equal(switchedPlain.model, "plain#m2");
+  await waitForState(session, "w2", "waiting");
+  const plainMessages = messagesOf(await plainEnv.log());
+  assert.deepEqual(
+    requestsFor(plainMessages, "session/set_model").map(
+      (message) => (message.params as { modelId?: unknown } | undefined)?.modelId,
+    ),
+    ["m1", "m2"],
+  );
+  assert.equal(requestsFor(plainMessages, "session/set_config_option").length, 0);
+  assert.equal(session.roster.get("w2")?.model, "plain#m2");
+
+  await assert.rejects(
+    session.actions.add("coordinator", {
+      name: "w3",
+      brief: "three",
+      model: "plain#m1:high",
+    }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("plain") && message.includes("thinking");
+    },
+  );
+  assert.equal(session.roster.get("w3"), undefined);
+
+  assert.equal(await session.runtime.reclaimSlots(1), 1);
+  assert.equal(session.roster.get("w2")?.state, "stopped");
+  const storedBefore = JSON.parse(
+    await readFile(path.join(session.swarmDir, "roster.json"), "utf8"),
+  ) as { members: { name: string; model: string | null }[] };
+  assert.equal(
+    storedBefore.members.find((member) => member.name === "w2")?.model,
+    "plain#m2",
+  );
+  await assert.rejects(
+    session.actions.model("coordinator", { name: "w2", model: "plain#m2:high" }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("plain") && message.includes("thinking");
+    },
+  );
+  const storedAfter = JSON.parse(
+    await readFile(path.join(session.swarmDir, "roster.json"), "utf8"),
+  ) as { members: { name: string; model: string | null }[] };
+  assert.equal(
+    storedAfter.members.find((member) => member.name === "w2")?.model,
+    "plain#m2",
+  );
+});
+
+test("unknown ACP agents, empty models, and cross-agent switches are refused while same-agent switches succeed", {
+  timeout: 20_000,
+}, async (t) => {
+  const env = await createAgyEnv({
+    models: ["m1", "m2"],
+    turns: [
+      { updates: [chunk("ready")] },
+      { updates: [chunk("[done] w2")] },
+      { updates: [chunk("[done] w1 switched")] },
+    ],
+  });
+  t.after(async () => {
+    await rm(env.dir, { recursive: true, force: true });
+  });
+  const { session } = await createSessionHarness(t, {
+    acpAgents: { custom: { command: env.command } },
+  });
+  await session.actions.add("coordinator", {
+    name: "w1",
+    brief: "one",
+    model: "custom#m1",
+  });
+  await waitForState(session, "w1", "waiting");
+  await session.actions.add("coordinator", {
+    name: "w2",
+    brief: "two",
+    model: "custom#m1",
+  });
+  await waitForState(session, "w2", "waiting");
+  assert.equal(await session.runtime.reclaimSlots(1), 1);
+  assert.equal(session.roster.get("w2")?.state, "stopped");
+
+  const attempts: [string, string, (error: Error) => boolean][] = [
+    [
+      "bad1",
+      "unknown#m1",
+      (error) =>
+        error.message.includes('unknown ACP agent "unknown"') &&
+        error.message.includes("agy") &&
+        error.message.includes("custom"),
+    ],
+    [
+      "bad2",
+      "#m1",
+      (error) =>
+        error.message.includes("unknown ACP agent") &&
+        error.message.includes("agy") &&
+        error.message.includes("custom"),
+    ],
+    [
+      "bad3",
+      "constructor#m1",
+      (error) =>
+        error.message.includes("constructor") &&
+        error.message.includes("agy") &&
+        error.message.includes("custom"),
+    ],
+    ["bad4", "custom#", (error) => error.message.includes('needs a model name after "custom#"')],
+    ["bad5", "agy#", (error) => error.message.includes('needs a model name after "agy#"')],
+  ];
+  for (const [name, model, accept] of attempts) {
+    await assert.rejects(
+      session.actions.add("coordinator", { name, brief: "x", model }),
+      (error: unknown) => error instanceof Error && accept(error),
+      model,
+    );
+    assert.equal(session.roster.get(name), undefined);
+  }
+
+  await assert.rejects(
+    session.actions.model("coordinator", { name: "w1", model: "agy#m1" }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("custom") && message.includes("agy");
+    },
+  );
+  assert.equal(session.roster.get("w1")?.model, "custom#m1");
+  await assert.rejects(
+    session.actions.model("coordinator", { name: "w1", model: "faux/faux-1" }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("custom") && message.includes("Pi");
+    },
+  );
+  assert.equal(session.roster.get("w1")?.model, "custom#m1");
+
+  const liveSwitch = await session.actions.model("coordinator", {
+    name: "w1",
+    model: "custom#m2",
+  });
+  assert.equal(liveSwitch.model, "custom#m2");
+  await waitForState(session, "w1", "waiting");
+  assert.equal(session.roster.get("w1")?.model, "custom#m2");
+  const entries = await env.log();
+  const w1Pid = startsOf(entries)[0]?.pid;
+  assert.ok(w1Pid !== undefined);
+  assert.deepEqual(
+    requestsFor(messagesOf(entries, w1Pid), "session/set_model").map(
+      (message) => (message.params as { modelId?: unknown } | undefined)?.modelId,
+    ),
+    ["m1", "m2"],
+  );
+
+  const stoppedSwitch = await session.actions.model("coordinator", {
+    name: "w2",
+    model: "custom#m2",
+  });
+  assert.equal(stoppedSwitch.model, "custom#m2");
+  assert.equal(stoppedSwitch.switched, "stopped");
+  assert.equal(session.roster.get("w2")?.model, "custom#m2");
+  assert.equal(startsOf(await env.log()).length, 2);
+});
+
+test("reviving a stopped worker on an ACP agent without session/resume fails cleanly and stays stopped", {
+  timeout: 15_000,
+}, async (t) => {
+  const env = await createAgyEnv({
+    sessionId: "s-1",
+    turns: [{ updates: [chunk("[done] ready")] }],
+    resumeError: "Method not found",
+    resumeErrorCode: -32601,
+  });
+  t.after(async () => {
+    await rm(env.dir, { recursive: true, force: true });
+  });
+  const { session } = await createSessionHarness(t, {
+    acpAgents: { custom: { command: env.command } },
+  });
+  await session.actions.add("coordinator", {
+    name: "w1",
+    brief: "one",
+    model: "custom#m1",
+  });
+  await waitFor(
+    () => readBoardFile(session.swarmDir),
+    (posts) => posts.some((post) => post.member === "w1" && post.text === "[done] ready"),
+    "the ready reply",
+  );
+  await waitForState(session, "w1", "waiting");
+  assert.equal(await session.runtime.reclaimSlots(1), 1);
+  assert.equal(session.roster.get("w1")?.state, "stopped");
+  assert.equal(session.roster.get("w1")?.status, "stopped");
+
+  await session.actions.post("coordinator", "@w1 wake up");
+  const posts = await waitFor(
+    () => readBoardFile(session.swarmDir),
+    (all) => all.some((post) => post.member === "w1" && post.text.includes("session/resume")),
+    "the failed revival notice",
+  );
+  const notices = posts.filter(
+    (post) => post.member === "w1" && post.text.includes("session/resume"),
+  );
+  assert.equal(notices.length, 1);
+  const notice = notices[0];
+  assert.ok(notice !== undefined);
+  assert.ok(notice.text.includes("custom"));
+  assert.deepEqual(notice.mentions, ["coordinator"]);
+
+  const row = session.roster.get("w1");
+  assert.equal(row?.state, "stopped");
+  assert.equal(row?.status, "stopped");
+  const persisted = JSON.parse(
+    await readFile(path.join(session.swarmDir, "roster.json"), "utf8"),
+  ) as { members: { name: string; status: string }[] };
+  assert.equal(persisted.members.find((member) => member.name === "w1")?.status, "stopped");
+});
+
+test("the built-in agy profile keeps antigravity metadata and thought_level while ACP fork, coordinator, and monitor guards refuse every agent", {
+  timeout: 20_000,
+}, async (t) => {
+  const env = await createAgyEnv({
+    models: ["m1"],
+    turns: [{ updates: [chunk("ready")] }, { updates: [chunk("[done] w2")] }],
+  });
+  t.after(async () => {
+    await rm(env.dir, { recursive: true, force: true });
+  });
+  const { session, coordinatorSwitches } = await createSessionHarness(t, {
+    acpAgents: {
+      agy: { ...DEFAULT_ACP_AGENTS.agy, command: env.command },
+      custom: { command: env.command },
+    },
+  });
+  await session.actions.add("coordinator", {
+    name: "w1",
+    brief: "one",
+    model: "custom#m1",
+  });
+  await waitForState(session, "w1", "waiting");
+
+  await session.actions.add("coordinator", {
+    name: "w2",
+    brief: "two",
+    model: "agy#m1:medium",
+  });
+  await waitForState(session, "w2", "waiting");
+  const entries = await env.log();
+  const agyNew = entries.find(
+    (entry) =>
+      entry.kind === "message" &&
+      entry.message?.method === "session/new" &&
+      typeof (
+        entry.message.params as
+          | { _meta?: { antigravity?: { systemPrompt?: { append?: unknown } } } }
+          | undefined
+      )?._meta?.antigravity?.systemPrompt?.append === "string",
+  );
+  assert.ok(agyNew?.pid !== undefined);
+  const agyMessages = messagesOf(entries, agyNew.pid);
+  const append = (
+    agyNew.message?.params as
+      | { _meta?: { antigravity?: { systemPrompt?: { append?: unknown } } } }
+      | undefined
+  )?._meta?.antigravity?.systemPrompt?.append;
+  assert.ok(typeof append === "string" && append.startsWith(ACP_PROMPT_START));
+  assert.deepEqual(
+    requestsFor(agyMessages, "session/set_config_option").map((message) => message.params),
+    [{ sessionId: "s-1", configId: "thought_level", value: "medium" }],
+  );
+
+  const snapshot = () =>
+    session.roster
+      .members()
+      .map((member) => ({
+        name: member.name,
+        model: member.model,
+        status: member.status,
+        state: member.state,
+      }))
+      .sort((left, right) => left.name.localeCompare(right.name));
+  const before = snapshot();
+  const startsBefore = startsOf(await env.log()).length;
+  const coordinatorModel = session.roster.get("coordinator")?.model;
+  const attempts: [string, () => Promise<unknown>][] = [
+    [
+      "fork into custom",
+      () =>
+        session.actions.add("coordinator", {
+          name: "w3",
+          brief: "x",
+          model: "custom#m1",
+          fork: "coordinator",
+        }),
+    ],
+    [
+      "fork from custom",
+      () =>
+        session.actions.add("coordinator", {
+          name: "w4",
+          brief: "x",
+          model: "faux/faux-1",
+          fork: "w1",
+        }),
+    ],
+    [
+      "monitor on custom",
+      () =>
+        session.actions.add("coordinator", {
+          name: "monitor",
+          brief: "x",
+          model: "custom#m1",
+        }),
+    ],
+    [
+      "coordinator on custom",
+      () => session.actions.model("coordinator", { model: "custom#m1" }),
+    ],
+  ];
+  for (const [label, attempt] of attempts) {
+    await assert.rejects(
+      attempt(),
+      (error: unknown) =>
+        error instanceof Error && error.message.includes("custom"),
+      label,
+    );
+  }
+  assert.deepEqual(snapshot(), before);
+  assert.equal(session.roster.get("w3"), undefined);
+  assert.equal(session.roster.get("w4"), undefined);
+  assert.equal(session.roster.get("monitor"), undefined);
+  assert.equal(session.roster.get("coordinator")?.model, coordinatorModel);
+  assert.deepEqual(coordinatorSwitches, []);
+  assert.equal(startsOf(await env.log()).length, startsBefore);
+});
 
 test("an agy worker starts on the ACP session and add returns before its turn ends", {
   timeout: 10_000,
