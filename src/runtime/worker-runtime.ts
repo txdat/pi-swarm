@@ -33,6 +33,7 @@ import {
   type WorkerContextFiles,
   type WorkerExtensions,
   type WorkerModel,
+  type WorkerSession,
   type WorkerSessionConfig,
   type WorkerSkills,
   type WorkerThinkingLevel,
@@ -130,7 +131,7 @@ export interface KilledWorker {
 }
 
 interface LiveWorker {
-  session: AgentSession;
+  session: WorkerSession;
   unsubscribe: () => void;
   pending: BoardPost[];
   /** Spawn-window seqs below the brief: accepting the brief moves the cursor past them unread. */
@@ -149,6 +150,8 @@ interface LiveWorker {
   unbriefed: boolean;
   failing: boolean;
   disposed: boolean;
+  /** The in-flight session close, so no cleanup or reopen races a still-running close. */
+  closing?: Promise<void>;
   /** True while `switchModel` is mutating this live session, blocking concurrent hibernation. */
   switching: boolean;
   /** Whether the worker's last post since its latest prompt started with `[done]`. */
@@ -187,6 +190,30 @@ const started = () => {
   return { promise, resolve };
 };
 
+/** Aborts a session, swallowing a synchronous throw or rejected promise. */
+const abortQuietly = (session: WorkerSession): Promise<void> => {
+  try {
+    return Promise.resolve(session.abort()).then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return Promise.resolve();
+  }
+};
+
+/** Disposes a session, swallowing a synchronous throw or rejected promise. */
+const disposeQuietly = (session: WorkerSession, graceMs?: number): Promise<void> => {
+  try {
+    return Promise.resolve(session.dispose(graceMs)).then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return Promise.resolve();
+  }
+};
+
 export type TranscriptMessage = AgentSession["messages"][number];
 export type SessionListener = Parameters<AgentSession["subscribe"]>[0];
 export type Unsubscribe = ReturnType<AgentSession["subscribe"]>;
@@ -214,6 +241,10 @@ export class WorkerRuntime {
   readonly #live = new Map<string, LiveWorker>();
   readonly #revivals = new Map<string, Revival>();
   readonly #hibernating = new Map<string, Promise<boolean>>();
+  /** In-flight session closes per name, surviving removal from `#live` until dispose settles. */
+  readonly #closing = new Map<string, Promise<void>>();
+  /** In-flight kills per name, so a second kill cannot bypass the first kill's awaits. */
+  readonly #kills = new Map<string, Promise<unknown>>();
   readonly #reserved = new Set<string>();
   /** Names whose spawn is still creating its workspace and session, which that spawn cleans up. */
   readonly #starting = new Set<string>();
@@ -469,7 +500,7 @@ export class WorkerRuntime {
 
     let workspaceRecord: WorkspaceRecord;
     let workspaceWarnings: string[];
-    let session: AgentSession;
+    let session: WorkerSession;
     try {
       try {
         await this.#roster.add({
@@ -677,13 +708,7 @@ export class WorkerRuntime {
     live?: LiveWorker,
   ): Promise<CleanupResult> {
     this.#board.unregisterWait(name);
-    if (live !== undefined && !live.disposed) {
-      live.disposed = true;
-      live.unsubscribe();
-      if (this.#live.get(name) === live) this.#live.delete(name);
-      await live.session.abort().catch(() => undefined);
-      live.session.dispose();
-    }
+    if (live !== undefined) await this.#beginClose(name, live);
     const cleanup = await this.#workspace.cleanup(name, workspaceRecord);
     if (!(await this.#canWriteRoster())) return cleanup;
     if (cleanup.status === "cleanup_pending") {
@@ -708,7 +733,61 @@ export class WorkerRuntime {
     return cleanup;
   }
 
-  async kill(name: string): Promise<KilledWorker> {
+  kill(name: string): Promise<KilledWorker> {
+    const previous = this.#kills.get(name);
+    const run = (
+      previous === undefined
+        ? Promise.resolve()
+        : previous.then(
+            () => undefined,
+            () => undefined,
+          )
+    ).then(() => this.#kill(name));
+    this.#kills.set(name, run);
+    const clear = (): void => {
+      if (this.#kills.get(name) === run) this.#kills.delete(name);
+    };
+    void run.then(clear, clear);
+    return run;
+  }
+
+  /**
+   * Marks a live worker closed and starts its one close, returning the in-flight close promise.
+   * A second caller awaits the same close instead of treating `disposed` as a finished close.
+   */
+  #beginClose(
+    name: string,
+    live: LiveWorker,
+    options?: { abort?: boolean; graceMs?: number },
+  ): Promise<void> {
+    if (live.closing !== undefined) return live.closing;
+    live.disposed = true;
+    try {
+      live.unsubscribe();
+    } catch {
+      // A failing unsubscribe must not skip closing the session.
+    }
+    if (this.#live.get(name) === live) this.#live.delete(name);
+    let resolveClose!: () => void;
+    const close = new Promise<void>((resolve) => {
+      resolveClose = resolve;
+    });
+    live.closing = close;
+    this.#closing.set(name, close);
+    void (async () => {
+      try {
+        if (options?.abort !== false) await abortQuietly(live.session);
+        await disposeQuietly(live.session, options?.graceMs);
+      } finally {
+        if (this.#closing.get(name) === close) this.#closing.delete(name);
+        resolveClose();
+      }
+    })().catch(() => undefined);
+    return close;
+  }
+
+  async #kill(name: string): Promise<KilledWorker> {
+    if (this.#closed) throw new Error("the swarm is shutting down");
     const member = this.#roster.get(name);
     if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
     if (member.name === COORDINATOR) throw new Error("the coordinator record cannot be killed");
@@ -722,13 +801,7 @@ export class WorkerRuntime {
 
     this.#board.unregisterWait(name);
     const live = this.#live.get(name);
-    if (live !== undefined) {
-      live.disposed = true;
-      live.unsubscribe();
-      this.#live.delete(name);
-      await live.session.abort().catch(() => undefined);
-      live.session.dispose();
-    }
+    if (live !== undefined) await this.#beginClose(name, live);
 
     // The intent to delete is durable before anything is deleted.
     const patch: RosterPatch = { status: "killed", parkedOn: null, parkedMode: null };
@@ -747,6 +820,12 @@ export class WorkerRuntime {
     // workspace is removed only after that, never under a session being created.
     const revival = this.#revivals.get(name);
     if (revival !== undefined && !revival.done) await revival.outcome.catch(() => undefined);
+    // A hibernating session is still closing in this workspace until its dispose settles, so wait
+    // for it before removing the directory underneath a session that may still be writing.
+    const hibernating = this.#hibernating.get(name);
+    if (hibernating !== undefined) await hibernating.catch(() => undefined);
+    const closingNow = this.#closing.get(name);
+    if (closingNow !== undefined) await closingNow.catch(() => undefined);
 
     let cleanup: CleanupResult = { status: "noop" };
     if (record !== null && !starting) {
@@ -877,7 +956,16 @@ export class WorkerRuntime {
         }
         this.#assertActiveCaller(caller);
         // Only an explicit suffix overrides the level Pi's `setModel` picks.
-        if (thinkingLevel !== undefined) live.session.setThinkingLevel(thinkingLevel);
+        if (thinkingLevel !== undefined) {
+          await live.session.setThinkingLevel(thinkingLevel);
+          // A kill of the target or the caller may have landed while the level was being set.
+          if (live.disposed || this.#roster.get(name)?.status !== "active") {
+            throw new Error(
+              `member "${clipText(name)}" was killed while its model was being switched`,
+            );
+          }
+          this.#assertActiveCaller(caller);
+        }
       } catch (error) {
         // `setModel` itself applies a default thinking level before returning; if that or the
         // explicit suffix throws, restore the previous model so the live and roster models agree.
@@ -952,7 +1040,7 @@ export class WorkerRuntime {
   ): Promise<void> {
     if (this.#closed) return;
     const hibernating = this.#hibernating.get(member);
-    if (hibernating !== undefined) await hibernating;
+    if (hibernating !== undefined) await hibernating.catch(() => undefined);
     if (this.#closed) return;
     const live = this.#live.get(member);
     const reviving = live === undefined || live.disposed;
@@ -1015,11 +1103,7 @@ export class WorkerRuntime {
 
   async dispose(): Promise<void> {
     for (const [name, live] of [...this.#live]) {
-      live.disposed = true;
-      live.unsubscribe();
-      this.#live.delete(name);
-      await live.session.abort().catch(() => undefined);
-      live.session.dispose();
+      await this.#beginClose(name, live);
     }
     await this.#settleHandlers();
     this.#revivals.clear();
@@ -1035,28 +1119,56 @@ export class WorkerRuntime {
         this.#board.park(name, this.#board.counters(name).readSeq, false);
       }
     }
-    const live = [...this.#live.values()];
+    const live = [...this.#live.entries()];
     this.#live.clear();
-    const aborts: Promise<void>[] = [];
-    for (const worker of live) {
-      worker.disposed = true;
-      worker.unsubscribe();
-      aborts.push(
-        worker.session.abort().then(
-          () => undefined,
-          () => undefined,
-        ),
-      );
-    }
+    const deadlineAt = performance.now() + timeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, timeoutMs);
-    });
+    const closes: { worker: LiveWorker; finish: () => void; started: boolean }[] = [];
     try {
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      });
+      const aborts: Promise<void>[] = [];
+      for (const [name, worker] of live) {
+        worker.disposed = true;
+        try {
+          worker.unsubscribe();
+        } catch {
+          // A failing unsubscribe must not skip closing this worker.
+        }
+        let resolveClose!: () => void;
+        const closing = new Promise<void>((resolve) => {
+          resolveClose = resolve;
+        });
+        worker.closing = closing;
+        this.#closing.set(name, closing);
+        const finish = (): void => {
+          if (this.#closing.get(name) === closing) this.#closing.delete(name);
+          resolveClose();
+        };
+        closes.push({ worker, finish, started: false });
+        aborts.push(abortQuietly(worker.session));
+      }
       await Promise.race([Promise.all(aborts), deadline]);
-      for (const worker of live) worker.session.dispose();
+      // shutdownTimeoutMs is configurable, so a fixed grace could outlast the deadline; each session
+      // gets only the time left before it, and waits for the close are bounded by that deadline.
+      const graceMs = Math.max(0, deadlineAt - performance.now());
+      const pending = closes.map((entry) => {
+        entry.started = true;
+        return (async () => {
+          try {
+            await entry.worker.session.dispose(graceMs);
+          } catch {
+            // A failing close must not skip the remaining workers or the deadline.
+          } finally {
+            entry.finish();
+          }
+        })();
+      });
+      await Promise.race([Promise.all(pending), deadline]);
       await Promise.race([this.#settleHandlers(), deadline]);
     } finally {
+      for (const entry of closes) if (!entry.started) entry.finish();
       if (timer !== undefined) clearTimeout(timer);
     }
 
@@ -1127,7 +1239,7 @@ export class WorkerRuntime {
     while (this.#handlers.size > 0) await Promise.allSettled([...this.#handlers]);
   }
 
-  #observe(name: string, session: AgentSession): () => void {
+  #observe(name: string, session: WorkerSession): () => void {
     return session.subscribe((event) => {
       const live = this.#live.get(name);
       if (live !== undefined && !live.disposed) live.lastActivityAt = Date.now();
@@ -1450,7 +1562,9 @@ export class WorkerRuntime {
       .filter(
         (member) =>
           member.name !== exclude &&
-          member.status !== "killed" &&
+          (member.status !== "killed" ||
+            this.#hibernating.has(member.name) ||
+            this.#closing.has(member.name)) &&
           member.workspaceRecord !== null &&
           isInside(container, member.workspaceRecord.path),
       )
@@ -1467,7 +1581,9 @@ export class WorkerRuntime {
         !record.managed ||
         !record.cleanupPending ||
         this.#starting.has(member.name) ||
-        this.#reserved.has(member.name)
+        this.#reserved.has(member.name) ||
+        this.#hibernating.has(member.name) ||
+        this.#closing.has(member.name)
       ) {
         continue;
       }
@@ -1588,8 +1704,8 @@ export class WorkerRuntime {
 
         // Kill-safe check: if member was killed or runtime closed during reopen, dispose immediately.
         if (this.#closed || this.#roster.get(name)?.status !== "stopped") {
-          await session.abort().catch(() => undefined);
-          session.dispose();
+          await abortQuietly(session);
+          await disposeQuietly(session);
           return null;
         }
 
@@ -1626,11 +1742,11 @@ export class WorkerRuntime {
             throw new Error(`member "${name}" was killed while reviving`);
           }
         } catch (error) {
-          live.disposed = true;
-          live.unsubscribe();
-          if (this.#live.get(name) === live) this.#live.delete(name);
-          await session.abort().catch(() => undefined);
-          session.dispose();
+          if (!live.disposed) {
+            await this.#beginClose(name, live);
+          } else if (live.closing !== undefined) {
+            await live.closing;
+          }
           if (killedDuringRevive) return null;
           throw error;
         }
@@ -1756,12 +1872,11 @@ export class WorkerRuntime {
     } catch {
       return false;
     }
-    if (!live.disposed) {
-      live.disposed = true;
-      live.unsubscribe();
-      if (this.#live.get(name) === live) this.#live.delete(name);
-      live.session.dispose();
-    }
+    // Await the close while `#hibernating` still holds this name, so a kill or wake that awaits
+    // the entry never removes the workspace or reopens the session before the old close ends,
+    // including a close that started while the roster write was pending.
+    // A failing dispose is swallowed so the post-dispose park still completes.
+    await this.#beginClose(name, live, { abort: false });
     if (
       park === undefined &&
       this.#roster.get(name)?.status === "stopped" &&
