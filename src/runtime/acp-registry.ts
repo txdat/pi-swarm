@@ -2,10 +2,17 @@ import { thinkingSuffix, type WorkerThinkingLevel } from "./worker-session.ts";
 
 export type AcpSystemPromptMode = "antigravity-meta" | "prepend";
 
+export type AcpSteerMode = "cancel" | "queue";
+
 export interface AcpAgentProfile {
   command: readonly string[];
   systemPromptMode?: AcpSystemPromptMode;
   thinkingConfigId?: string;
+  /**
+   * How a mid-turn mention steers a running turn; omitted defaults to "cancel" to match Pi's
+   * mid-turn responsiveness, while "queue" opts out for ACP CLIs whose cancel is slow or unsupported.
+   */
+  steer?: AcpSteerMode;
 }
 
 export type AcpAgentRegistry = Readonly<Record<string, AcpAgentProfile>>;
@@ -21,6 +28,7 @@ export const DEFAULT_ACP_AGENTS: AcpAgentRegistry = {
     ],
     systemPromptMode: "antigravity-meta",
     thinkingConfigId: "thought_level",
+    steer: "cancel",
   },
 };
 
@@ -94,6 +102,9 @@ const validCommand = (value: unknown): value is readonly string[] =>
 const isSystemPromptMode = (value: unknown): value is AcpSystemPromptMode =>
   value === "antigravity-meta" || value === "prepend";
 
+const isSteerMode = (value: unknown): value is AcpSteerMode =>
+  value === "cancel" || value === "queue";
+
 const validThinkingConfigId = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0;
 
@@ -145,6 +156,10 @@ export const validateAcpAgents = (value: unknown): AcpAgentsValidation => {
       warnings.push(`ignoring "${label}": thinkingConfigId must be a non-empty string`);
       continue;
     }
+    if (rawProfile.steer !== undefined && !isSteerMode(rawProfile.steer)) {
+      warnings.push(`ignoring "${label}": steer must be "cancel" or "queue"`);
+      continue;
+    }
     agents[agent] = {
       command: [...rawProfile.command],
       ...(rawProfile.systemPromptMode === undefined
@@ -153,6 +168,7 @@ export const validateAcpAgents = (value: unknown): AcpAgentsValidation => {
       ...(rawProfile.thinkingConfigId === undefined
         ? {}
         : { thinkingConfigId: rawProfile.thinkingConfigId }),
+      ...(rawProfile.steer === undefined ? {} : { steer: rawProfile.steer }),
     };
   }
   return { agents, warnings };
