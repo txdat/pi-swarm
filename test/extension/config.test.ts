@@ -170,6 +170,7 @@ test("acpAgents settings validate entries, merge whole profiles per agent, and k
         codex: { command: ["codex-acp"], systemPromptMode: "prepend" },
         badCmd: { command: [] },
         badArg: { command: ["x", ""] },
+        badSpace: { command: ["x", "   "] },
         "Bad Name": { command: ["x"] },
         badMode: { command: ["x"], systemPromptMode: "other" },
       },
@@ -189,9 +190,10 @@ test("acpAgents settings validate entries, merge whole profiles per agent, and k
     command: ["codex-acp"],
     systemPromptMode: "prepend",
   });
-  assert.equal(loaded.warnings.length, 4);
+  assert.equal(loaded.warnings.length, 5);
   assert.ok(loaded.warnings.some((warning) => warning.includes("badCmd")));
   assert.ok(loaded.warnings.some((warning) => warning.includes("badArg")));
+  assert.ok(loaded.warnings.some((warning) => warning.includes("badSpace")));
   assert.ok(loaded.warnings.some((warning) => warning.includes("Bad Name")));
   assert.ok(loaded.warnings.some((warning) => warning.includes("badMode")));
 

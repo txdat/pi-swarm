@@ -4,6 +4,7 @@ import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent"
 import { type BoardPost, BoardStore, detail } from "../board/board-store.ts";
 import {
   type AcpAgentRegistry,
+  acpAgentOfModelRef,
   mergeAcpAgents,
   parseAcpModelRef,
 } from "../runtime/acp-registry.ts";
@@ -236,8 +237,7 @@ export interface SwarmActionsDeps {
  */
 export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
   const acpAgents = mergeAcpAgents(deps.acpAgents);
-  const acpAgentOf = (ref: string | null | undefined): string | undefined => {
-    if (ref === null || ref === undefined) return undefined;
+  const requestedAcpAgent = (ref: string): string | undefined => {
     const parsed = parseAcpModelRef(ref, acpAgents);
     return parsed.kind === "ok" ? parsed.ref.agent : undefined;
   };
@@ -371,7 +371,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         decide({ action: "add", caller: callerMember, spawnName: name });
       }
       const model = resolveModel(input.model ?? callerMember.model, caller);
-      const modelAgent = acpAgentOf(model);
+      const modelAgent = requestedAcpAgent(model);
       if (modelAgent !== undefined) {
         if (input.fork !== undefined) {
           throw new Error(
@@ -387,7 +387,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
       }
       if (input.fork !== undefined) {
         const sourceMember = deps.roster.get(input.fork);
-        const sourceAgent = acpAgentOf(sourceMember?.model);
+        const sourceAgent = acpAgentOfModelRef(sourceMember?.model, acpAgents);
         if (sourceAgent !== undefined) {
           throw new Error(
             `cannot fork from ${sourceAgent} worker "${clipText(input.fork)}": its ${sourceAgent} history is not interchangeable with a Pi worker's`,
@@ -534,13 +534,13 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         throw new Error(`"${clipText(caller)}" has no model to switch to: pass model`);
       }
       const { canonical: ref, bare } = knownModel(rawRef);
-      const requestedAgent = acpAgentOf(ref);
+      const requestedAgent = requestedAcpAgent(ref);
       if (target.name === COORDINATOR && requestedAgent !== undefined) {
         throw new Error(
           `the coordinator cannot run on the ACP model "${clipText(ref)}": the coordinator is Pi's own session`,
         );
       }
-      const currentAgent = acpAgentOf(target.model);
+      const currentAgent = acpAgentOfModelRef(target.model, acpAgents);
       // Persisted session ids belong to the originating ACP server and cannot be resumed by a
       // different CLI process, so switching is allowed only between Pi models or within one ACP agent.
       if (target.name !== COORDINATOR && requestedAgent !== currentAgent) {

@@ -214,6 +214,7 @@ interface SessionHarness {
   usage: UsageRecord[];
   coordinatorSwitches: string[];
   coordinatorCwd: string;
+  reopen(acpAgents: AcpAgentRegistry): Promise<SwarmSession>;
 }
 
 const createSessionHarness = async (
@@ -235,37 +236,53 @@ const createSessionHarness = async (
     { provider: "faux", id: "faux-1" },
     { provider: "faux", id: "faux-2" },
   ];
-  const session = await SwarmSession.open({
-    agentDir,
-    cwd: coordinatorCwd,
-    sessionId: "s1",
-    ...(options.coordinatorSessionFile === undefined
-      ? {}
-      : { coordinatorSessionFile: options.coordinatorSessionFile }),
-    availableModels: () => piModels,
-    allModels: () => piModels,
-    scopedModels: () => [],
-    coordinatorModel: "faux/faux-1",
-    setCoordinatorModel: async (ref) => {
-      coordinatorSwitches.push(ref);
-      return true;
-    },
-    ...(options.workerThinkingLevel === undefined
-      ? {}
-      : { workerThinkingLevel: options.workerThinkingLevel }),
-    shutdownTimeoutMs: 2000,
-    recordUsage: (record) => {
-      usage.push(record);
-    },
-    notify: () => undefined,
-    wakeCoordinator: () => undefined,
-    acpAgents: options.acpAgents,
-  });
+  const open = (acpAgents: AcpAgentRegistry): Promise<SwarmSession> =>
+    SwarmSession.open({
+      agentDir,
+      cwd: coordinatorCwd,
+      sessionId: "s1",
+      ...(options.coordinatorSessionFile === undefined
+        ? {}
+        : { coordinatorSessionFile: options.coordinatorSessionFile }),
+      availableModels: () => piModels,
+      allModels: () => piModels,
+      scopedModels: () => [],
+      coordinatorModel: "faux/faux-1",
+      setCoordinatorModel: async (ref) => {
+        coordinatorSwitches.push(ref);
+        return true;
+      },
+      ...(options.workerThinkingLevel === undefined
+        ? {}
+        : { workerThinkingLevel: options.workerThinkingLevel }),
+      shutdownTimeoutMs: 2000,
+      recordUsage: (record) => {
+        usage.push(record);
+      },
+      notify: () => undefined,
+      wakeCoordinator: () => undefined,
+      acpAgents,
+    });
+  const sessions: SwarmSession[] = [];
+  const track = async (acpAgents: AcpAgentRegistry): Promise<SwarmSession> => {
+    const opened = await open(acpAgents);
+    sessions.push(opened);
+    return opened;
+  };
+  const session = await track(options.acpAgents);
   t.after(async () => {
-    await session.close({ discard: true }).catch(() => undefined);
+    for (const opened of sessions.reverse()) {
+      await opened.close({ discard: true }).catch(() => undefined);
+    }
     await rm(base, { recursive: true, force: true });
   });
-  return { session, usage, coordinatorSwitches, coordinatorCwd };
+  return {
+    session,
+    usage,
+    coordinatorSwitches,
+    coordinatorCwd,
+    reopen: (acpAgents) => track(acpAgents),
+  };
 };
 
 const waitForState = (session: SwarmSession, name: string, state: string): Promise<unknown> =>
@@ -651,6 +668,79 @@ test("reviving a stopped worker on an ACP agent without session/resume fails cle
     await readFile(path.join(session.swarmDir, "roster.json"), "utf8"),
   ) as { members: { name: string; status: string }[] };
   assert.equal(persisted.members.find((member) => member.name === "w1")?.status, "stopped");
+});
+
+test("a stopped ACP worker whose agent was removed is not mistaken for a Pi worker", {
+  timeout: 20_000,
+}, async (t) => {
+  const env = await createAgyEnv({
+    models: ["m1"],
+    turns: [{ updates: [chunk("[done] ready")] }],
+  });
+  t.after(async () => {
+    await rm(env.dir, { recursive: true, force: true });
+  });
+  const harness = await createSessionHarness(t, {
+    acpAgents: { custom: { command: env.command } },
+  });
+  await harness.session.actions.add("coordinator", {
+    name: "w1",
+    brief: "one",
+    model: "custom#m1",
+  });
+  await waitForState(harness.session, "w1", "waiting");
+  assert.equal(await harness.session.runtime.reclaimSlots(1), 1);
+  assert.equal(harness.session.roster.get("w1")?.state, "stopped");
+  await harness.session.close();
+
+  const session = await harness.reopen({});
+  assert.equal(session.roster.get("w1")?.state, "stopped");
+  assert.equal(session.roster.get("w1")?.model, "custom#m1");
+  const rosterPath = path.join(session.swarmDir, "roster.json");
+  const persistedBefore = await readFile(rosterPath, "utf8");
+  const startsBefore = startsOf(await env.log()).length;
+
+  await assert.rejects(
+    session.actions.model("coordinator", { name: "w1", model: "faux/faux-1" }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("custom") && message.includes("Pi");
+    },
+  );
+  assert.equal(await readFile(rosterPath, "utf8"), persistedBefore);
+
+  await assert.rejects(
+    session.actions.model("coordinator", { name: "w1", model: "agy#m1" }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("custom") && message.includes("agy") && !message.includes("Pi");
+    },
+  );
+  assert.equal(await readFile(rosterPath, "utf8"), persistedBefore);
+  await assert.rejects(
+    session.runtime.switchModel("coordinator", "w1", "agy#m1"),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("custom") && message.includes("agy") && !message.includes("Pi");
+    },
+  );
+  assert.equal(await readFile(rosterPath, "utf8"), persistedBefore);
+
+  await assert.rejects(
+    session.actions.add("coordinator", {
+      name: "w2",
+      brief: "x",
+      model: "faux/faux-1",
+      fork: "w1",
+    }),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("custom") && message.includes("fork");
+    },
+  );
+  assert.equal(session.roster.get("w2"), undefined);
+  assert.equal(await readFile(rosterPath, "utf8"), persistedBefore);
+  assert.equal(startsOf(await env.log()).length, startsBefore);
 });
 
 test("the built-in agy profile keeps antigravity metadata and thought_level while ACP fork, coordinator, and monitor guards refuse every agent", {

@@ -67,6 +67,22 @@ export const parseAcpModelRef = (ref: string, registry: AcpAgentRegistry): AcpMo
 };
 
 /**
+ * Returns the ACP agent of an existing or persisted reference for runtime-kind checks. Every
+ * `#`-bearing reference belongs to an ACP runtime, even when its agent was removed from the
+ * registry or its model part is empty, so a stopped ACP worker is never mistaken for a Pi worker.
+ * Newly requested references are still validated strictly at `knownModel`/`#resolveModel`.
+ */
+export const acpAgentOfModelRef = (
+  ref: string | null | undefined,
+  registry: AcpAgentRegistry,
+): string | undefined => {
+  if (ref === null || ref === undefined) return undefined;
+  const parsed = parseAcpModelRef(ref, registry);
+  if (parsed.kind === "none") return undefined;
+  return parsed.kind === "ok" ? parsed.ref.agent : parsed.agent;
+};
+
+/**
  * Merges configured profiles over the built-in defaults with whole-profile replacement per agent:
  * overriding an agent supplies its full profile and unmentioned agents keep their defaults. A
  * field-by-field merge or an argv-only map cannot express `thinkingConfigId` or
@@ -97,7 +113,7 @@ const keyLabel = (agent: string): string =>
 const validCommand = (value: unknown): value is readonly string[] =>
   Array.isArray(value) &&
   value.length > 0 &&
-  value.every((entry) => typeof entry === "string" && entry.length > 0);
+  value.every((entry) => typeof entry === "string" && entry.trim().length > 0);
 
 const isSystemPromptMode = (value: unknown): value is AcpSystemPromptMode =>
   value === "antigravity-meta" || value === "prepend";
