@@ -1815,7 +1815,7 @@ test("burst mid-turn mentions coalesce into one ACP cancel and the reprompt turn
   );
 });
 
-test("an ACP worker with steer queue finishes its turn and processes a mid-turn mention on initial and revived turns", {
+test("steer queue defers a mid-turn mention on initial and revived turns while default steering cancels", {
   timeout: 20_000,
 }, async (t) => {
   const gateDir = await mkdtemp(path.join(tmpdir(), "pi-swarm-acp-steer-gates-"));
@@ -1824,100 +1824,191 @@ test("an ACP worker with steer queue finishes its turn and processes a mid-turn 
   t.after(async () => {
     await rm(gateDir, { recursive: true, force: true });
   });
-  const env = await createAgyEnv({
+  const queueEnv = await createAgyEnv({
     models: ["m1"],
     turns: [
-      { holdUntilFile: gate1, updates: [chunk("turn 1 done")] },
-      { updates: [chunk("[done] turn 2")] },
-      { holdUntilFile: gate2, updates: [chunk("turn 3 done")] },
-      { updates: [chunk("[done] turn 4")] },
+      { holdUntilFile: gate1, updates: [chunk("queue turn 1 done")] },
+      { updates: [chunk("[done] queue turn 2")] },
+      { holdUntilFile: gate2, updates: [chunk("queue turn 3 done")] },
+      { updates: [chunk("[done] queue turn 4")] },
+    ],
+  });
+  const defaultEnv = await createAgyEnv({
+    models: ["m1"],
+    turns: [
+      { holdUntilCancel: true, updates: [chunk("default partial")] },
+      { updates: [chunk("[done] default turn 2")] },
     ],
   });
   t.after(async () => {
-    await rm(env.dir, { recursive: true, force: true });
+    await rm(queueEnv.dir, { recursive: true, force: true });
+    await rm(defaultEnv.dir, { recursive: true, force: true });
   });
   const { session } = await createSessionHarness(t, {
-    acpAgents: { slow: { command: env.command, steer: "queue" } },
+    acpAgents: {
+      slow: { command: queueEnv.command, steer: "queue" },
+      fast: { command: defaultEnv.command, steer: "cancel" },
+    },
   });
 
-  await session.actions.add("coordinator", { name: "w1", brief: "work", model: "slow#m1" });
+  await session.actions.add("coordinator", { name: "wq", brief: "work", model: "slow#m1" });
   await waitFor(
-    () => streamingText(session.runtime, "w1"),
-    (text) => text.includes("turn 1 done"),
-    "turn 1's streamed output",
+    () => streamingText(session.runtime, "wq"),
+    (text) => text.includes("queue turn 1 done"),
+    "queue turn 1's streamed output",
   );
-  await session.actions.post("coordinator", "@w1 next task");
+  await session.actions.post("coordinator", "@wq next task");
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(session.roster.get("w1")?.state, "working");
+  assert.equal(session.roster.get("wq")?.state, "working");
   await writeFile(gate1, "go");
   await waitFor(
     () => readBoardFile(session.swarmDir),
-    (posts) => posts.some((post) => post.member === "w1" && post.text === "[done] turn 2"),
-    "turn 2's reply post",
+    (posts) => posts.some((post) => post.member === "wq" && post.text === "[done] queue turn 2"),
+    "queue turn 2's reply post",
   );
-  await waitForState(session, "w1", "waiting");
+  await waitForState(session, "wq", "waiting");
 
   assert.equal(await session.runtime.reclaimSlots(1), 1);
-  await waitForState(session, "w1", "stopped");
+  await waitForState(session, "wq", "stopped");
 
-  await session.actions.post("coordinator", "@w1 revive");
+  await session.actions.post("coordinator", "@wq revive");
   await waitFor(
-    () => streamingText(session.runtime, "w1"),
-    (text) => text.includes("turn 3 done"),
-    "turn 3's streamed output",
+    () => streamingText(session.runtime, "wq"),
+    (text) => text.includes("queue turn 3 done"),
+    "queue turn 3's streamed output",
   );
-  await session.actions.post("coordinator", "@w1 after revive");
+  await session.actions.post("coordinator", "@wq after revive");
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(session.roster.get("w1")?.state, "working");
+  assert.equal(session.roster.get("wq")?.state, "working");
   await writeFile(gate2, "go");
   await waitFor(
     () => readBoardFile(session.swarmDir),
-    (posts) => posts.some((post) => post.member === "w1" && post.text === "[done] turn 4"),
-    "turn 4's reply post",
+    (posts) => posts.some((post) => post.member === "wq" && post.text === "[done] queue turn 4"),
+    "queue turn 4's reply post",
   );
-  await waitForState(session, "w1", "waiting");
+  await waitForState(session, "wq", "waiting");
 
-  const messages = messagesOf(await env.log());
-  assert.equal(requestsFor(messages, "session/cancel").length, 0);
-  const prompts = promptTexts(messages);
-  assert.equal(prompts.length, 4);
-  assert.ok(prompts[1]?.includes("next task"));
-  assert.ok(prompts[3]?.includes("after revive"));
-  const w1Posts = (await readBoardFile(session.swarmDir)).filter((post) => post.member === "w1");
-  assert.deepEqual(
-    w1Posts.map((post) => post.text),
-    ["turn 1 done", "[done] turn 2", "turn 3 done", "[done] turn 4"],
+  await session.actions.add("coordinator", { name: "wd", brief: "work", model: "fast#m1" });
+  await waitFor(
+    () => streamingText(session.runtime, "wd"),
+    (text) => text.includes("default partial"),
+    "wd's partial streaming output",
   );
+  await session.actions.post("coordinator", "@wd change plan");
+  await waitFor(
+    () => readBoardFile(session.swarmDir),
+    (posts) => posts.some((post) => post.member === "wd" && post.text === "[done] default turn 2"),
+    "wd's turn 2 reply post",
+  );
+  await waitForState(session, "wd", "waiting");
+
+  const queueMessages = messagesOf(await queueEnv.log());
+  assert.equal(requestsFor(queueMessages, "session/cancel").length, 0);
+  const queuePrompts = promptTexts(queueMessages);
+  assert.equal(queuePrompts.length, 4);
+  assert.ok(queuePrompts[1]?.includes("next task"));
+  assert.ok(queuePrompts[3]?.includes("after revive"));
+  const posts = await readBoardFile(session.swarmDir);
+  const wqPosts = posts.filter((post) => post.member === "wq");
+  assert.deepEqual(
+    wqPosts.map((post) => post.text),
+    ["queue turn 1 done", "[done] queue turn 2", "queue turn 3 done", "[done] queue turn 4"],
+  );
+
+  const defaultMessages = messagesOf(await defaultEnv.log());
+  assert.equal(requestsFor(defaultMessages, "session/cancel").length, 1);
+  const defaultPrompts = promptTexts(defaultMessages);
+  assert.equal(defaultPrompts.length, 2);
+  assert.ok(defaultPrompts[1]?.includes("change plan"));
+  assert.equal(
+    posts.some((post) => post.text.includes("default partial")),
+    false,
+  );
+  assert.equal(
+    posts.some((post) => post.text.includes("ended its turn without a reply")),
+    false,
+  );
+  const wdPosts = posts.filter((post) => post.member === "wd");
+  assert.equal(wdPosts.length, 1);
+  assert.equal(wdPosts[0]?.text, "[done] default turn 2");
+  assert.deepEqual(wdPosts[0]?.mentions, ["coordinator"]);
+  assert.equal(session.roster.get("wq")?.state, "waiting");
+  assert.equal(session.roster.get("wd")?.state, "waiting");
 });
 
-test("killing an ACP worker during an in-flight mid-turn cancel does not reprompt", {
+test("killing an ACP worker during an in-flight steering cancel does not reprompt or leak the process", {
   timeout: 15_000,
 }, async (t) => {
-  const { env, harness } = await withAgyHarness(t, {
+  const { env: ignoredEnv, harness: ignoredHarness } = await withAgyHarness(t, {
+    models: ["m1"],
+    ignoreCancel: true,
+    turns: [
+      { holdUntilCancel: true, updates: [chunk("partial in flight")] },
+      { updates: [chunk("should not run")] },
+    ],
+  });
+  await addWorker(ignoredHarness, { name: "w1", brief: "work", model: "agy#m1" });
+  await waitFor(
+    () => streamingText(ignoredHarness.runtime, "w1"),
+    (text) => text.includes("partial in flight"),
+    "w1's partial streaming output",
+  );
+  await ignoredHarness.runtime.post("coordinator", "@w1 steer");
+  await waitFor(
+    () => ignoredEnv.log(),
+    (entries) => requestsFor(messagesOf(entries), "session/cancel").length >= 1,
+    "the in-flight steering cancel",
+  );
+  const ignoredKilled = await ignoredHarness.actions.kill("coordinator", "w1");
+  assert.equal(ignoredKilled.killed[0]?.name, "w1");
+  assert.equal(ignoredHarness.roster.get("w1")?.status, "killed");
+
+  const ignoredEntries = await ignoredEnv.log();
+  const ignoredMessages = messagesOf(ignoredEntries);
+  assert.equal(requestsFor(ignoredMessages, "session/cancel").length, 1);
+  assert.equal(promptTexts(ignoredMessages).length <= 1, true);
+  const ignoredPosts = await readBoardFile(ignoredHarness.swarmDir);
+  assert.equal(
+    ignoredPosts.some((post) => post.text.includes("should not run")),
+    false,
+  );
+  assert.equal(
+    ignoredPosts.some((post) => post.text.includes("ended its turn without a reply")),
+    false,
+  );
+  const ignoredPid = startsOf(ignoredEntries)[0]?.pid;
+  assert.ok(ignoredPid !== undefined);
+  await waitForDead(ignoredPid);
+
+  const { env: cooperativeEnv, harness: cooperativeHarness } = await withAgyHarness(t, {
     models: ["m1"],
     turns: [{ holdUntilCancel: true }, { updates: [chunk("should not run")] }],
   });
-  await addWorker(harness, { name: "w1", brief: "work", model: "agy#m1" });
+  await addWorker(cooperativeHarness, { name: "w1", brief: "work", model: "agy#m1" });
   await waitFor(
-    () => promptCount(env),
+    () => promptCount(cooperativeEnv),
     (count) => count >= 1,
-    "turn 1's prompt",
+    "w1's turn 1 prompt",
   );
+  await cooperativeHarness.runtime.post("coordinator", "@w1 steer");
+  const cooperativeKilled = await cooperativeHarness.actions.kill("coordinator", "w1");
+  assert.equal(cooperativeKilled.killed[0]?.name, "w1");
+  assert.equal(cooperativeHarness.roster.get("w1")?.status, "killed");
 
-  await harness.runtime.post("coordinator", "@w1 steer");
-  const killed = await harness.actions.kill("coordinator", "w1");
-  assert.equal(killed.killed[0]?.name, "w1");
-  assert.equal(harness.roster.get("w1")?.status, "killed");
-
-  const entries = await env.log();
-  const messages = messagesOf(entries);
-  assert.equal(promptTexts(messages).length <= 1, true);
-  const posts = await readBoardFile(harness.swarmDir);
+  const cooperativeEntries = await cooperativeEnv.log();
+  const cooperativeMessages = messagesOf(cooperativeEntries);
+  assert.equal(requestsFor(cooperativeMessages, "session/cancel").length, 1);
+  assert.equal(promptTexts(cooperativeMessages).length <= 1, true);
+  const cooperativePosts = await readBoardFile(cooperativeHarness.swarmDir);
   assert.equal(
-    posts.some((post) => post.text.includes("should not run")),
+    cooperativePosts.some((post) => post.text.includes("should not run")),
     false,
   );
-  const pid = startsOf(entries)[0]?.pid;
-  assert.ok(pid !== undefined);
-  assert.equal(pidAlive(pid), false);
+  assert.equal(
+    cooperativePosts.some((post) => post.text.includes("ended its turn without a reply")),
+    false,
+  );
+  const cooperativePid = startsOf(cooperativeEntries)[0]?.pid;
+  assert.ok(cooperativePid !== undefined);
+  await waitForDead(cooperativePid);
 });
