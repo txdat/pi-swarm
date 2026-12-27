@@ -1572,7 +1572,7 @@ test("a queued assistant entry is flushed before the next prompt appends its use
   await session.dispose(200);
 });
 
-test("TranscriptView renders terminal stop reasons and usage live for text closed by a tool", {
+test("TranscriptView opened after a finished tool still renders the terminal stop reason", {
   timeout: 30_000,
 }, async (t) => {
   ensureTheme();
@@ -1594,9 +1594,12 @@ test("TranscriptView renders terminal stop reasons and usage live for text close
     totalTokens: 10,
   };
   for (const entry of cases) {
-    const env = await createEnv(t, {
+    const env = await createEnv(t, {});
+    const releaseFile = path.join(env.workspace, "release");
+    await env.setScenario({
       turns: [
         {
+          holdUntilFile: releaseFile,
           updates: [
             {
               sessionUpdate: "tool_call",
@@ -1621,12 +1624,48 @@ test("TranscriptView renders terminal stop reasons and usage live for text close
       ],
     });
     const session = await openSession(t, env);
-    const fake = fakeTranscripts([member("w1")]);
+    const waitingEnds: AssistantMessage[] = [];
+    let fake: ReturnType<typeof fakeTranscripts> | undefined;
+    let toolUpdatedResolve!: () => void;
+    const toolUpdated = new Promise<void>((resolve) => {
+      toolUpdatedResolve = resolve;
+    });
+    const unsubscribe = session.subscribe((event) => {
+      if (
+        event.type === "message_end" &&
+        event.message.role === "toolResult" &&
+        event.message.toolCallId === "c1"
+      ) {
+        toolUpdatedResolve();
+      }
+      if (
+        event.type === "message_end" &&
+        event.message.role === "assistant" &&
+        contentText(event.message) === "Waiting"
+      ) {
+        waitingEnds.push(event.message);
+      }
+      fake?.emit("w1", event);
+    });
+
+    const prompt = session.prompt("go");
+    await toolUpdated;
+    const pending = session.state.streamingMessage;
+    assert.ok(pending !== undefined);
+    assert.equal(contentText(pending), "Waiting");
+    assert.equal(
+      session.messages.some(
+        (message) => message.role === "assistant" && contentText(message) === "Waiting",
+      ),
+      false,
+    );
+
+    fake = fakeTranscripts([member("w1")]);
     fake.setLive("w1", {
       sessionId: session.sessionId,
       messages: session.messages,
-      streaming: undefined,
-      pendingToolCalls: new Set(),
+      streaming: pending,
+      pendingToolCalls: session.state.pendingToolCalls,
     });
     const view = new TranscriptView({
       name: "w1",
@@ -1636,19 +1675,9 @@ test("TranscriptView renders terminal stop reasons and usage live for text close
       keybindings: expandKeys,
       settings: settingsDefaults,
     });
-    const waitingEnds: AssistantMessage[] = [];
-    const unsubscribe = session.subscribe((event) => {
-      fake.emit("w1", event);
-      if (
-        event.type === "message_end" &&
-        event.message.role === "assistant" &&
-        contentText(event.message) === "Waiting"
-      ) {
-        waitingEnds.push(event.message);
-      }
-    });
 
-    await session.prompt("go");
+    await writeFile(releaseFile, "go");
+    await prompt;
     assert.equal(waitingEnds.length, 1);
     const ended = waitingEnds[0];
     assert.ok(ended !== undefined);
