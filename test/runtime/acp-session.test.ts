@@ -13,8 +13,8 @@ import type {
   ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_ACP_AGENTS } from "../../src/runtime/acp-registry.ts";
 import { AcpClient } from "../../src/runtime/acp-client.ts";
+import { DEFAULT_ACP_AGENTS } from "../../src/runtime/acp-registry.ts";
 import {
   type AcpSessionConfig,
   reopenAcpSession,
@@ -1715,8 +1715,16 @@ test("a custom ACP agent in prepend mode runs its command verbatim, omits antigr
 }, async (t) => {
   const env = await createEnv(t, {
     turns: [
-      { updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first reply" } }] },
-      { updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "second reply" } }] },
+      {
+        updates: [
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first reply" } },
+        ],
+      },
+      {
+        updates: [
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "second reply" } },
+        ],
+      },
     ],
   });
   const session = await openSession(t, env, {
@@ -1787,7 +1795,10 @@ test("a configured thinkingConfigId drives set_config_option and an omitted one 
   await effort.setModel(modelForAgent("effort", "m2"));
   await effort.resetThinkingLevel?.();
   await effort.setThinkingLevel("low");
-  const effortOptions = requestsFor(serverMessages(await effortEnv.log()), "session/set_config_option");
+  const effortOptions = requestsFor(
+    serverMessages(await effortEnv.log()),
+    "session/set_config_option",
+  );
   assert.deepEqual(
     effortOptions.map((message) => message.params),
     [

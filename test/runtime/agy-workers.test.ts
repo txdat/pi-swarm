@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { UsageRecord } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import type { UsageRecord } from "@earendil-works/pi-coding-agent";
 import { SwarmSession } from "../../src/extension/session.ts";
 import { type AcpAgentRegistry, DEFAULT_ACP_AGENTS } from "../../src/runtime/acp-registry.ts";
 import { TranscriptFileReader } from "../../src/ui/transcript-source.ts";
@@ -268,11 +268,7 @@ const createSessionHarness = async (
   return { session, usage, coordinatorSwitches, coordinatorCwd };
 };
 
-const waitForState = (
-  session: SwarmSession,
-  name: string,
-  state: string,
-): Promise<unknown> =>
+const waitForState = (session: SwarmSession, name: string, state: string): Promise<unknown> =>
   waitFor(
     () => session.roster.get(name),
     (member) => member !== undefined && member.state === state,
@@ -284,10 +280,7 @@ test("a worker on a configured ACP agent runs its command verbatim, prepends the
 }, async (t) => {
   const env = await createAgyEnv({
     models: ["m1"],
-    turns: [
-      { updates: [chunk("first reply")] },
-      { updates: [chunk("second reply")] },
-    ],
+    turns: [{ updates: [chunk("first reply")] }, { updates: [chunk("second reply")] }],
   });
   t.after(async () => {
     await rm(env.dir, { recursive: true, force: true });
@@ -308,10 +301,7 @@ test("a worker on a configured ACP agent runs its command verbatim, prepends the
     (posts) => posts.some((post) => post.member === "w1" && post.text === "first reply"),
     "the first reply post",
   );
-  assert.deepEqual(
-    firstPosts.find((post) => post.member === "w1")?.mentions,
-    ["coordinator"],
-  );
+  assert.deepEqual(firstPosts.find((post) => post.member === "w1")?.mentions, ["coordinator"]);
 
   await session.actions.post("coordinator", "@w1 follow up");
   await waitFor(
@@ -340,9 +330,7 @@ test("a worker on a configured ACP agent runs its command verbatim, prepends the
   assert.ok(prompts[1]?.includes("follow up"));
   assert.equal(prompts[1]?.includes("Agent Client Protocol (ACP)"), false);
 
-  const replies = (await readBoardFile(session.swarmDir)).filter(
-    (post) => post.member === "w1",
-  );
+  const replies = (await readBoardFile(session.swarmDir)).filter((post) => post.member === "w1");
   assert.equal(replies.length, 2);
   for (const reply of replies) assert.deepEqual(reply.mentions, ["coordinator"]);
 
@@ -377,18 +365,12 @@ test("a custom thinkingConfigId applies explicit and default levels while an omi
     models: ["m1", "m2"],
     levels: ["low", "medium", "high"],
     thinkingConfigId: "reasoning_effort",
-    turns: [
-      { updates: [chunk("w1 reply")] },
-      { updates: [chunk("w1 continued")] },
-    ],
+    turns: [{ updates: [chunk("w1 reply")] }, { updates: [chunk("w1 continued")] }],
   });
   const plainEnv = await createAgyEnv({
     models: ["m1", "m2"],
     levels: ["low", "medium", "high"],
-    turns: [
-      { updates: [chunk("[done] w2 first")] },
-      { updates: [chunk("[done] w2 switched")] },
-    ],
+    turns: [{ updates: [chunk("[done] w2 first")] }, { updates: [chunk("[done] w2 switched")] }],
   });
   t.after(async () => {
     await rm(effortEnv.dir, { recursive: true, force: true });
@@ -424,7 +406,8 @@ test("a custom thinkingConfigId applies explicit and default levels while an omi
   );
   assert.equal(
     requestsFor(effortMessages, "session/set_config_option").some(
-      (message) => (message.params as { configId?: unknown } | undefined)?.configId === "thought_level",
+      (message) =>
+        (message.params as { configId?: unknown } | undefined)?.configId === "thought_level",
     ),
     false,
   );
@@ -489,10 +472,7 @@ test("a custom thinkingConfigId applies explicit and default levels while an omi
   const storedBefore = JSON.parse(
     await readFile(path.join(session.swarmDir, "roster.json"), "utf8"),
   ) as { members: { name: string; model: string | null }[] };
-  assert.equal(
-    storedBefore.members.find((member) => member.name === "w2")?.model,
-    "plain#m2",
-  );
+  assert.equal(storedBefore.members.find((member) => member.name === "w2")?.model, "plain#m2");
   await assert.rejects(
     session.actions.model("coordinator", { name: "w2", model: "plain#m2:high" }),
     (error: unknown) => {
@@ -503,10 +483,7 @@ test("a custom thinkingConfigId applies explicit and default levels while an omi
   const storedAfter = JSON.parse(
     await readFile(path.join(session.swarmDir, "roster.json"), "utf8"),
   ) as { members: { name: string; model: string | null }[] };
-  assert.equal(
-    storedAfter.members.find((member) => member.name === "w2")?.model,
-    "plain#m2",
-  );
+  assert.equal(storedAfter.members.find((member) => member.name === "w2")?.model, "plain#m2");
 });
 
 test("unknown ACP agents, empty models, and cross-agent switches are refused while same-agent switches succeed", {
@@ -772,16 +749,12 @@ test("the built-in agy profile keeps antigravity metadata and thought_level whil
           model: "custom#m1",
         }),
     ],
-    [
-      "coordinator on custom",
-      () => session.actions.model("coordinator", { model: "custom#m1" }),
-    ],
+    ["coordinator on custom", () => session.actions.model("coordinator", { model: "custom#m1" })],
   ];
   for (const [label, attempt] of attempts) {
     await assert.rejects(
       attempt(),
-      (error: unknown) =>
-        error instanceof Error && error.message.includes("custom"),
+      (error: unknown) => error instanceof Error && error.message.includes("custom"),
       label,
     );
   }

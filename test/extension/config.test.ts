@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadUserSettings, resolveSettings, USER_CONFIG_FILE } from "../../src/extension/index.ts";
-import { DEFAULT_ACP_AGENTS, mergeAcpAgents } from "../../src/runtime/acp-registry.ts";
 import type { WatchdogScheduler } from "../../src/extension/watchdog.ts";
+import { DEFAULT_ACP_AGENTS, mergeAcpAgents } from "../../src/runtime/acp-registry.ts";
 import { coordinator, createExtensionHarness, member, writeRoster } from "./fixture.ts";
 
 const fakeScheduler = (timers: { ms: number }[]): WatchdogScheduler => ({
