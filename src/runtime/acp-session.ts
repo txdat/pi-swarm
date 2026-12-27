@@ -194,7 +194,6 @@ interface Turn {
   forceAbort: boolean;
   abortTimer?: ReturnType<typeof setTimeout>;
   abortWaiters: (() => void)[];
-  startIndex: number;
   resolvePrompt: () => void;
 }
 
@@ -225,6 +224,12 @@ export class AcpAgentSession implements WorkerSession {
   #turn: Turn | undefined;
   #isStreaming = false;
   #streaming: StreamingAssistant | undefined;
+  /**
+   * A text message ended by a finished tool but whose `message_end` waits for the next assistant
+   * message or turn settlement, so a final turn's stopReason/usage reaches subscribers in that
+   * message's one end event.
+   */
+  #pendingEnd: AssistantMessage | undefined;
   #persistQueue: WorkerSession["messages"] = [];
   #idleWaiters: (() => void)[] = [];
   #model: WorkerModel;
@@ -310,8 +315,10 @@ export class AcpAgentSession implements WorkerSession {
       content: [{ type: "text", text }],
       timestamp: Date.now(),
     };
-    // Persist before sending the prompt or mutating turn state: a failing append rejects prompt
-    // cleanly without a sent request, a stuck turn, or an unmatched agent_start.
+    // Flush earlier turns' queued entries before this user message, then persist the user message
+    // before sending the prompt or mutating turn state: either failure rejects prompt cleanly
+    // without a sent request, a stuck turn, or an unmatched agent_start, and never reorders entries.
+    this.#flushPersisted(true);
     this.#manager.appendMessage(userMessage as Parameters<SessionManager["appendMessage"]>[0]);
 
     let resolvePrompt: () => void = () => undefined;
@@ -324,7 +331,6 @@ export class AcpAgentSession implements WorkerSession {
       cancelSent: false,
       forceAbort: false,
       abortWaiters: [],
-      startIndex: this.#messages.length,
       resolvePrompt,
     };
     // Acceptance is signaled after the request is written, not when the answer arrives: the
@@ -738,25 +744,33 @@ export class AcpAgentSession implements WorkerSession {
       } else {
         finalMessage = this.#finishStreaming(finalStop, finalUsage, errorMessage);
       }
+    } else if (this.#pendingEnd !== undefined) {
+      const pending = this.#pendingEnd;
+      if (outcome.kind === "response") {
+        if (qualifiesAsFinalText(pending)) {
+          this.#pendingEnd = undefined;
+          pending.stopReason = finalStop;
+          pending.usage = finalUsage;
+          finalMessage = pending;
+          this.#emit({ type: "message_end", message: pending });
+        } else {
+          this.#flushPendingEnd();
+        }
+      } else {
+        this.#pendingEnd = undefined;
+        pending.stopReason = finalStop;
+        pending.usage = finalUsage;
+        if (errorMessage !== undefined) pending.errorMessage = errorMessage;
+        finalMessage = pending;
+        this.#emit({ type: "message_end", message: pending });
+      }
     }
     this.#closeOpenTools();
     if (finalMessage === undefined) {
-      if (outcome.kind === "error") {
-        finalMessage = this.#appendEmptyAssistant(finalStop, finalUsage, errorMessage);
-      } else {
-        const lastText = this.#lastTurnTextMessage(turn);
-        if (lastText !== undefined) {
-          lastText.stopReason = finalStop;
-          lastText.usage = finalUsage;
-          finalMessage = lastText;
-          // This message already emitted message_end with provisional stop/usage when a tool or
-          // messageId ended it; re-emit its finalized metadata so live subscribers match agent_end
-          // and the saved transcript.
-          this.#emit({ type: "message_end", message: lastText });
-        } else {
-          finalMessage = this.#appendEmptyAssistant(finalStop, finalUsage);
-        }
-      }
+      finalMessage =
+        outcome.kind === "error"
+          ? this.#appendEmptyAssistant(finalStop, finalUsage, errorMessage)
+          : this.#appendEmptyAssistant(finalStop, finalUsage);
     }
     this.#flushPersisted();
     // agent_end carries only the turn's last assistant message: it alone holds the turn's usage,
@@ -772,27 +786,27 @@ export class AcpAgentSession implements WorkerSession {
     for (const resolve of this.#idleWaiters.splice(0)) resolve();
   }
 
-  #lastTurnTextMessage(turn: Turn): AssistantMessage | undefined {
-    for (let index = this.#messages.length - 1; index >= turn.startIndex; index -= 1) {
-      const message = this.#messages[index];
-      if (message?.role === "assistant" && qualifiesAsFinalText(message)) return message;
-    }
-    return undefined;
-  }
-
-  #flushPersisted(): void {
+  #flushPersisted(rethrowOnFailure = false): void {
     while (this.#persistQueue.length > 0) {
       const message = this.#persistQueue[0];
       if (message === undefined) break;
       try {
         this.#manager.appendMessage(message as Parameters<SessionManager["appendMessage"]>[0]);
-      } catch {
+      } catch (error) {
         // A persistence failure must not abort turn settlement; stop here so earlier persisted
         // entries are not replayed on a later flush and the rest remain queued.
+        if (rethrowOnFailure) throw error;
         return;
       }
       this.#persistQueue.shift();
     }
+  }
+
+  #flushPendingEnd(): void {
+    const message = this.#pendingEnd;
+    if (message === undefined) return;
+    this.#pendingEnd = undefined;
+    this.#emit({ type: "message_end", message });
   }
 
   #newAssistantMessage(): AssistantMessage {
@@ -806,6 +820,18 @@ export class AcpAgentSession implements WorkerSession {
       stopReason: "stop",
       timestamp: Date.now(),
     };
+  }
+
+  #deferStreamingEnd(): void {
+    const streaming = this.#streaming;
+    if (streaming === undefined) return;
+    this.#streaming = undefined;
+    const message = streaming.message;
+    message.stopReason = streamingStopReason(message);
+    message.usage = zeroUsage();
+    this.#messages.push(message);
+    this.#persistQueue.push(message);
+    this.#pendingEnd = message;
   }
 
   #finishStreaming(stopReason: StopReason, usage: Usage, errorMessage?: string): AssistantMessage {
@@ -843,6 +869,9 @@ export class AcpAgentSession implements WorkerSession {
     if (turn === undefined || turn.done) return;
     const text = chunkText(update);
     if (text === undefined || text.length === 0) return;
+    // A finished tool already ended the previous text message for content; close its deferred end
+    // event before the next assistant message starts.
+    this.#flushPendingEnd();
     const messageId = typeof update.messageId === "string" ? update.messageId : undefined;
     const streaming = this.#streaming;
     if (
@@ -904,6 +933,7 @@ export class AcpAgentSession implements WorkerSession {
     ) as ToolCall["arguments"];
     // A tool_call ends the assistant message being streamed and becomes a toolCall block in it.
     const toolCall: ToolCall = { type: "toolCall", id: toolCallId, name, arguments: args };
+    this.#flushPendingEnd();
     const streaming = this.#streaming;
     if (streaming !== undefined) {
       this.#streaming = undefined;
@@ -942,8 +972,10 @@ export class AcpAgentSession implements WorkerSession {
     const status = typeof update.status === "string" ? update.status : undefined;
     if (status !== "completed" && status !== "failed") return;
     if (this.#streaming !== undefined) {
-      // A finished tool also ends the streamed message, so later text starts another one.
-      this.#finishStreaming(streamingStopReason(this.#streaming.message), zeroUsage());
+      // A finished tool ends the streamed message so later text starts another one, but its
+      // message_end waits for the next assistant message or turn settlement so a final turn's
+      // stopReason and usage are delivered in that one event.
+      this.#deferStreamingEnd();
     }
     this.#pendingTools.delete(toolCallId);
     const isError = status === "failed";
