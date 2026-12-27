@@ -23,6 +23,7 @@ import {
 } from "../workspace/workspace-manager.ts";
 import {
   type AcpAgentRegistry,
+  acpAgentOfModelRef,
   DEFAULT_ACP_AGENTS,
   mergeAcpAgents,
   parseAcpModelRef,
@@ -966,14 +967,10 @@ export class WorkerRuntime {
   ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
     const callerIdentity = caller === COORDINATOR ? undefined : this.#roster.get(caller);
     const { model, thinkingLevel } = await this.#resolveModel(ref);
-    const acpAgentOf = (value: string | null | undefined): string | undefined => {
-      if (value === null || value === undefined) return undefined;
-      const parsed = parseAcpModelRef(value, this.#acpAgents);
-      return parsed.kind === "ok" ? parsed.ref.agent : undefined;
-    };
+    const parsedRequested = parseAcpModelRef(ref, this.#acpAgents);
+    const requestedAgent = parsedRequested.kind === "ok" ? parsedRequested.ref.agent : undefined;
     const assertRuntimeKind = (target: RosterMember): void => {
-      const requestedAgent = acpAgentOf(ref);
-      const currentAgent = acpAgentOf(target.model);
+      const currentAgent = acpAgentOfModelRef(target.model, this.#acpAgents);
       if (target.name === COORDINATOR && requestedAgent !== undefined) {
         throw new Error(
           `the coordinator cannot run on the ACP model "${clipText(ref)}": the coordinator is Pi's own session`,
