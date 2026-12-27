@@ -2072,6 +2072,7 @@ test("killing an ACP worker during an in-flight steering cancel does not repromp
 
   const { env: cooperativeEnv, harness: cooperativeHarness } = await withAgyHarness(t, {
     models: ["m1"],
+    cancelHoldFile: path.join(tmpdir(), `pi-swarm-cancel-hold-${process.pid}-${Date.now()}`),
     turns: [{ holdUntilCancel: true }, { updates: [chunk("should not run")] }],
   });
   await addWorker(cooperativeHarness, { name: "w1", brief: "work", model: "agy#m1" });
@@ -2081,6 +2082,11 @@ test("killing an ACP worker during an in-flight steering cancel does not repromp
     "w1's turn 1 prompt",
   );
   await cooperativeHarness.runtime.post("coordinator", "@w1 steer");
+  await waitFor(
+    () => cooperativeEnv.log(),
+    (entries) => requestsFor(messagesOf(entries), "session/cancel").length >= 1,
+    "the cooperative steering cancel request",
+  );
   const cooperativeKilled = await cooperativeHarness.actions.kill("coordinator", "w1");
   assert.equal(cooperativeKilled.killed[0]?.name, "w1");
   assert.equal(cooperativeHarness.roster.get("w1")?.status, "killed");

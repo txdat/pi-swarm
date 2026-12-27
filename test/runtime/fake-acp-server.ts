@@ -24,6 +24,7 @@ interface Scenario {
   resumeErrorCode?: number;
   resumeErrors?: (string | null)[];
   ignoreCancel?: boolean;
+  cancelHoldFile?: string;
   exitOnStdinCloseMs?: number;
   recordCloseCwd?: boolean;
   ignoreStdinClose?: boolean;
@@ -125,6 +126,15 @@ const runPrompt = async (
     if (promptResponded) return;
     if (scenario.ignoreCancel === true) return;
     promptResponded = true;
+    if (scenario.cancelHoldFile !== undefined) {
+      const holdFile = scenario.cancelHoldFile;
+      void (async () => {
+        while (!existsSync(holdFile)) await sleep(10);
+        respond(id, { stopReason: "cancelled", usage: defaultUsage() });
+        cancelWaiter?.();
+      })();
+      return;
+    }
     respond(id, { stopReason: "cancelled", usage: defaultUsage() });
     cancelWaiter?.();
   };
