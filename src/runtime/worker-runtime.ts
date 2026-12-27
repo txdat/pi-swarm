@@ -278,6 +278,8 @@ export class WorkerRuntime {
   readonly #live = new Map<string, LiveWorker>();
   readonly #revivals = new Map<string, Revival>();
   readonly #hibernating = new Map<string, Promise<boolean>>();
+  /** In-flight session closes per name, surviving removal from `#live` until dispose settles. */
+  readonly #closing = new Map<string, Promise<void>>();
   /** In-flight kills per name, so a second kill cannot bypass the first kill's awaits. */
   readonly #kills = new Map<string, Promise<unknown>>();
   readonly #reserved = new Set<string>();
@@ -822,15 +824,26 @@ export class WorkerRuntime {
       // A failing unsubscribe must not skip closing the session.
     }
     if (this.#live.get(name) === live) this.#live.delete(name);
-    const close = (async () => {
-      if (options?.abort !== false) await abortQuietly(live.session);
-      await disposeQuietly(live.session, options?.graceMs);
-    })();
+    let resolveClose!: () => void;
+    const close = new Promise<void>((resolve) => {
+      resolveClose = resolve;
+    });
     live.closing = close;
+    this.#closing.set(name, close);
+    void (async () => {
+      try {
+        if (options?.abort !== false) await abortQuietly(live.session);
+        await disposeQuietly(live.session, options?.graceMs);
+      } finally {
+        if (this.#closing.get(name) === close) this.#closing.delete(name);
+        resolveClose();
+      }
+    })().catch(() => undefined);
     return close;
   }
 
   async #kill(name: string): Promise<KilledWorker> {
+    if (this.#closed) throw new Error("the swarm is shutting down");
     const member = this.#roster.get(name);
     if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
     if (member.name === COORDINATOR) throw new Error("the coordinator record cannot be killed");
@@ -867,6 +880,8 @@ export class WorkerRuntime {
     // for it before removing the directory underneath a session that may still be writing.
     const hibernating = this.#hibernating.get(name);
     if (hibernating !== undefined) await hibernating.catch(() => undefined);
+    const closingNow = this.#closing.get(name);
+    if (closingNow !== undefined) await closingNow.catch(() => undefined);
 
     let cleanup: CleanupResult = { status: "noop" };
     if (record !== null && !starting) {
@@ -1201,7 +1216,7 @@ export class WorkerRuntime {
         this.#board.park(name, this.#board.counters(name).readSeq, false);
       }
     }
-    const live = [...this.#live.values()];
+    const live = [...this.#live.entries()];
     this.#live.clear();
     const deadlineAt = performance.now() + timeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1211,18 +1226,23 @@ export class WorkerRuntime {
         timer = setTimeout(resolve, timeoutMs);
       });
       const aborts: Promise<void>[] = [];
-      for (const worker of live) {
+      for (const [name, worker] of live) {
         worker.disposed = true;
         try {
           worker.unsubscribe();
         } catch {
           // A failing unsubscribe must not skip closing this worker.
         }
-        let finish: () => void = () => undefined;
+        let resolveClose!: () => void;
         const closing = new Promise<void>((resolve) => {
-          finish = resolve;
+          resolveClose = resolve;
         });
         worker.closing = closing;
+        this.#closing.set(name, closing);
+        const finish = (): void => {
+          if (this.#closing.get(name) === closing) this.#closing.delete(name);
+          resolveClose();
+        };
         closes.push({ worker, finish, started: false });
         aborts.push(abortQuietly(worker.session));
       }
@@ -1718,7 +1738,9 @@ export class WorkerRuntime {
       .filter(
         (member) =>
           member.name !== exclude &&
-          (member.status !== "killed" || this.#hibernating.has(member.name)) &&
+          (member.status !== "killed" ||
+            this.#hibernating.has(member.name) ||
+            this.#closing.has(member.name)) &&
           member.workspaceRecord !== null &&
           isInside(container, member.workspaceRecord.path),
       )
@@ -1736,7 +1758,8 @@ export class WorkerRuntime {
         !record.cleanupPending ||
         this.#starting.has(member.name) ||
         this.#reserved.has(member.name) ||
-        this.#hibernating.has(member.name)
+        this.#hibernating.has(member.name) ||
+        this.#closing.has(member.name)
       ) {
         continue;
       }
@@ -2036,12 +2059,11 @@ export class WorkerRuntime {
     } catch {
       return false;
     }
-    if (!live.disposed) {
-      // Await the close while `#hibernating` still holds this name, so a kill or wake that awaits
-      // the entry never removes the workspace or reopens the session before the old close ends.
-      // A failing dispose is swallowed so the post-dispose park still completes.
-      await this.#beginClose(name, live, { abort: false });
-    }
+    // Await the close while `#hibernating` still holds this name, so a kill or wake that awaits
+    // the entry never removes the workspace or reopens the session before the old close ends,
+    // including a close that started while the roster write was pending.
+    // A failing dispose is swallowed so the post-dispose park still completes.
+    await this.#beginClose(name, live, { abort: false });
     if (
       park === undefined &&
       this.#roster.get(name)?.status === "stopped" &&

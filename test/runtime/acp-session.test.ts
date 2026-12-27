@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -13,13 +13,25 @@ import type {
   ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import { AcpClient } from "../../src/runtime/acp-client.ts";
 import {
   type AcpSessionConfig,
   reopenAcpSession,
   startAcpSession,
 } from "../../src/runtime/acp-session.ts";
 import type { WorkerSession, WorkerThinkingLevel } from "../../src/runtime/worker-session.ts";
+import { PLAIN } from "../../src/ui/overview.ts";
+import { TranscriptView } from "../../src/ui/transcript.ts";
 import { TranscriptFileReader } from "../../src/ui/transcript-source.ts";
+import {
+  ensureTheme,
+  expandKeys,
+  fakeTranscripts,
+  fakeTui,
+  member,
+  settingsDefaults,
+  strip,
+} from "../ui/transcript-fixture.ts";
 
 const FAKE_ACP = fileURLToPath(new URL("./fake-acp-server.ts", import.meta.url));
 
@@ -1356,7 +1368,7 @@ test("a user message persistence failure rejects prompt before sending it or sta
   await session.dispose(200);
 });
 
-test("a turn ending on an already-ended text message re-emits finalized metadata", {
+test("a turn ending on a text message closed by a finished tool delivers finalized metadata once", {
   timeout: 10_000,
 }, async (t) => {
   const env = await createEnv(t, {
@@ -1409,8 +1421,8 @@ test("a turn ending on an already-ended text message re-emits finalized metadata
 
   await session.prompt("go");
   const waitingEnds = assistantEnds.filter((entry) => entry.text === "Waiting");
-  assert.ok(waitingEnds.length >= 1);
-  const finalEnd = waitingEnds.at(-1);
+  assert.equal(waitingEnds.length, 1);
+  const finalEnd = waitingEnds[0];
   assert.ok(finalEnd !== undefined);
   assert.equal(finalEnd.stopReason, "stop");
   assert.deepEqual(finalEnd.usage, {
@@ -1484,4 +1496,204 @@ test("a permission request arriving after the turn settled is answered cancelled
   );
   assert.deepEqual(reply?.result, { outcome: { outcome: "cancelled" } });
   await session.dispose(200);
+});
+
+test("a queued assistant entry is flushed before the next prompt appends its user message", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, {});
+  const releaseFile = path.join(env.workspace, "release");
+  await env.setScenario({
+    turns: [
+      {
+        holdUntilFile: releaseFile,
+        updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "one" } }],
+      },
+      {
+        updates: [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "two" } }],
+      },
+    ],
+  });
+  const session = await openSession(t, env);
+  const sessionFile = session.sessionFile;
+  assert.ok(sessionFile !== undefined);
+  let acceptedResolve!: () => void;
+  const accepted = new Promise<void>((resolve) => {
+    acceptedResolve = resolve;
+  });
+  const first = session.prompt("first", {
+    preflightResult: () => {
+      acceptedResolve();
+    },
+  });
+  await accepted;
+  await waitFor(
+    async () => serverMessages(await env.log()),
+    (messages) => messages.some((message) => message.method === "session/prompt"),
+    "the first prompt request",
+  );
+
+  const backup = `${sessionFile}.backup`;
+  await rename(sessionFile, backup);
+  await mkdir(sessionFile);
+  await writeFile(releaseFile, "go");
+  await first;
+
+  let rejectedPreflight = 0;
+  await assert.rejects(
+    session.prompt("second", {
+      preflightResult: () => {
+        rejectedPreflight += 1;
+      },
+    }),
+  );
+  assert.equal(rejectedPreflight, 0);
+  assert.equal(session.isStreaming, false);
+  assert.deepEqual(
+    session.messages.map((message) => `${message.role}:${contentText(message)}`),
+    ["user:first", "assistant:one"],
+  );
+  const blockedMessages = serverMessages(await env.log());
+  assert.equal(requestsFor(blockedMessages, "session/prompt").length, 1);
+
+  await rm(sessionFile, { recursive: true, force: true });
+  await rename(backup, sessionFile);
+  await session.prompt("second");
+  assert.equal(session.isStreaming, false);
+
+  const reader = new TranscriptFileReader();
+  const transcript = await reader.read(sessionFile);
+  assert.equal(transcript.kind, "messages");
+  if (transcript.kind !== "messages") return;
+  assert.deepEqual(
+    transcript.messages.map((message) => `${message.role}:${contentText(message)}`),
+    ["user:first", "assistant:one", "user:second", "assistant:two"],
+  );
+  await session.dispose(200);
+});
+
+test("TranscriptView renders terminal stop reasons and usage live for text closed by a tool", {
+  timeout: 30_000,
+}, async (t) => {
+  ensureTheme();
+  const cases = [
+    {
+      response: "max_tokens",
+      stop: "length",
+      expected: /Response was truncated before completion\./,
+    },
+    { response: "cancelled", stop: "aborted", expected: /Operation aborted/ },
+    { response: "error", stop: "error", expected: /Error:/ },
+  ] as const;
+  const usage = {
+    inputTokens: 7,
+    outputTokens: 3,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: 10,
+  };
+  for (const entry of cases) {
+    const env = await createEnv(t, {
+      turns: [
+        {
+          updates: [
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: "c1",
+              name: "run_command",
+              rawInput: { CommandLine: "sleep 1" },
+            },
+            {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "s1",
+              content: { type: "text", text: "Waiting" },
+            },
+            {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "c1",
+              status: "completed",
+              content: [{ type: "text", text: "ok" }],
+            },
+          ],
+          response: { stopReason: entry.response, usage },
+        },
+      ],
+    });
+    const session = await openSession(t, env);
+    const fake = fakeTranscripts([member("w1")]);
+    fake.setLive("w1", {
+      sessionId: session.sessionId,
+      messages: session.messages,
+      streaming: undefined,
+      pendingToolCalls: new Set(),
+    });
+    const view = new TranscriptView({
+      name: "w1",
+      source: fake.source,
+      tui: fakeTui(),
+      paint: PLAIN,
+      keybindings: expandKeys,
+      settings: settingsDefaults,
+    });
+    const waitingEnds: AssistantMessage[] = [];
+    const unsubscribe = session.subscribe((event) => {
+      fake.emit("w1", event);
+      if (
+        event.type === "message_end" &&
+        event.message.role === "assistant" &&
+        contentText(event.message) === "Waiting"
+      ) {
+        waitingEnds.push(event.message);
+      }
+    });
+
+    await session.prompt("go");
+    assert.equal(waitingEnds.length, 1);
+    const ended = waitingEnds[0];
+    assert.ok(ended !== undefined);
+    assert.equal(ended.stopReason, entry.stop);
+    assert.deepEqual(ended.usage, {
+      input: 7,
+      output: 3,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: 0,
+      totalTokens: 10,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
+    const rendered = strip(view.render(80)).join("\n");
+    assert.match(rendered, entry.expected);
+
+    unsubscribe();
+    view.dispose();
+    await session.dispose(200);
+  }
+});
+
+test("close(0) and dispose(0) resolve only after the child process is dead", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, { ignoreStdinClose: true });
+  const session = await openSession(t, env);
+  const sessionPid = logPids(await env.log())[0];
+  assert.ok(sessionPid !== undefined);
+  await session.dispose(0);
+  assert.equal(pidAlive(sessionPid), false);
+
+  const clientEnv = await createEnv(t, { ignoreStdinClose: true });
+  const client = await AcpClient.spawn([process.execPath, FAKE_ACP], clientEnv.workspace, {
+    onNotification: () => undefined,
+    onRequest: () => ({ outcome: { outcome: "cancelled" } }),
+    onExit: () => undefined,
+  });
+  await waitFor(
+    async () => logPids(await clientEnv.log()),
+    (pids) => pids.length > 0,
+    "the direct client process start",
+  );
+  const clientPid = logPids(await clientEnv.log())[0];
+  assert.ok(clientPid !== undefined);
+  await client.close(0);
+  assert.equal(pidAlive(clientPid), false);
 });

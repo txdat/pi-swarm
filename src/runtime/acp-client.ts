@@ -253,8 +253,8 @@ export class AcpClient {
 
   /**
    * Close stdin, wait for exit, and send SIGKILL 100 ms before graceMs elapses (at once when less
-   * remains). Idempotent; a later call with a tighter grace pulls the deadlines in. Resolves once
-   * the child has exited (or the grace deadline is reached with only inherited pipes left open).
+   * remains). Idempotent; a later call with a tighter grace pulls the deadlines in. Resolves after
+   * the child has exited; the grace deadline only settles post-exit when inherited pipes stay open.
    */
   close(graceMs = 2000): Promise<void> {
     if (this.#closing !== undefined) {
@@ -322,10 +322,15 @@ export class AcpClient {
 
   #finishDeadline(): void {
     if (this.#exitInfo !== undefined) return;
-    if (!this.#exited) this.#kill();
-    // The child was sent SIGKILL at least 100 ms before the grace; finish with the recorded exit
-    // status so an inherited pipe held by a grandchild cannot extend close past graceMs.
-    this.#finish(this.#exitCode ?? null, this.#exitSignal ?? "SIGKILL");
+    if (!this.#exited) {
+      // Never report an exit before the OS does: send SIGKILL and keep waiting for exit, so a
+      // caller resolving close(0) finds the child already gone.
+      this.#kill();
+      return;
+    }
+    // The child has exited; finish with its recorded status so inherited pipes held by a
+    // grandchild cannot extend close past graceMs.
+    this.#finish(this.#exitCode ?? null, this.#exitSignal ?? null);
   }
 
   #kill(): void {
