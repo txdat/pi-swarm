@@ -358,7 +358,7 @@ test("opens that cannot succeed reject with the cause and leave no process", {
 
   await assert.rejects(
     startAcpSession(
-      { sessionDir: env.sessionDir, command: [missing] },
+      configFor(env, { profile: { ...DEFAULT_ACP_AGENTS.agy, command: [missing] } }),
       { cwd: env.workspace, model: "m1" },
     ),
     (error: unknown) => error instanceof Error && error.message.includes(missing),
