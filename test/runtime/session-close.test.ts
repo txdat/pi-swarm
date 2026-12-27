@@ -670,3 +670,129 @@ test("runtime dispose closes remaining workers when one close throws or rejects"
   await harness.runtime.dispose();
   assert.equal(thirdDisposes, 1);
 });
+
+test("hibernation waits for a close that started while its stop write was pending", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })]),
+    fauxAssistantMessage("settled"),
+  ]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  let startedDispose!: () => void;
+  const disposeStarted = new Promise<void>((resolve) => {
+    startedDispose = resolve;
+  });
+  let releaseDispose!: () => void;
+  const disposeGate = new Promise<void>((resolve) => {
+    releaseDispose = resolve;
+  });
+  session.dispose = () => {
+    startedDispose();
+    return disposeGate;
+  };
+
+  const originalUpdate = harness.roster.update.bind(harness.roster);
+  let pausedResolve!: () => void;
+  const stopPaused = new Promise<void>((resolve) => {
+    pausedResolve = resolve;
+  });
+  let releaseStop!: () => void;
+  const stopGate = new Promise<void>((resolve) => {
+    releaseStop = resolve;
+  });
+  let held = false;
+  harness.roster.update = (name, patch) => {
+    if (!held && name === "w1" && patch.status === "stopped") {
+      held = true;
+      pausedResolve();
+      return stopGate.then(() => originalUpdate(name, patch));
+    }
+    return originalUpdate(name, patch);
+  };
+
+  const reclaim = harness.runtime.reclaimSlots(1);
+  await stopPaused;
+  const disposing = harness.runtime.dispose();
+  await disposeStarted;
+  releaseStop();
+
+  let reclaimSettled = false;
+  void reclaim.then(() => {
+    reclaimSettled = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(reclaimSettled, false);
+
+  releaseDispose();
+  assert.equal(await reclaim, 1);
+  await disposing;
+});
+
+test("kill is rejected while the swarm is shutting down", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("work done")]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  await harness.runtime.shutdown(500);
+  await assert.rejects(harness.actions.kill("coordinator", "w1"), /shutting down/);
+});
+
+test("kill waits for a close already in flight after the live worker was removed", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("work done")]);
+  await addWorker(harness, { name: "w1", brief: "work", workspace: "share" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  const workspacePath = harness.roster.get("w1")?.workspaceRecord?.path;
+  assert.ok(workspacePath !== undefined);
+  let startedDispose!: () => void;
+  const disposeStarted = new Promise<void>((resolve) => {
+    startedDispose = resolve;
+  });
+  let releaseDispose!: () => void;
+  const disposeGate = new Promise<void>((resolve) => {
+    releaseDispose = resolve;
+  });
+  session.dispose = () => {
+    startedDispose();
+    return disposeGate;
+  };
+
+  const disposing = harness.runtime.dispose();
+  await disposeStarted;
+  const kill = harness.actions.kill("coordinator", "w1");
+  let killSettled = false;
+  void kill.then(
+    () => {
+      killSettled = true;
+    },
+    () => {
+      killSettled = true;
+    },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(killSettled, false);
+  assert.equal(existsSync(workspacePath), true);
+
+  releaseDispose();
+  await disposing;
+  const killed = await kill;
+  assert.equal(killed.killed[0]?.workspace.status, "cleaned");
+  assert.equal(await exists(workspacePath), false);
+});
