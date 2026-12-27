@@ -14,12 +14,17 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { AcpClient } from "../../src/runtime/acp-client.ts";
+import { DEFAULT_ACP_AGENTS } from "../../src/runtime/acp-registry.ts";
 import {
   type AcpSessionConfig,
   reopenAcpSession,
   startAcpSession,
 } from "../../src/runtime/acp-session.ts";
-import type { WorkerSession, WorkerThinkingLevel } from "../../src/runtime/worker-session.ts";
+import type {
+  WorkerModel,
+  WorkerSession,
+  WorkerThinkingLevel,
+} from "../../src/runtime/worker-session.ts";
 import { PLAIN } from "../../src/ui/overview.ts";
 import { TranscriptView } from "../../src/ui/transcript.ts";
 import { TranscriptFileReader } from "../../src/ui/transcript-source.ts";
@@ -49,8 +54,10 @@ interface FakeScenario {
   sessionId?: string;
   models?: string[];
   levels?: string[];
+  thinkingConfigId?: string;
   turns?: FakeTurn[];
   resumeError?: string;
+  resumeErrorCode?: number;
   resumeErrors?: (string | null)[];
   ignoreCancel?: boolean;
   exitOnStdinCloseMs?: number;
@@ -141,7 +148,8 @@ const createEnv = async (t: TestContext, scenario: FakeScenario = {}): Promise<A
 
 const configFor = (env: AcpEnv, extra: Partial<AcpSessionConfig> = {}): AcpSessionConfig => ({
   sessionDir: env.sessionDir,
-  command: env.command,
+  agent: "agy",
+  profile: { ...DEFAULT_ACP_AGENTS.agy, command: env.command },
   ...extra,
 });
 
@@ -184,6 +192,12 @@ const modelFor = (id: string): Model<"agy-acp"> => ({
   reasoning: false,
   contextWindow: 0,
   maxTokens: 0,
+});
+
+const modelForAgent = (agent: string, id: string): WorkerModel => ({
+  ...modelFor(id),
+  api: `${agent}-acp`,
+  provider: agent,
 });
 
 const contentText = (message: unknown): string => {
@@ -308,11 +322,7 @@ test("opening a session spawns one ACP process in the workspace with the model a
   const entries = await env.log();
   const starts = entries.filter((entry) => entry.kind === "start");
   assert.equal(starts.length, 1);
-  assert.deepEqual(starts[0]?.argv, [
-    "acp",
-    "--include-default-customizations=false",
-    "--dangerously-skip-permissions",
-  ]);
+  assert.deepEqual(starts[0]?.argv, env.command.slice(2));
   assert.equal(starts[0]?.cwd, env.workspace);
   assert.equal(session.sessionId, "s-1");
 
@@ -348,7 +358,7 @@ test("opens that cannot succeed reject with the cause and leave no process", {
 
   await assert.rejects(
     startAcpSession(
-      { sessionDir: env.sessionDir, command: [missing] },
+      configFor(env, { profile: { ...DEFAULT_ACP_AGENTS.agy, command: [missing] } }),
       { cwd: env.workspace, model: "m1" },
     ),
     (error: unknown) => error instanceof Error && error.message.includes(missing),
@@ -1698,6 +1708,166 @@ test("TranscriptView opened after a finished tool still renders the terminal sto
     view.dispose();
     await session.dispose(200);
   }
+});
+
+test("a custom ACP agent in prepend mode runs its command verbatim, omits antigravity metadata, and prepends the prompt once", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, {
+    turns: [
+      {
+        updates: [
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first reply" } },
+        ],
+      },
+      {
+        updates: [
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "second reply" } },
+        ],
+      },
+    ],
+  });
+  const session = await openSession(t, env, {
+    config: { agent: "custom", profile: { command: env.command } },
+  });
+  assert.equal(session.model?.provider, "custom");
+  assert.equal(session.model?.api, "custom-acp");
+
+  await session.prompt("one");
+  await session.prompt("two");
+
+  const entries = await env.log();
+  const starts = entries.filter((entry) => entry.kind === "start");
+  assert.equal(starts.length, 1);
+  assert.deepEqual(starts[0]?.argv, env.command.slice(2));
+  assert.equal(starts[0]?.argv?.includes("acp"), false);
+  assert.equal(starts[0]?.argv?.includes("--dangerously-skip-permissions"), false);
+
+  const messages = serverMessages(entries);
+  const newParams = requestsFor(messages, "session/new")[0]?.params;
+  assert.ok(newParams !== undefined);
+  assert.equal(Object.hasOwn(newParams, "_meta"), false);
+  const promptTexts = requestsFor(messages, "session/prompt").map(
+    (message) =>
+      (message.params as { prompt?: { text?: string }[] } | undefined)?.prompt?.[0]?.text ?? "",
+  );
+  assert.equal(promptTexts.length, 2);
+  assert.ok(
+    promptTexts[0]?.startsWith(
+      "You are a pi-swarm worker running through the Agent Client Protocol (ACP).",
+    ),
+  );
+  assert.ok(
+    promptTexts[0]?.includes("Your final reply is posted to the swarm board automatically."),
+  );
+  assert.ok(promptTexts[0]?.endsWith("\n\none"), promptTexts[0]);
+  assert.equal(promptTexts[1], "two");
+
+  const userTexts = session.messages
+    .filter((message) => message.role === "user")
+    .map((message) => contentText(message));
+  assert.deepEqual(userTexts, ["one", "two"]);
+  const assistants = session.messages.filter(
+    (message): message is AssistantMessage => message.role === "assistant",
+  );
+  assert.ok(assistants.length >= 2);
+  assert.equal(assistants[0]?.api, "custom-acp");
+  assert.equal(assistants[0]?.provider, "custom");
+  await session.dispose();
+});
+
+test("a configured thinkingConfigId drives set_config_option and an omitted one skips it", {
+  timeout: 10_000,
+}, async (t) => {
+  const effortEnv = await createEnv(t, {
+    models: ["m1", "m2"],
+    levels: ["low", "medium", "high"],
+    thinkingConfigId: "reasoning_effort",
+  });
+  const effort = await openSession(t, effortEnv, {
+    thinkingLevel: "high",
+    config: {
+      agent: "effort",
+      profile: { command: effortEnv.command, thinkingConfigId: "reasoning_effort" },
+      workerThinkingLevel: "medium",
+    },
+  });
+  await effort.setModel(modelForAgent("effort", "m2"));
+  await effort.resetThinkingLevel?.();
+  await effort.setThinkingLevel("low");
+  const effortOptions = requestsFor(
+    serverMessages(await effortEnv.log()),
+    "session/set_config_option",
+  );
+  assert.deepEqual(
+    effortOptions.map((message) => message.params),
+    [
+      { sessionId: "s-1", configId: "reasoning_effort", value: "high" },
+      { sessionId: "s-1", configId: "reasoning_effort", value: "medium" },
+      { sessionId: "s-1", configId: "reasoning_effort", value: "low" },
+    ],
+  );
+  await effort.dispose();
+
+  const plainEnv = await createEnv(t, {
+    models: ["m1", "m2"],
+    levels: ["low", "medium", "high"],
+  });
+  const plain = await openSession(t, plainEnv, {
+    config: {
+      agent: "plain",
+      profile: { command: plainEnv.command },
+      workerThinkingLevel: "medium",
+    },
+  });
+  await plain.setModel(modelForAgent("plain", "m2"));
+  await plain.resetThinkingLevel?.();
+  assert.equal(
+    requestsFor(serverMessages(await plainEnv.log()), "session/set_config_option").length,
+    0,
+  );
+  await plain.dispose();
+});
+
+test("a resume rejected as method not found names the ACP agent and session/resume", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, {
+    sessionId: "s-1",
+    turns: [
+      {
+        updates: [
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "saved" } },
+        ],
+      },
+    ],
+  });
+  const first = await openSession(t, env, {
+    config: { agent: "custom", profile: { command: env.command } },
+  });
+  await first.prompt("one");
+  const sessionFile = first.sessionFile;
+  assert.ok(sessionFile !== undefined);
+  await first.dispose();
+
+  await env.setScenario({
+    sessionId: "s-1",
+    resumeError: "Method not found",
+    resumeErrorCode: -32601,
+    turns: [],
+  });
+  await assert.rejects(
+    reopenAcpSession(configFor(env, { agent: "custom", profile: { command: env.command } }), {
+      cwd: env.workspace,
+      model: "m1",
+      sessionFile,
+    }),
+    (error: unknown) =>
+      error instanceof Error &&
+      error.message.includes("custom") &&
+      error.message.includes("session/resume"),
+  );
+  await waitForAllDead(env);
 });
 
 test("close(0) and dispose(0) resolve only after the child process is dead", {

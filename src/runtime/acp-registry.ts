@@ -1,0 +1,175 @@
+import { thinkingSuffix, type WorkerThinkingLevel } from "./worker-session.ts";
+
+export type AcpSystemPromptMode = "antigravity-meta" | "prepend";
+
+export interface AcpAgentProfile {
+  command: readonly string[];
+  systemPromptMode?: AcpSystemPromptMode;
+  thinkingConfigId?: string;
+}
+
+export type AcpAgentRegistry = Readonly<Record<string, AcpAgentProfile>>;
+
+/** The built-in `agy` preset is the sole default here; all other agents come from configuration. */
+export const DEFAULT_ACP_AGENTS: AcpAgentRegistry = {
+  agy: {
+    command: [
+      "agy",
+      "acp",
+      "--include-default-customizations=false",
+      "--dangerously-skip-permissions",
+    ],
+    systemPromptMode: "antigravity-meta",
+    thinkingConfigId: "thought_level",
+  },
+};
+
+export interface AcpModelRef {
+  agent: string;
+  model: string;
+  thinkingLevel?: WorkerThinkingLevel;
+}
+
+export type AcpModelRefResult =
+  | { kind: "none" }
+  | { kind: "ok"; ref: AcpModelRef }
+  | { kind: "empty_model"; agent: string }
+  | { kind: "unknown_agent"; agent: string; configured: string[] };
+
+/**
+ * Parses an external-runtime reference `<agent>#<model>[:<thinking>]`. A reference without `#`
+ * belongs to Pi. Unknown `<agent>#...` prefixes are rejected explicitly instead of falling through
+ * to Pi's provider error: Pi model IDs never use `#` as a provider separator, so a typo such as
+ * `claud#sonnet` gets an actionable message listing the configured agents. `Object.hasOwn` keeps
+ * names like `constructor` from matching inherited properties on the registry object.
+ */
+export const parseAcpModelRef = (ref: string, registry: AcpAgentRegistry): AcpModelRefResult => {
+  const hash = ref.indexOf("#");
+  if (hash < 0) return { kind: "none" };
+  const agent = ref.slice(0, hash);
+  const rest = ref.slice(hash + 1);
+  if (agent.length === 0 || !Object.hasOwn(registry, agent)) {
+    return { kind: "unknown_agent", agent, configured: Object.keys(registry).sort() };
+  }
+  if (rest.length === 0) return { kind: "empty_model", agent };
+  const suffix = thinkingSuffix(rest);
+  if (suffix === undefined) return { kind: "ok", ref: { agent, model: rest } };
+  if (suffix.base.length === 0) return { kind: "empty_model", agent };
+  return { kind: "ok", ref: { agent, model: suffix.base, thinkingLevel: suffix.thinkingLevel } };
+};
+
+/**
+ * Returns the ACP agent of an existing or persisted reference for runtime-kind checks. Every
+ * `#`-bearing reference belongs to an ACP runtime, even when its agent was removed from the
+ * registry or its model part is empty, so a stopped ACP worker is never mistaken for a Pi worker.
+ * Newly requested references are still validated strictly at `knownModel`/`#resolveModel`.
+ */
+export const acpAgentOfModelRef = (
+  ref: string | null | undefined,
+  registry: AcpAgentRegistry,
+): string | undefined => {
+  if (ref === null || ref === undefined) return undefined;
+  const parsed = parseAcpModelRef(ref, registry);
+  if (parsed.kind === "none") return undefined;
+  return parsed.kind === "ok" ? parsed.ref.agent : parsed.agent;
+};
+
+/**
+ * Merges configured profiles over the built-in defaults with whole-profile replacement per agent:
+ * overriding an agent supplies its full profile and unmentioned agents keep their defaults. A
+ * field-by-field merge or an argv-only map cannot express `thinkingConfigId` or
+ * `systemPromptMode` for non-`agy` CLIs.
+ */
+export const mergeAcpAgents = (
+  ...overrides: (AcpAgentRegistry | undefined)[]
+): AcpAgentRegistry => {
+  let merged: AcpAgentRegistry = { ...DEFAULT_ACP_AGENTS };
+  for (const override of overrides) {
+    if (override === undefined) continue;
+    merged = { ...merged, ...override };
+  }
+  return merged;
+};
+
+const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
+const keyLabel = (agent: string): string =>
+  /^[A-Za-z0-9_$]+$/.test(agent) ? `acpAgents.${agent}` : `acpAgents[${JSON.stringify(agent)}]`;
+
+const validCommand = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) &&
+  value.length > 0 &&
+  value.every((entry) => typeof entry === "string" && entry.trim().length > 0);
+
+const isSystemPromptMode = (value: unknown): value is AcpSystemPromptMode =>
+  value === "antigravity-meta" || value === "prepend";
+
+const validThinkingConfigId = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
+
+export interface AcpAgentsValidation {
+  agents: AcpAgentRegistry;
+  warnings: string[];
+}
+
+/**
+ * Validates the `acpAgents` document value entry by entry: an invalid entry warns and is ignored
+ * without breaking valid entries or the built-in `agy` default.
+ */
+export const validateAcpAgents = (value: unknown): AcpAgentsValidation => {
+  if (!isPlainObject(value)) {
+    return {
+      agents: {},
+      warnings: ['ignoring "acpAgents": expected an object mapping agent names to profiles'],
+    };
+  }
+  const agents: Record<string, AcpAgentProfile> = {};
+  const warnings: string[] = [];
+  for (const [agent, rawProfile] of Object.entries(value)) {
+    const label = keyLabel(agent);
+    if (!AGENT_NAME.test(agent)) {
+      warnings.push(`ignoring "${label}": agent name must match /^[a-z0-9][a-z0-9_-]*$/`);
+      continue;
+    }
+    if (!isPlainObject(rawProfile)) {
+      warnings.push(`ignoring "${label}": expected a profile object`);
+      continue;
+    }
+    if (!validCommand(rawProfile.command)) {
+      warnings.push(`ignoring "${label}": command must be a non-empty array of non-empty strings`);
+      continue;
+    }
+    if (
+      rawProfile.systemPromptMode !== undefined &&
+      !isSystemPromptMode(rawProfile.systemPromptMode)
+    ) {
+      warnings.push(
+        `ignoring "${label}": systemPromptMode must be "antigravity-meta" or "prepend"`,
+      );
+      continue;
+    }
+    if (
+      rawProfile.thinkingConfigId !== undefined &&
+      !validThinkingConfigId(rawProfile.thinkingConfigId)
+    ) {
+      warnings.push(`ignoring "${label}": thinkingConfigId must be a non-empty string`);
+      continue;
+    }
+    agents[agent] = {
+      command: [...rawProfile.command],
+      ...(rawProfile.systemPromptMode === undefined
+        ? {}
+        : { systemPromptMode: rawProfile.systemPromptMode }),
+      ...(rawProfile.thinkingConfigId === undefined
+        ? {}
+        : { thinkingConfigId: rawProfile.thinkingConfigId }),
+    };
+  }
+  return { agents, warnings };
+};

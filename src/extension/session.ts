@@ -2,6 +2,12 @@ import { mkdir, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/prom
 import path from "node:path";
 import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { type BoardPost, BoardStore, detail } from "../board/board-store.ts";
+import {
+  type AcpAgentRegistry,
+  acpAgentOfModelRef,
+  mergeAcpAgents,
+  parseAcpModelRef,
+} from "../runtime/acp-registry.ts";
 import { authorize, DEFAULT_MAX_DEPTH, type SwarmAction } from "../runtime/authorization.ts";
 import {
   clipText,
@@ -35,7 +41,6 @@ import {
   WorkerRuntime,
 } from "../runtime/worker-runtime.ts";
 import {
-  parseAgyModelRef,
   resolveModelRef,
   type WorkerContextFiles,
   type WorkerExtensions,
@@ -76,6 +81,7 @@ export interface SwarmSessionOptions {
   workerSkills?: WorkerSkills;
   workerContextFiles?: WorkerContextFiles;
   workerThinkingLevel?: WorkerThinkingLevel;
+  acpAgents?: AcpAgentRegistry;
   watchdogIntervalMs?: number;
   watchdogScheduler?: WatchdogScheduler;
   shutdownTimeoutMs: number;
@@ -221,6 +227,7 @@ export interface SwarmActionsDeps {
   coordinatorSessionFile?: () => string | undefined;
   setCoordinatorModel: (ref: string) => Promise<boolean>;
   maxLiveWorkers?: number;
+  acpAgents?: AcpAgentRegistry;
   endCoordinatorCatchUp?: () => void;
 }
 
@@ -229,6 +236,11 @@ export interface SwarmActionsDeps {
  * authorization, group addressing/kill, capacity, model validation, and clean-leaf forking.
  */
 export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
+  const acpAgents = mergeAcpAgents(deps.acpAgents);
+  const requestedAcpAgent = (ref: string): string | undefined => {
+    const parsed = parseAcpModelRef(ref, acpAgents);
+    return parsed.kind === "ok" ? parsed.ref.agent : undefined;
+  };
   const actor = (name: string): RosterMember => {
     const member = deps.roster.get(name);
     if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
@@ -262,11 +274,28 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
    * exactly, so the runtime, `roster.json`, revival, and inheriting helpers never re-resolve an id.
    */
   const knownModel = (ref: string): { canonical: string; bare: string } => {
-    // An external-runtime reference keeps its prefix in the canonical form so revival and every
-    // later lookup route the same way; agy validates the model ID and level when it opens.
-    if (parseAgyModelRef(ref) !== undefined) return { canonical: ref, bare: ref };
-    if (ref.startsWith("agy#")) {
-      throw new Error(`model "${clipText(ref)}" needs a model name after "agy#"`);
+    const parsedAcp = parseAcpModelRef(ref, acpAgents);
+    if (parsedAcp.kind === "unknown_agent") {
+      throw new Error(
+        `model "${clipText(ref)}" names unknown ACP agent "${clipText(parsedAcp.agent)}"; configured ACP agents: ${parsedAcp.configured.join(", ")}`,
+      );
+    }
+    if (parsedAcp.kind === "empty_model") {
+      throw new Error(`model "${clipText(ref)}" needs a model name after "${parsedAcp.agent}#"`);
+    }
+    if (parsedAcp.kind === "ok") {
+      const profile = acpAgents[parsedAcp.ref.agent];
+      // Reject an unsupported explicit level before any mutation so the request is never silently
+      // ignored and no unrevivable reference is written to roster.json.
+      if (parsedAcp.ref.thinkingLevel !== undefined && profile?.thinkingConfigId === undefined) {
+        throw new Error(
+          `model "${clipText(ref)}" asks for thinking level "${parsedAcp.ref.thinkingLevel}", but ACP agent "${clipText(parsedAcp.ref.agent)}" has no thinkingConfigId`,
+        );
+      }
+      // An external-runtime reference keeps its prefix in the canonical form so revival and every
+      // later lookup route the same way; the ACP server validates the model ID and level when it
+      // opens.
+      return { canonical: ref, bare: ref };
     }
     const models = deps.availableModels();
     const resolution = resolveModelRef(ref, models);
@@ -342,25 +371,26 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         decide({ action: "add", caller: callerMember, spawnName: name });
       }
       const model = resolveModel(input.model ?? callerMember.model, caller);
-      const modelIsAgy = parseAgyModelRef(model) !== undefined;
-      if (modelIsAgy) {
+      const modelAgent = requestedAcpAgent(model);
+      if (modelAgent !== undefined) {
         if (input.fork !== undefined) {
           throw new Error(
-            `cannot fork into the agy model "${clipText(model)}": agy workers start a fresh session`,
+            `cannot fork into the ACP model "${clipText(model)}": ACP workers start a fresh session`,
           );
         }
         const monitorName = names.find((name) => isMonitorName(name));
         if (monitorName !== undefined) {
           throw new Error(
-            `cannot add monitor "${clipText(monitorName)}" on the agy model "${clipText(model)}": an agy worker posts its reply every turn and would wake its spawner`,
+            `cannot add monitor "${clipText(monitorName)}" on the ACP model "${clipText(model)}": an ACP worker posts its reply every turn and would wake its spawner`,
           );
         }
       }
       if (input.fork !== undefined) {
         const sourceMember = deps.roster.get(input.fork);
-        if (sourceMember?.model != null && parseAgyModelRef(sourceMember.model) !== undefined) {
+        const sourceAgent = acpAgentOfModelRef(sourceMember?.model, acpAgents);
+        if (sourceAgent !== undefined) {
           throw new Error(
-            `cannot fork from agy worker "${clipText(input.fork)}": its agy history is not interchangeable with a Pi worker's`,
+            `cannot fork from ${sourceAgent} worker "${clipText(input.fork)}": its ${sourceAgent} history is not interchangeable with a Pi worker's`,
           );
         }
       }
@@ -504,18 +534,18 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         throw new Error(`"${clipText(caller)}" has no model to switch to: pass model`);
       }
       const { canonical: ref, bare } = knownModel(rawRef);
-      const requestedAgy = parseAgyModelRef(ref) !== undefined;
-      if (target.name === COORDINATOR && requestedAgy) {
+      const requestedAgent = requestedAcpAgent(ref);
+      if (target.name === COORDINATOR && requestedAgent !== undefined) {
         throw new Error(
-          `the coordinator cannot run on the agy model "${clipText(ref)}": the coordinator is Pi's own session`,
+          `the coordinator cannot run on the ACP model "${clipText(ref)}": the coordinator is Pi's own session`,
         );
       }
-      if (
-        target.name !== COORDINATOR &&
-        (target.model !== null && parseAgyModelRef(target.model) !== undefined) !== requestedAgy
-      ) {
+      const currentAgent = acpAgentOfModelRef(target.model, acpAgents);
+      // Persisted session ids belong to the originating ACP server and cannot be resumed by a
+      // different CLI process, so switching is allowed only between Pi models or within one ACP agent.
+      if (target.name !== COORDINATOR && requestedAgent !== currentAgent) {
         throw new Error(
-          `cannot switch "${clipText(target.name)}" between agy and Pi models: their session histories are not interchangeable; add a new worker instead`,
+          `cannot switch "${clipText(target.name)}" between ${currentAgent ?? "Pi"} and ${requestedAgent ?? "Pi"} models: their session histories are not interchangeable; add a new worker instead`,
         );
       }
 
@@ -757,6 +787,7 @@ export class SwarmSession {
       ...(options.workerThinkingLevel === undefined
         ? {}
         : { workerThinkingLevel: options.workerThinkingLevel }),
+      ...(options.acpAgents === undefined ? {} : { acpAgents: options.acpAgents }),
       ...(options.maxLiveWorkers === undefined ? {} : { maxLiveWorkers: options.maxLiveWorkers }),
       ...(options.recordUsage === undefined ? {} : { recordUsage: options.recordUsage }),
       customTools: (name) => {
@@ -791,6 +822,7 @@ export class SwarmSession {
       coordinatorSessionFile: options.coordinatorSessionFile,
       setCoordinatorModel: options.setCoordinatorModel,
       maxLiveWorkers: options.maxLiveWorkers,
+      ...(options.acpAgents === undefined ? {} : { acpAgents: options.acpAgents }),
       endCoordinatorCatchUp: options.endCoordinatorCatchUp,
     });
 
