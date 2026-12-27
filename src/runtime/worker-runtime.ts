@@ -1022,8 +1022,10 @@ export class WorkerRuntime {
     live.switching = true;
     try {
       const previousModel = live.session.model;
+      let modelChanged = false;
       try {
         await live.session.setModel(model);
+        modelChanged = true;
         // A kill of the target or of the caller may have landed while the model was being set.
         if (live.disposed || this.#roster.get(name)?.status !== "active") {
           throw new Error(
@@ -1054,15 +1056,20 @@ export class WorkerRuntime {
         }
       } catch (error) {
         // `setModel` itself applies a default thinking level before returning; if that or the
-        // explicit suffix throws, restore the previous model so the live and roster models agree.
-        const current = live.session.model;
-        if (
-          !live.disposed &&
-          previousModel !== undefined &&
-          (current?.provider !== previousModel.provider || current?.id !== previousModel.id)
-        ) {
-          await live.session.setModel(previousModel).catch(() => undefined);
-          if (live.acp) {
+        // explicit suffix throws, restore the previous model and level so the live and roster
+        // models agree. ACP `setModel` clears the level even when the model id is unchanged, so
+        // that level still needs restoring after a failed same-model switch.
+        if (!live.disposed && previousModel !== undefined) {
+          let restoreLevel = live.acp && modelChanged;
+          const current = live.session.model;
+          if (current?.provider !== previousModel.provider || current?.id !== previousModel.id) {
+            try {
+              await live.session.setModel(previousModel);
+            } catch {
+              restoreLevel = false;
+            }
+          }
+          if (restoreLevel) {
             const previousLevel =
               previousRef === null ? undefined : parseAgyModelRef(previousRef)?.thinkingLevel;
             if (previousLevel !== undefined) {
@@ -1070,7 +1077,9 @@ export class WorkerRuntime {
                 .then(() => live.session.setThinkingLevel(previousLevel))
                 .catch(() => undefined);
             } else {
-              await Promise.resolve(live.session.resetThinkingLevel?.()).catch(() => undefined);
+              await Promise.resolve()
+                .then(() => live.session.resetThinkingLevel?.())
+                .catch(() => undefined);
             }
           }
         }
@@ -1467,6 +1476,7 @@ export class WorkerRuntime {
       const reply = live.reply;
       live.reply = null;
       if (reply !== undefined) {
+        const turn = live.turn;
         const target = this.#reportTarget(name);
         const text =
           reply !== null && reply.length > 0
@@ -1482,7 +1492,9 @@ export class WorkerRuntime {
           }
           throw error;
         }
-        if (live.disposed) return;
+        // A mention may have started the next turn while the reply write was pending; do not let
+        // this settled turn's continuation wait, auto-park, or flush wakes against that turn.
+        if (live.disposed || live.turn !== turn) return;
       }
     }
     // Prune first, so catch-up decides whether to keep watching from unread posts only.

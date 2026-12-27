@@ -941,6 +941,42 @@ test("a delayed ACP reply post does not clobber the next turn's done flag", {
   assert.equal((await row(harness, "w1")).state, "waiting");
 });
 
+test("a delayed agy reply post does not park while the next turn is failing", {
+  timeout: 15_000,
+}, async (t) => {
+  const { harness } = await withAgyHarness(t, {
+    turns: [{ updates: [chunk("[done] one")] }, { promptError: "boom" }],
+  });
+  const replyGate = holdBoardPost(
+    harness,
+    (input) => input.member === "w1" && input.text === "[done] one",
+  );
+  const failureGate = holdBoardPost(
+    harness,
+    (input) => input.member === "w1" && input.text.includes("failed and is waiting"),
+  );
+  t.after(replyGate.release);
+  t.after(failureGate.release);
+  await addWorker(harness, { name: "w1", brief: "one", model: "agy#m1" });
+  await replyGate.held;
+
+  await harness.runtime.post("coordinator", "@w1 two");
+  await failureGate.held;
+  assert.equal(harness.board.isParked("w1"), false);
+  replyGate.release();
+  await postFrom(harness, "w1", (post) => post.text === "[done] one", "the delayed first reply");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(harness.board.isParked("w1"), false);
+
+  failureGate.release();
+  await postFrom(
+    harness,
+    "w1",
+    (post) => post.text.includes("failed and is waiting"),
+    "the failure report",
+  );
+});
+
 test("killing an agy worker while its reply post is pending writes no handler error", {
   timeout: 10_000,
 }, async (t) => {
@@ -1026,6 +1062,41 @@ test("an unbriefed agy worker with a missing session file revives with a fresh s
   assert.equal(
     promptTexts(secondMessages).some((text) => text.includes("SECRET-BRIEF")),
     true,
+  );
+});
+
+test("a failed same-model agy switch restores the previous thinking level", {
+  timeout: 15_000,
+}, async (t) => {
+  const { env, harness } = await withAgyHarness(t, {
+    models: ["m1"],
+    levels: ["low", "medium"],
+    turns: [{ updates: [chunk("[done] one")] }, { updates: [chunk("[done] two")] }],
+  });
+  await addWorker(harness, { name: "w1", brief: "one", model: "agy#m1:medium" });
+  await postFrom(harness, "w1", (post) => post.text === "[done] one", "the first reply");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  await assert.rejects(
+    harness.actions.model("coordinator", { name: "w1", model: "agy#m1:xhigh" }),
+    /not offered/i,
+  );
+  assert.equal((await row(harness, "w1")).model, "agy#m1:medium");
+  await harness.runtime.post("coordinator", "@w1 two");
+  await postFrom(harness, "w1", (post) => post.text === "[done] two", "the next reply");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const entries = await env.log();
+  const starts = startsOf(entries);
+  assert.equal(starts.length, 1);
+  const pid = starts[0]?.pid;
+  assert.ok(pid !== undefined);
+  const messages = messagesOf(entries, pid);
+  assert.deepEqual(
+    requestsFor(messages, "session/set_config_option").map(
+      (message) => (message.params as { value?: unknown } | undefined)?.value,
+    ),
+    ["medium", "xhigh", "medium"],
   );
 });
 
