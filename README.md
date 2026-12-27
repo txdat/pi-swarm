@@ -1,40 +1,19 @@
 # pi-swarm
 
-A standalone, thin [Pi](https://pi.dev) package adapting Antigravity's (`agy`) native swarm model to `@earendil-works/pi-coding-agent` (1.10.0+) using Pi's in-process SDK (`createAgentSession`).
+A standalone, thin [Pi](https://pi.dev) package that brings Antigravity's (`agy`) native swarm model to `@earendil-works/pi-coding-agent` (1.10.0+) — coordinate named parallel workers over a shared message board, with isolated Git workspaces, a live TUI overview, and optional external ACP CLI workers.
 
-## Features
+## Quick Start
 
-- **Coordinator + Named Workers (`swarm`):** Spawn single, homogeneous (`n`), or sharded (`tasks`) workers — batches spawn up to 4 concurrently while preserving brief order and avoiding duplicate workspace paths in batch output; address or kill a numbered pool by prefix (`@<prefix>`, `kill({ name: "<prefix>" })`); inspect `status` (aligned columns including `from` lineage `<spawner>(d<depth>)`, real coordinator state, and each worker's workspace path); list `models` (session scope, or full registry with `all: true`); switch `model` at runtime (omitted `name` targets caller, omitted `model` uses caller's model; a `provider/id` or model id, with an optional `:<thinking>` suffix, sets that worker's thinking level); set swarm `title`; reuse cleaned `killed` names; delegate bounded helper workers that inherit their spawner's workspace.
-- **Flat Shared Message Board (`post_message`, `read_board`, `swarm_wait`):** Durable group-committed append-only JSONL board with torn-tail recovery, monotonic `#seq`, markdown/punctuation-tolerant `@name` / `@<prefix>` / `@all` / `@coordinator` addressing (a worker's `[done]` post also reaches its spawner), `head`/`cursor`-aware O(log N + result) reads, `2000`-char `post_message` cap (longer posts move to a `notes/<seq>.md` file behind a `read <path>` stub, delivered whole up to 10,000 chars to the member it names or, for a `[done]` result, the spawner), cursor-floored `swarm_wait`, and `25`-post `swarm_wait` burst cap, compact text tool outputs, auto-park on turn settle, ~150 ms coordinator wake coalescing, and a single unified reactive wakeup router with zero per-turn `roster.json` disk writes.
-- **Workspace Isolation (`inherit` / `share` / `branch`):** Run workers in the spawner's directory, a detached Git worktree (`share`), or an isolated local Git clone (`branch`), with containment-checked cleanup on `kill` and open-time retry for locked paths.
-- **Conversation Forking (`fork`):** Branch a new worker from the coordinator's or another member's persisted session via `SessionManager.forkFrom` with automatic clean-leaf settlement.
-- **External `agy` Workers (`agy#`):** Write a worker's model as `agy#<model>[:<thinking>]` to run it on the user's `agy` CLI over ACP instead of Pi. Its turn's last reply text is posted automatically to its spawner (or the coordinator once the spawner is killed), unchanged and mentioning only that target; an empty turn posts one notice there; there is no fallback to Pi and `models` never lists `agy#` references; `fork` into or from an `agy#` worker, switching between Pi and `agy#`, an `agy#` coordinator, and `agy#` monitors are refused before anything changes; every turn records its tokens at zero cost; saved transcripts, revival, hibernation, and `agy#`-to-`agy#` model switches keep working.
-- **Reload Durability & Clean Quit:** Reload, switch, or fork keeps the board and roster (persisting `readSeq` and park state for workers and coordinator), transitioning live workers to `stopped` for automatic revival and unread delivery on restart; a clean `quit` prunes managed workspaces and removes the session directory.
-- **Lean TUI Overview & Bundled Skills:** `/swarm` slash command, reactive 1-line compact widget (zero polling timers), `/swarm` overlay grouping workers by `plan.json` outcome `threads`, and bundled `swarm`, `swarm-pane`, and `swarm-monitor` skills (name-based `monitor`/`monitor-N` with a 3-minute dormant/resume watchdog).
-
-## Requirements
-
-- Node.js 24+
-- Pi (`@earendil-works/pi-coding-agent`) 1.10.0+
-- Git (required for `workspace: "share"` and `workspace: "branch"`)
-
-## Install
-
-The package ships plain ESM JavaScript in `dist/`, built from `src/`; `package.json` points `pi.extensions` at `./dist/extension/index.js`.
+**Requirements:** Node.js 24+, Pi (`@earendil-works/pi-coding-agent`) 1.10.0+, and Git (for `share`/`branch` workspaces).
 
 ```sh
-# Local checkout — `npm install` installs the typecheck SDK into devtools/ and runs the build (prepare)
+# Install from a local checkout (`npm install` runs the build via `prepare`)
 npm install
-npm run build
 pi install .
 
-# Or try for a single session (same build requirement)
+# Or try for a single session
 pi -e .
 ```
-
-npm sources publish `dist/` and git sources build it, both through `prepare`, so no extra step is needed there. The Pi packages are optional peers that the host provides: they are never installed into this package's `node_modules`, where they would shadow the host's own copy. The SDK that typecheck and tests use lives in `devtools/node_modules` instead (`npm run devtools`; `npm run build`, `typecheck`, and `test` install it automatically when missing). After editing `src/`, run `npm run build` again before `pi install .`, `pi -e .`, or `/reload`.
-
-## Usage
 
 Inside an interactive Pi session:
 
@@ -44,53 +23,90 @@ Inside an interactive Pi session:
 alt+s             # Open the same overlay while a swarm is active
 ```
 
-In the overlay, `↑`/`↓` select a worker, `enter` opens its read-only transcript (live while it streams, from its saved session file once it is stopped or killed; `↑`/`↓`/`PgUp`/`PgDn` and the mouse wheel scroll it, the `app.tools.expand` key expands tool rows, `escape` goes back), `r` refreshes `plan.json`, `PgUp`/`PgDn` and the mouse wheel scroll, and `escape` closes it. The overlay shows one compact page: a header with the title, live counts, and newest `#seq`; the goal on one line; the roster grouped by `plan.json` outcome `threads` (falling back to a flat roster) with state marks (`●` working, `○` waiting, `■` stopped, `✗` killed, `◌` spawning) and models; and the last six board posts with clickable `Screenshot:` links. The compact widget above the editor updates reactively on board/roster events (no polling timer), and the footer status shows the newest board post.
+## Key Features
 
-`swarm` and the board tools (`post_message`, `read_board`, `swarm_wait`) are active from the start, so starting or ending a swarm never changes the tool list and the provider's cached prompt prefix survives. Ending a turn auto-parks the coordinator or worker (mentions-only unless an explicit `swarm_wait` is already registered), so the next `@mention` wakes it immediately. A worker's reply reaches no one, so one that auto-parks without ever having posted gets a one-time notice to its spawner instead of leaving it waiting; a worker that means to wait calls `swarm_wait`.
+- **Named parallel workers (`swarm`):** Spawn single, homogeneous (`n`), or sharded (`tasks`) workers (up to 4 concurrently); address or kill pools by prefix (`@<prefix>`, `kill({ name: "<prefix>" })`); inspect status, list/switch models (`:<thinking>` supported), set titles, reuse cleaned `killed` names, and spawn bounded helper workers.
+- **Shared append-only board (`post_message`, `read_board`, `swarm_wait`):** Monotonic `#seq` JSONL log with `@name`/`@<prefix>`/`@all`/`@coordinator` addressing, `[done]` auto-waking the spawner, automatic `notes/<seq>.md` offloading above `2,000` chars (inline delivery up to `10,000` chars), auto-park on turn settle, mid-turn steering, and ~150 ms coordinator wake coalescing.
+- **Workspace isolation (`inherit` / `share` / `branch`):** Run workers in the spawner's cwd, a detached Git worktree (`share`), or an isolated local Git clone (`branch`), with containment-checked cleanup on `kill` and `quit`.
+- **Conversation forking (`fork`):** Branch a new Pi worker from the coordinator or another member's persisted session instead of starting cold.
+- **External ACP workers (`<agent>#`):** Run workers on `agy` (built in) or any configured ACP CLI over stdio with automatic reply posting and mid-turn cancel-and-reprompt steering.
+- **Reload durability & clean quit:** `reload`, `new`, `resume`, and `fork` preserve the board, roster, and worktrees (`stopped` workers revive on the next mention); `quit` prunes managed workspaces and removes the session directory.
+- **Lean TUI & bundled skills:** Reactive 1-line widget (zero polling timers), `/swarm` overlay with `plan.json` outcome threads and read-only worker transcripts, plus bundled `swarm`, `swarm-pane`, and `swarm-monitor` skills.
+
+## Usage
+
+`swarm` and the board tools (`post_message`, `read_board`, `swarm_wait`) are active from session start so starting or ending a swarm never invalidates the provider's prompt cache. Ending a turn auto-parks the coordinator or worker at zero idle cost until the next `@mention` arrives (call `swarm_wait({ mentions_only: false })` to wake on any post).
+
+### `/swarm` Overlay Controls
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | Select a worker (or scroll a line inside a transcript) |
+| `enter` | Open the selected worker's read-only transcript (live or from saved session file, last 200 messages) |
+| `PgUp` / `PgDn` / wheel | Scroll overview or transcript (mouse wheel works in Pi's fullscreen mode) |
+| `app.tools.expand` | Expand or collapse tool rows inside a transcript (`ctrl+o` by default) |
+| `r` | Reload `<swarmDir>/plan.json` |
+| `esc` | Return from transcript to overview, or close the overlay |
+
+The overlay shows the swarm header, `plan.json` goal and outcome `threads` (falling back to a flat roster) with state marks (`●` working, `○` waiting, `■` stopped, `✗` killed, `◌` spawning), and the last six board posts with clickable `Screenshot:` links.
+
+## External ACP Workers (`<agent>#`)
+
+Write a worker's `model` as `<agent>#<model>[:<thinking>]` to run it on an Agent Client Protocol (ACP) CLI over stdio instead of Pi:
+
+- **Built-in `agy#`:** `agy#<model>[:<thinking>]` works out of the box with zero configuration using the user's `agy` CLI.
+- **Custom ACP CLIs:** Add other agents under `acpAgents` in `<agentDir>/pi-swarm.json` (see [Configuration](#configuration)).
+- **Board integration:** ACP workers have no Pi history or swarm tools. Each turn's last reply posts automatically to the spawner (or `coordinator` once the spawner is killed), an empty turn posts one notice there, and a mid-turn `@mention` cancels the running turn (`session/cancel`) and reprompts with queued mentions unless the agent sets `steer: "queue"`.
+- **Limits:** `swarm({ action: "models" })` never lists ACP refs; there is no fallback to Pi; `fork` (into or from ACP), ACP coordinators, ACP monitors, and switching across runtimes or between different ACP agents are refused before changing state. Tokens are recorded under `provider: <agent>` at zero cost, and saved transcripts, hibernation, revival, and same-agent model switches work like Pi workers.
 
 ## Configuration
 
-Every option has a working default, so nothing has to be configured. A host or SDK consumer can pass options to `createSwarmExtension`; a Pi user sets them in `<agentDir>/pi-swarm.json` (`~/.pi/agent/pi-swarm.json` unless `--agent-dir`/`PI_CODING_AGENT_DIR` moved it):
+Every option has a working default. Pass options to `createSwarmExtension` in SDK mode, or edit `<agentDir>/pi-swarm.json` (`~/.pi/agent/pi-swarm.json` unless `--agent-dir`/`PI_CODING_AGENT_DIR` moves it). The file is read on each `session_start`, so `/reload` picks up edits; explicit SDK options win field by field, and invalid entries warn in TUI mode and fall back to defaults.
+
+| Option | Default | Description |
+|---|---|---|
+| `maxLiveWorkers` | `8` | Maximum live workers per swarm (positive integer). |
+| `shutdownTimeoutMs` | `5000` | Grace deadline (ms) before force-disposing workers on shutdown. |
+| `workerExtensions` | `"none"` | `"none"` (built-in tools + 4 swarm tools only) or `"load"` (host extensions). |
+| `workerSkills` | `"none"` | `"none"` (monitors still get `swarm-monitor`) or `"inherit"`. |
+| `workerContextFiles` | `"none"` | `"none"` or `"inherit"` (load `AGENTS.md` / project context files). |
+| `workerThinkingLevel` | *(unset)* | Default worker thinking level (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`); overridden by `:<thinking>`. |
+| `watchdogIntervalMs` | `180000` | Stall watchdog tick interval (ms) while a `monitor`/`monitor-N` worker is live. |
+| `acpAgents` | `{ "agy": … }` | Map of `<agent>` names (`/^[a-z0-9][a-z0-9_-]*$/`) to ACP profiles, replacing each overridden agent's whole profile over the built-in `agy` preset. |
+
+### `acpAgents` Profile Fields
+
+- `command` *(required)* — non-empty array of non-empty strings spawned directly as the ACP stdio server.
+- `systemPromptMode` *(optional)* — `"prepend"` (default; prepends worker instructions to turn 1 of a new session) or `"antigravity-meta"` (built-in `agy` default; sends `_meta.antigravity.systemPrompt.append` on `session/new`).
+- `thinkingConfigId` *(optional)* — ACP `session/set_config_option` `configId` for `:<thinking>` and `workerThinkingLevel` (built-in `agy`: `"thought_level"`); when omitted, global `workerThinkingLevel` is skipped and an explicit `:<thinking>` suffix is rejected before changing state.
+- `steer` *(optional)* — `"cancel"` (default; mid-turn `@mention` cancels and reprompts) or `"queue"` (waits for the active turn to finish).
+
+Example `<agentDir>/pi-swarm.json`:
 
 ```json
 {
   "maxLiveWorkers": 8,
-  "shutdownTimeoutMs": 5000,
   "workerExtensions": "none",
-  "workerSkills": "none",
-  "workerContextFiles": "none",
-  "watchdogIntervalMs": 180000
+  "acpAgents": {
+    "claude": {
+      "command": ["claude-code-acp"],
+      "steer": "cancel"
+    },
+    "codex": {
+      "command": ["codex-acp"],
+      "thinkingConfigId": "reasoning_effort",
+      "steer": "queue"
+    }
+  }
 }
 ```
 
-- `maxLiveWorkers` — live workers one swarm may hold at once; positive integer, default `8`.
-- `shutdownTimeoutMs` — grace deadline before a worker session is force-disposed on shutdown; positive integer, default `5000`.
-- `workerExtensions` — whether worker sessions load other host extensions: `"none"` (default, pinning worker tools to `read`, `bash`, `edit`, `write`, and the 4 swarm tools) or `"load"` (load all host-discovered extensions).
-- `workerSkills` — whether worker sessions scan host/project skills: `"none"` (default, still giving `monitor`/`monitor-N` the bundled `swarm-monitor` skill) or `"inherit"`.
-- `workerContextFiles` — whether worker sessions load `AGENTS.md` / project context files: `"none"` (default) or `"inherit"`.
-- `workerThinkingLevel` — optional thinking level for worker sessions (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`). A `:<thinking>` suffix on a worker's `model` (e.g. `"provider/id:high"`) overrides it for that worker.
-- `watchdogIntervalMs` — stall watchdog tick interval in milliseconds when a `monitor`/`monitor-N` worker is live; positive integer, default `180000` (3 minutes).
+## Development & Preview
 
-The file is read at each session start, so `/reload` picks up edits. Explicit SDK options win field by field. Invalid JSON or wrong types warn in TUI mode and fall back to defaults; a missing file is not an error.
-
-## Preview the overlay
-
-`scripts/preview-extension.ts` mounts the real overlay over fake data without spending LLM tokens:
-
-```sh
-npm run preview          # pi -e ./scripts/preview-extension.ts
-/swarm-preview
-```
-
-## Architecture & Development
-
-- Architecture specification: [`docs/architecture/0_pi-swarm-extension.html`](docs/architecture/0_pi-swarm-extension.html)
-- Contributor & agent guide: [`AGENTS.md`](AGENTS.md)
-- Build: `npm run build` (`tsc -p tsconfig.build.json`) emits `dist/` from `src/`; tests run against `src/` directly via Node's type-stripping.
-
-### Implementation Order
-
-1. **DC-1:** Flat `BoardStore` & unified wake router (`CT-1`)
-2. **DC-2:** `WorkspaceManager` (`CT-3`)
-3. **DC-3:** Consolidated runtime, in-memory turn state & exact `agy` tools (`CT-2`)
-4. **DC-4:** Unified `SwarmSession`, name-based watchdog, lean TUI & bundled skills (`CT-4`)
+- **Preview the overlay without LLM tokens:**
+  ```sh
+  npm run preview   # runs pi -e ./scripts/preview-extension.ts -> /swarm-preview
+  ```
+- **Build & test:** `src/` is the TypeScript source of truth (tests run directly against `src/` under Node 24 type-stripping); `npm run build` emits ESM JS into `dist/`, which `package.json` `pi.extensions` points to. Rebuild (`npm run build`) after editing `src/` before `pi install .`, `pi -e .`, or `/reload`.
+- **Host peer packages:** Pi packages are optional `peerDependencies` so they are never installed into root `node_modules` (where they would shadow the host's copy). The typecheck/test SDK lives in `devtools/node_modules` (`npm run devtools`; installed automatically by `build`, `typecheck`, and `test`).
+- **Docs:** [AGENTS.md](AGENTS.md) · [Architecture Contract (`CT-1`..`CT-4`)](docs/architecture/0_pi-swarm-extension.html)
