@@ -4,10 +4,12 @@ import type { BoardPost } from "../../src/board/board-store.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
 import {
   FEED_POSTS,
+  layoutOverview,
   type Paint,
   renderStatus,
   renderWidget,
   STATE_MARK,
+  SWARM_BANNER,
   type SwarmSnapshot,
 } from "../../src/ui/overview.ts";
 import { renderOverview } from "./overview-fixture.ts";
@@ -226,4 +228,36 @@ test("a themed draw paints the same lines a plain draw prints", () => {
     styled.some((line) => line.includes("<dim>#1</dim> <accent>w1</accent>: hello")),
     styled.join("\n"),
   );
+});
+
+test("banner mode draws the pi fractal triangle alongside the header and preserves row line numbers", () => {
+  const paint: Paint = {
+    fg: (token, text) => `<${token}>${text}</${token}>`,
+    bold: (text) => `<b>${text}</b>`,
+  };
+  const plan = {
+    goal: { title: "Ship it", line: "Cleanly" },
+    tasks: {},
+    threads: [],
+  };
+  const base = { ...snapshot([]), plan, members: [rosterMember("w1")] };
+
+  const plain = layoutOverview(base, { hyperlinks: false, banner: true });
+  assert.equal(plain.lines[0], SWARM_BANNER[0]);
+  assert.ok(plain.lines[2]?.startsWith(SWARM_BANNER[2]));
+  assert.ok(plain.lines[2]?.endsWith("   Swarm: Demo · 0 working · 1 waiting · #0"));
+  assert.ok(plain.lines[3]?.startsWith(SWARM_BANNER[3]));
+  assert.ok(plain.lines[3]?.endsWith("   Goal: Ship it — Cleanly"));
+  assert.equal(plain.lines[2]?.indexOf("Swarm:"), plain.lines[3]?.indexOf("Goal:"));
+  assert.equal(plain.lines[SWARM_BANNER.length - 1], SWARM_BANNER.at(-1));
+  assert.equal(plain.lines[SWARM_BANNER.length], "");
+  assert.equal(plain.rows.length, 1);
+  assert.ok(plain.lines[plain.rows[0].line]?.includes("w1"));
+
+  const styled = layoutOverview(base, { hyperlinks: false, banner: true, paint });
+  assert.equal(styled.lines.length, plain.lines.length);
+  assert.equal(styled.lines[0], `<accent>${SWARM_BANNER[0]}</accent>`);
+  assert.equal(styled.lines[4], `<muted>${SWARM_BANNER[4]}</muted>`);
+  assert.ok(styled.lines[2]?.includes("<b>Swarm: Demo</b>"));
+  assert.ok(styled.lines[3]?.includes("<muted>Goal:</muted> <b>Ship it</b>"));
 });

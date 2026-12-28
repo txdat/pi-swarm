@@ -1,6 +1,12 @@
-# pi-swarm
+<p align="center">
+  <img src="icon.svg" alt="pi-swarm" width="180" height="180" />
+</p>
 
-A standalone, thin [Pi](https://pi.dev) package that brings Antigravity's (`agy`) native swarm model to `@earendil-works/pi-coding-agent` (1.10.0+) — coordinate named parallel workers over a shared message board, with isolated Git workspaces, a live TUI overview, and optional external ACP CLI workers.
+<h1 align="center">pi-swarm</h1>
+
+<p align="center">
+  A standalone, thin <a href="https://pi.dev">Pi</a> package that brings Antigravity's (<code>agy</code>) native swarm model to <code>@earendil-works/pi-coding-agent</code> (1.10.0+) — coordinate named parallel workers over a shared message board, with isolated Git workspaces, a live TUI overview, and optional external ACP CLI workers.
+</p>
 
 ## Quick Start
 
