@@ -82,12 +82,12 @@ Every option has a working default. Pass options to `createSwarmExtension` in SD
 
 ### `acpAgents` Profile Fields
 
-- `command` *(required)* — non-empty array of non-empty strings spawned directly as the ACP stdio server.
+- `command` *(required)* — non-empty array of non-empty strings spawned directly as the ACP stdio server. No shell runs it, so `~` is not expanded: write a script path as an absolute path. The server must support `session/set_model`, and `session/set_config_option` for `:<thinking>`.
 - `systemPromptMode` *(optional)* — `"prepend"` (default; prepends worker instructions to turn 1 of a new session) or `"antigravity-meta"` (built-in `agy` default; sends `_meta.antigravity.systemPrompt.append` on `session/new`).
 - `thinkingConfigId` *(optional)* — ACP `session/set_config_option` `configId` for `:<thinking>` and `workerThinkingLevel` (built-in `agy`: `"thought_level"`); when omitted, global `workerThinkingLevel` is skipped and an explicit `:<thinking>` suffix is rejected before changing state.
 - `steer` *(optional)* — `"inject"` (default; mid-turn `@mention` joins the active turn as another prompt) or `"queue"` (waits for the active turn to finish).
 
-Example `<agentDir>/pi-swarm.json`:
+Example `<agentDir>/pi-swarm.json`, where `claude` runs Claude Code through the [`claude-acp`](https://github.com/txdat/dev-stack/tree/main/plugins/claude-acp) bridge (its README covers the build and login), so a worker's model is `claude#haiku` or `claude#sonnet:high`:
 
 ```json
 {
@@ -95,7 +95,8 @@ Example `<agentDir>/pi-swarm.json`:
   "workerExtensions": "none",
   "acpAgents": {
     "claude": {
-      "command": ["claude-code-acp"],
+      "command": ["node", "/path/to/dev-stack/plugins/claude-acp/dist/claude-acp.js"],
+      "thinkingConfigId": "effort",
       "steer": "inject"
     },
     "codex": {
@@ -114,5 +115,6 @@ Example `<agentDir>/pi-swarm.json`:
   npm run preview   # runs pi -e ./scripts/preview-extension.ts -> /swarm-preview
   ```
 - **Build & test:** `src/` is the TypeScript source of truth (tests run directly against `src/` under Node 24 type-stripping); `npm run build` emits ESM JS into `dist/`, which `package.json` `pi.extensions` points to. Rebuild (`npm run build`) after editing `src/` before `pi install .`, `pi -e .`, or `/reload`.
+- **Live ACP acceptance (spends quota, Linux):** `CLAUDE_ACP=/path/to/claude-acp.js npm run test:live` runs real `agy#` and `claude#` workers on their cheapest models; without `CLAUDE_ACP` the `claude` cases are skipped.
 - **Host peer packages:** Pi packages are optional `peerDependencies` so they are never installed into root `node_modules` (where they would shadow the host's copy). The typecheck/test SDK lives in `devtools/node_modules` (`npm run devtools`; installed automatically by `build`, `typecheck`, and `test`).
 - **Docs:** [AGENTS.md](AGENTS.md) · [Architecture Contract (`CT-1`..`CT-4`)](docs/architecture/0_pi-swarm-extension.html)
