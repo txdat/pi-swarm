@@ -76,7 +76,28 @@ export interface RenderOptions {
   paint?: Paint;
   /** The member whose row carries the selection cursor. */
   selected?: string;
+  /** Draw the Sierpinski π banner alongside the header when the viewport has room. */
+  banner?: boolean;
 }
+
+export const SWARM_BANNER: readonly string[] = [
+  "       π",
+  "      π π",
+  "     π   π",
+  "    π π π π",
+  "   π       π",
+  "  π π     π π",
+  " π   π   π   π",
+  "π π π π π π π π",
+];
+export const BANNER_MIN_WIDTH = 60;
+export const BANNER_MIN_ROWS = 20;
+
+const BANNER_WIDTH = Math.max(...SWARM_BANNER.map((line) => line.length));
+const BANNER_GAP = "   ";
+
+const paintBannerLine = (line: string, index: number, paint: Paint): string =>
+  paint.fg(index < 4 ? "accent" : "muted", line);
 
 /** A member row of the overview and the line it is drawn on. */
 export interface OverviewRow {
@@ -256,19 +277,37 @@ export const layoutOverview = (
   options: RenderOptions = { hyperlinks: false },
 ): OverviewLayout => {
   const paint = options.paint ?? PLAIN;
-  const lines: string[] = [
-    `${paint.bold(`Swarm: ${snapshot.title ?? "untitled"}`)} ${paint.fg("dim", "·")} ${paint.fg(
-      "muted",
-      `${count(snapshot.members, "working")} working · ${count(snapshot.members, "waiting")} waiting`,
-    )} ${paint.fg("dim", "·")} ${paint.fg("dim", `#${newestSeq(snapshot.posts)}`)}`,
-  ];
-  const rows: OverviewRow[] = [];
+  const titleLine = `${paint.bold(`Swarm: ${snapshot.title ?? "untitled"}`)} ${paint.fg("dim", "·")} ${paint.fg(
+    "muted",
+    `${count(snapshot.members, "working")} working · ${count(snapshot.members, "waiting")} waiting`,
+  )} ${paint.fg("dim", "·")} ${paint.fg("dim", `#${newestSeq(snapshot.posts)}`)}`;
   const plan = snapshot.plan;
   const goal = plan?.goal ?? null;
-  if (goal !== null) {
-    const tail = goal.line === "" ? "" : ` ${paint.fg("dim", `— ${goal.line}`)}`;
-    lines.push(`${paint.fg("muted", "Goal:")} ${paint.bold(goal.title)}${tail}`);
+  const goalLine =
+    goal === null
+      ? undefined
+      : `${paint.fg("muted", "Goal:")} ${paint.bold(goal.title)}${
+          goal.line === "" ? "" : ` ${paint.fg("dim", `— ${goal.line}`)}`
+        }`;
+  const lines: string[] = [];
+  if (options.banner === true) {
+    for (let index = 0; index < SWARM_BANNER.length; index += 1) {
+      const raw = SWARM_BANNER[index] ?? "";
+      const art = paintBannerLine(raw, index, paint);
+      const right = index === 2 ? titleLine : index === 3 ? goalLine : undefined;
+      if (right === undefined) {
+        lines.push(art);
+      } else {
+        const pad = " ".repeat(Math.max(0, BANNER_WIDTH - raw.length));
+        lines.push(`${art}${pad}${BANNER_GAP}${right}`);
+      }
+    }
+    lines.push("");
+  } else {
+    lines.push(titleLine);
+    if (goalLine !== undefined) lines.push(goalLine);
   }
+  const rows: OverviewRow[] = [];
 
   const nameWidth = nameColumn(snapshot.members);
   const modelWidth = modelColumn(snapshot.members);

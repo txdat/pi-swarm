@@ -6,8 +6,13 @@ import test from "node:test";
 import { type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import type { BoardPost } from "../../src/board/board-store.ts";
 import type { RosterMember } from "../../src/runtime/roster.ts";
-import type { SwarmPanelSource } from "../../src/ui/overview.ts";
-import { PLAIN } from "../../src/ui/overview.ts";
+import {
+  BANNER_MIN_ROWS,
+  BANNER_MIN_WIDTH,
+  PLAIN,
+  SWARM_BANNER,
+  type SwarmPanelSource,
+} from "../../src/ui/overview.ts";
 import { SwarmPanel } from "../../src/ui/panel.ts";
 import { type PlanView, readPlan } from "../../src/ui/plan.ts";
 import {
@@ -307,6 +312,26 @@ test("a filled overlay draws exactly the terminal's rows", async () => {
   assert.ok(lines[0]?.includes("Swarm: Demo"), lines.join("\n"));
   assert.ok(lines.at(-1) === "", JSON.stringify(lines.at(-1)));
   panel.dispose();
+});
+
+test("the overlay shows the swarm banner only when the viewport is wide and tall enough", async () => {
+  const fake = fakeSource({ members: [member("coordinator"), member("w1")] });
+
+  const tall = openPanel(fake, BANNER_MIN_ROWS);
+  await tall.panel.refresh();
+  const wideLines = rendered(tall.panel, BANNER_MIN_WIDTH);
+  assert.equal(wideLines[0], SWARM_BANNER[0]);
+  assert.ok(wideLines[2]?.includes("Swarm: Demo"), wideLines[2]);
+
+  const narrowLines = rendered(tall.panel, BANNER_MIN_WIDTH - 1);
+  assert.ok(narrowLines[0]?.startsWith("Swarm: Demo"), narrowLines[0]);
+  tall.panel.dispose();
+
+  const short = openPanel(fake, BANNER_MIN_ROWS - 1);
+  await short.panel.refresh();
+  const shortLines = rendered(short.panel, BANNER_MIN_WIDTH);
+  assert.ok(shortLines[0]?.startsWith("Swarm: Demo"), shortLines[0]);
+  short.panel.dispose();
 });
 
 test("plan.json is read only when its mtime and size move", async () => {

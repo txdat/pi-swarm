@@ -9,6 +9,8 @@ import {
   truncateToWidth,
 } from "@earendil-works/pi-tui";
 import {
+  BANNER_MIN_ROWS,
+  BANNER_MIN_WIDTH,
   FEED_POSTS,
   fileKey,
   layoutOverview,
@@ -58,6 +60,7 @@ export class SwarmPanel implements Component {
   #planKey: string | undefined;
   #posts: SwarmSnapshot["posts"] = [];
   #scroll = 0;
+  #width: number | undefined;
   #unwatch: (() => void) | undefined;
   #selected: string | undefined;
   #view: TranscriptView | undefined;
@@ -127,11 +130,21 @@ export class SwarmPanel implements Component {
     };
   }
 
+  #showBanner(): boolean {
+    const rows = this.#options.tui.terminal?.rows;
+    return (
+      rows !== undefined &&
+      rows >= BANNER_MIN_ROWS &&
+      (this.#width === undefined || this.#width >= BANNER_MIN_WIDTH)
+    );
+  }
+
   #overviewOptions(selected: string | undefined) {
     return {
       hyperlinks: this.#options.hyperlinks ?? getCapabilities().hyperlinks,
       paint: this.#options.paint ?? PLAIN,
       selected,
+      banner: this.#showBanner(),
     };
   }
 
@@ -163,6 +176,7 @@ export class SwarmPanel implements Component {
     if (this.#options.compact) {
       return renderWidget(this.#snapshot()).map((line) => clip(line, width));
     }
+    this.#width = width;
     if (this.#view !== undefined) return this.#view.render(width);
     const paint = this.#options.paint ?? PLAIN;
     const body = this.#layout().layout.lines;
