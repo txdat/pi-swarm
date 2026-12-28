@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type AgentSessionEvent,
@@ -169,6 +170,18 @@ const assistantText = (message: { content: readonly { type: string }[] }): strin
   return text;
 };
 
+/** A failed turn's message with Pi's retry verdict already applied. */
+interface TurnFailure {
+  message: string;
+  retryable: boolean;
+}
+
+/**
+ * A failure with no assistant message behind it (a prompt that was rejected before its turn
+ * started) carries no retry verdict to respect; it keeps the legacy recovery: wait, then flush.
+ */
+const promptFailure = (message: string): TurnFailure => ({ message, retryable: true });
+
 interface LiveWorker {
   session: WorkerSession;
   unsubscribe: () => void;
@@ -183,7 +196,7 @@ interface LiveWorker {
   nudgedSeq: number;
   /** The current turns were started by an anything-mode park. */
   watching: boolean;
-  failure: string | null;
+  failure: TurnFailure | null;
   dispatching: boolean;
   /** The roster's `unbriefedSeq`, known before the write that records it lands. */
   unbriefed: boolean;
@@ -1184,24 +1197,54 @@ export class WorkerRuntime {
     if (this.#closed) return;
     const live = this.#live.get(member);
     const reviving = live === undefined || live.disposed;
-    const holdsPark = reviving && this.#roster.get(member)?.status === "stopped";
-    if (holdsPark) this.#armPark(member, posts, mentionsOnly);
-    if (reviving) await this.#revive(member, posts);
+    const stoppedMember = reviving ? this.#roster.get(member) : undefined;
+    const holdsPark = stoppedMember?.status === "stopped";
+    // A stopped member's park was persisted at its first undelivered post, but the board only
+    // routes the batch that woke it; posts queued before the stop sit behind that batch.
+    // Scan from the persisted park point and deliver them together with the waking posts.
+    let deliverPosts = posts;
+    if (holdsPark) {
+      const mode = mentionsOnly ?? stoppedMember.parkedMode !== "anything";
+      const armed =
+        stoppedMember.parkedOn !== null && stoppedMember.parkedOn !== undefined
+          ? this.#board.arm(member, stoppedMember.parkedOn, mode)
+          : this.#board.arm(
+              member,
+              posts.reduce((highest, post) => Math.max(highest, post.seq), 0),
+              mode,
+            );
+      if (armed.status === "unread") {
+        const bySeq = new Map<number, BoardPost>();
+        for (const post of [...armed.posts, ...posts]) bySeq.set(post.seq, post);
+        deliverPosts = [...bySeq.values()].sort((left, right) => left.seq - right.seq);
+        // The waking batch already counted the posts its cap omitted; the scan recounts the
+        // same ones, so take the larger count rather than adding them.
+        omitted = Math.max(omitted, armed.omitted ?? 0);
+      }
+      // Re-register the park at the merged batch's head so a post landing during the revival
+      // is routed to this same reopen instead of finding no subscription.
+      this.#armPark(member, deliverPosts, mentionsOnly);
+    }
+    if (reviving) await this.#revive(member, deliverPosts);
 
     const target = this.#live.get(member);
     if (target === undefined || target.disposed) {
       if (this.#roster.get(member)?.status === "stopped")
-        this.#armPark(member, posts, mentionsOnly);
+        this.#armPark(member, deliverPosts, mentionsOnly);
       return;
     }
     this.#board.unregisterWait(member);
     if (mentionsOnly === false) target.watching = true;
-    target.pending.push(...posts);
-    if (omitted > 0) target.omitted += omitted;
+    // A wake that joined this revival may re-deliver a post an earlier wake already queued.
+    const queued = new Set(target.pending.map((post) => post.seq));
+    target.pending.push(...deliverPosts.filter((post) => !queued.has(post.seq)));
+    // A second wake joining this revival rescans the same park point and recounts the same
+    // omitted posts; keep the larger count instead of adding them twice.
+    if (omitted > 0) target.omitted = Math.max(target.omitted, omitted);
     this.#nudge(member, target);
     this.#track(
       this.#flushWakes(member).catch((error: unknown) =>
-        this.#failWorker(member, detail(error)).catch((err: unknown) =>
+        this.#failWorker(member, promptFailure(detail(error))).catch((err: unknown) =>
           this.#reportHandlerFailure(member, err),
         ),
       ),
@@ -1495,7 +1538,12 @@ export class WorkerRuntime {
         if (live !== undefined && !live.disposed) {
           // Pi runs again after a failed run that left a notice queued, so the last run decides.
           live.failure =
-            last.stopReason === "error" ? (last.errorMessage ?? "the turn failed") : null;
+            last.stopReason === "error"
+              ? {
+                  message: last.errorMessage ?? "the turn failed",
+                  retryable: isRetryableAssistantError(last),
+                }
+              : null;
           if (live.acp) {
             // A cancelled turn posts no partial or empty reply; leaving `reply` undefined makes
             // `agent_settled` skip the auto-post and flush queued mentions into the next turn.
@@ -1653,8 +1701,8 @@ export class WorkerRuntime {
           ? ` (undelivered: ${undeliveredSeqs.map((seq) => `#${seq}`).join(", ")})`
           : "";
       this.#track(
-        this.#failWorker(name, `${detail(error)}${undelivered}`).catch((err: unknown) =>
-          this.#reportHandlerFailure(name, err),
+        this.#failWorker(name, promptFailure(`${detail(error)}${undelivered}`)).catch(
+          (err: unknown) => this.#reportHandlerFailure(name, err),
         ),
       );
     };
@@ -1749,17 +1797,23 @@ export class WorkerRuntime {
     }
   }
 
-  async #failWorker(name: string, message: string): Promise<void> {
+  async #failWorker(name: string, failure: TurnFailure): Promise<void> {
     const live = this.#live.get(name);
     if (live === undefined || live.disposed || live.failing) return;
     live.failing = true;
+    const wasWatching = live.watching;
     live.watching = false;
     try {
       await live.session.abort().catch(() => undefined);
       await live.session.waitForIdle().catch(() => undefined);
       if (live.disposed) return;
+      // A non-retryable failure (out of quota or balance included) is one the runtime already
+      // gave up on inside the turn; stop instead of holding the slot and flushing queued
+      // mentions into another failing turn.
+      if (!failure.retryable && (await this.#stopWorker(name, live, failure.message, wasWatching)))
+        return;
       this.#roster.setLiveState(name, "waiting");
-      await this.#report(name, `worker "${name}" failed and is waiting: ${message}`);
+      await this.#report(name, `worker "${name}" failed and is waiting: ${failure.message}`);
     } finally {
       live.failing = false;
     }
@@ -1774,6 +1828,98 @@ export class WorkerRuntime {
     ) {
       this.#autoPark(name);
     }
+  }
+
+  /**
+   * Persists `stopped` (before disposing, as hibernation does), closes the session, and reports
+   * once to the spawner. Queued mentions are parked at the first pending post so the next
+   * mention revives the worker and delivers them with it. Returns false when the roster write
+   * fails, leaving the caller to fall back to the `waiting` path with the session still live.
+   */
+  async #stopWorker(
+    name: string,
+    live: LiveWorker,
+    message: string,
+    wasWatching: boolean,
+  ): Promise<boolean> {
+    // Posts the worker already read during the failing turn must not pull the park point
+    // behind them; only still-undelivered queued posts count.
+    this.#dropRead(name, live);
+    const park = this.#board.parkState(name);
+    const { readSeq } = this.#board.counters(name);
+    const firstPending = live.pending.reduce(
+      (lowest, post) => Math.min(lowest, post.seq),
+      Number.POSITIVE_INFINITY,
+    );
+    const parkedOn =
+      live.pending.length > 0
+        ? Math.min(firstPending - 1, park?.since ?? Number.POSITIVE_INFINITY)
+        : (park?.since ?? Math.max(readSeq, this.#board.head()));
+    const parkedMode: ParkedMode =
+      park === undefined
+        ? wasWatching
+          ? "anything"
+          : "mentions"
+        : park.mentionsOnly
+          ? "mentions"
+          : "anything";
+    // Registered like a hibernation so a wake landing mid-stop awaits the close instead of
+    // reopening the session underneath it.
+    let releaseStop!: (stopped: boolean) => void;
+    const stopping = new Promise<boolean>((resolve) => {
+      releaseStop = resolve;
+    });
+    this.#hibernating.set(name, stopping);
+    try {
+      // Parked before the close so a mention landing during it is routed to this stop's park
+      // and delivered with the next mention that revives the worker.
+      if (!(await this.#persistStoppedAndClose(name, live, parkedOn, parkedMode, true, "before")))
+        return false;
+      // A kill that landed during the stop owns the final state; its report would be spurious.
+      if (this.#roster.get(name)?.status !== "stopped") return true;
+      await this.#report(
+        name,
+        `worker "${name}" failed and stopped: ${message}; switching its model keeps it stopped until mentioned`,
+      ).catch(() => undefined);
+      return true;
+    } finally {
+      if (this.#hibernating.get(name) === stopping) this.#hibernating.delete(name);
+      releaseStop(true);
+    }
+  }
+
+  /**
+   * Persists `stopped` before disposing, so a failed roster write never leaves a live row
+   * without a session, then closes the session. Shared by hibernation and the non-retryable
+   * stop above. `parkTiming` differs per caller: `"before"` (the failure stop) parks before
+   * the close so mentions landing during it route to the new park; `"after"` (hibernation of
+   * a worker that held no park) parks after the close only into a still-unparked subscription,
+   * so it never clobbers a `from`-scoped park or re-parks a park a wake consumed during the
+   * close; `"none"` (hibernation of an already-parked worker) leaves the subscription as is.
+   * Returns false when the roster write fails.
+   */
+  async #persistStoppedAndClose(
+    name: string,
+    live: LiveWorker,
+    parkedOn: number,
+    parkedMode: ParkedMode,
+    abort: boolean,
+    parkTiming: "before" | "after" | "none",
+  ): Promise<boolean> {
+    try {
+      await this.#roster.update(name, { status: "stopped", parkedOn, parkedMode });
+    } catch {
+      return false;
+    }
+    const park = (onlyIfUnparked: boolean): void => {
+      if (this.#roster.get(name)?.status !== "stopped") return;
+      if (onlyIfUnparked && this.#board.isParked(name)) return;
+      this.#board.park(name, parkedOn, parkedMode === "mentions");
+    };
+    if (parkTiming === "before") park(false);
+    await this.#beginClose(name, live, { abort });
+    if (parkTiming === "after") park(true);
+    return true;
   }
 
   /** The spawner, or the coordinator once the spawner is killed. */
@@ -2131,29 +2277,17 @@ export class WorkerRuntime {
     const parkedOn = park?.since ?? Math.max(readSeq, this.#board.head());
     const parkedMode: ParkedMode =
       park === undefined ? "mentions" : park.mentionsOnly ? "mentions" : "anything";
-    // Persist `stopped` before disposing so a failed roster write never leaves a live row without
-    // a session; `#wake` and `switchModel` await `#hibernating` so nothing dispatches mid-write.
-    try {
-      await this.#roster.update(name, {
-        status: "stopped",
-        parkedOn,
-        parkedMode,
-      });
-    } catch {
-      return false;
-    }
-    // Await the close while `#hibernating` still holds this name, so a kill or wake that awaits
-    // the entry never removes the workspace or reopens the session before the old close ends,
-    // including a close that started while the roster write was pending.
-    // A failing dispose is swallowed so the post-dispose park still completes.
-    await this.#beginClose(name, live, { abort: false });
-    if (
-      park === undefined &&
-      this.#roster.get(name)?.status === "stopped" &&
-      !this.#board.isParked(name)
-    ) {
-      this.#board.park(name, parkedOn, parkedMode === "mentions");
-    }
-    return true;
+    // `#wake` and `switchModel` await `#hibernating` so nothing dispatches mid-write, and the
+    // close is awaited while it still holds this name, so a kill or wake never removes the
+    // workspace or reopens the session before the old close ends. The park lands after the
+    // close, completing even when disposing fails.
+    return await this.#persistStoppedAndClose(
+      name,
+      live,
+      parkedOn,
+      parkedMode,
+      false,
+      park === undefined ? "after" : "none",
+    );
   }
 }

@@ -107,7 +107,10 @@ test("a failed run that continues from a queued notice is not reported as a fail
   harness.respond([
     async () => {
       await harness.actions.post("coordinator", "@w1 changed");
-      return fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request" });
+      return fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: "429 rate limit exceeded",
+      });
     },
     fauxAssistantMessage("recovered"),
     fauxAssistantMessage("handled"),
@@ -117,6 +120,7 @@ test("a failed run that continues from a queued notice is not reported as a fail
     () => harness.prompts.get("w1")?.length ?? 0,
     (count) => count === 2,
     "the settle delivery",
+    8000,
   );
   await settled(harness);
 

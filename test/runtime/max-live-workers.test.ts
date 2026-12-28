@@ -442,6 +442,91 @@ test("auto-hibernates idle [done] workers to stopped when maxLiveWorkers is reac
   assert.deepEqual(assistantTexts, ["w1 finished round 1", "w1 finished round 2"]);
 });
 
+test("auto-hibernating a worker parked with swarm_wait({ from }) preserves its from-scoped park", async (t) => {
+  const harness = await createSpawnHarness({ maxLiveWorkers: 2 });
+  t.after(harness.cleanup);
+
+  harness.respond([
+    // w2 never posts [done], so only w1 is ever eligible for auto-hibernation.
+    fauxAssistantMessage("w2 working"),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] round 1 from w1" })]),
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 4, from: ["w2"] })]),
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] work from w3" })]),
+    fauxAssistantMessage("w3 finished"),
+    fauxAssistantMessage("w1 revived"),
+  ]);
+
+  await harness.actions.add("coordinator", {
+    name: "w2",
+    brief: "execute task 2",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w2")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w2")?.state,
+    (state) => state === "waiting",
+    "w2 waiting",
+  );
+
+  await harness.actions.add("coordinator", {
+    name: "w1",
+    brief: "review round 1",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w1")?.waitForIdle();
+  await waitFor(
+    () => harness.board.parkState("w1"),
+    (park) => park !== undefined,
+    "w1 parked from w2",
+  );
+  const w1FirstSession = harness.sessions.get("w1");
+  assert.ok(w1FirstSession !== undefined);
+
+  // Spawning w3 at cap=2 auto-hibernates w1, the only idle [done] worker.
+  await harness.actions.add("coordinator", {
+    name: "w3",
+    brief: "execute task 3",
+    model: "faux/faux-1",
+    workspace: "inherit",
+  });
+  await harness.sessions.get("w3")?.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w3")?.state,
+    (state) => state === "waiting",
+    "w3 waiting",
+  );
+  assert.equal(harness.roster.get("w1")?.state, "stopped");
+  assert.equal(harness.board.isParked("w1"), true);
+
+  // A plain post from the coordinator is outside the from-scope: it must not revive w1. (A
+  // park widened to a global anything-mode subscription by hibernation would revive it here.)
+  await harness.runtime.post("coordinator", "plain news from coordinator, no mention");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(harness.roster.get("w1")?.state, "stopped");
+  assert.equal(harness.sessions.get("w1"), w1FirstSession);
+
+  // A plain post from w2 is inside the scope: it revives w1 with its history, auto-hibernating
+  // w3 (now the only idle [done] worker) to stay within the cap.
+  await harness.runtime.post("w2", "plain news from w2, no mention");
+  const w1Revived = await waitFor(
+    () => harness.sessions.get("w1"),
+    (session) => session !== undefined && session !== w1FirstSession,
+    "w1 revived by the w2 post",
+  );
+  assert.ok(w1Revived !== undefined);
+  await w1Revived.waitForIdle();
+  await waitFor(
+    () => harness.roster.get("w1")?.state,
+    (state) => state === "waiting",
+    "w1 waiting after revival",
+  );
+  assert.equal(harness.roster.get("w3")?.state, "stopped");
+  const revivalPrompt = harness.prompts.get("w1")?.at(-1)?.text ?? "";
+  assert.ok(revivalPrompt.includes("plain news from w2"), revivalPrompt);
+});
+
 test("waiting workers without [done] and monitors are not auto-hibernated", async (t) => {
   const harness = await createSpawnHarness({ maxLiveWorkers: 2 });
   t.after(harness.cleanup);

@@ -36,7 +36,12 @@ test("a mention that lands inside a member's spawn window is delivered after the
     },
   });
   t.after(harness.cleanup);
-  harness.respond([fauxAssistantMessage("holding"), fauxAssistantMessage("new job taken")]);
+  harness.respond([
+    fauxAssistantMessage("holding"),
+    fauxAssistantMessage("new job taken"),
+    // The window mention's steer continuation takes the second; the settle flush takes this.
+    fauxAssistantMessage("settled"),
+  ]);
 
   const started = await harness.start();
   instance = started;

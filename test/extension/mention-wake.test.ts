@@ -880,6 +880,8 @@ test("posts made during an anything-park wake turn reach the worker when it ends
       return fauxAssistantMessage("alpha read");
     },
     fauxAssistantMessage("the rest read"),
+    // The catch-up flush turn takes this one; the steer continuation above took the previous.
+    fauxAssistantMessage("done"),
   ]);
   await post(instance, "alpha");
   await waitFor(

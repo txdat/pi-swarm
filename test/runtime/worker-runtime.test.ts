@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -547,6 +547,9 @@ test("group kill kills w-1..w-k and respects helper authorization", async (t) =>
     fauxAssistantMessage("2"),
     fauxAssistantMessage("h1"),
     fauxAssistantMessage("h2"),
+    // Each helper's silent-brief notice wakes its spawner; those turns succeed too.
+    fauxAssistantMessage("h1 still here"),
+    fauxAssistantMessage("h2 still here"),
   ]);
   await add(harness, { name: "w", n: 2, brief: "work", workspace: "share" });
   await idle(harness, "w-1");
@@ -642,9 +645,15 @@ test("a failed turn returns the worker to waiting, auto-parks, and notifies its 
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
+  // Pi's own agent retry is off so the retryable error surfaces as a failed turn at once
+  // instead of being retried inside the turn.
+  await writeFile(
+    path.join(harness.agentDir, "settings.json"),
+    JSON.stringify({ retry: { enabled: false } }),
+  );
   harness.respond([
     () => {
-      throw new Error("quota exhausted");
+      throw new Error("429 rate limit exceeded");
     },
   ]);
   await add(harness, { name: "w1", brief: "work" });
@@ -658,11 +667,63 @@ test("a failed turn returns the worker to waiting, auto-parks, and notifies its 
   assert.equal(w1Row.parkedOn, 2);
   const post = await waitFor(
     () => lastPost(harness),
-    (candidate) => candidate.text.includes("quota exhausted"),
+    (candidate) => candidate.text.includes("429 rate limit exceeded"),
     "the failure notice",
   );
   assert.deepEqual(post.mentions, ["coordinator"]);
-  assert.match(post.text, /quota exhausted/);
+  assert.match(post.text, /429 rate limit exceeded/);
+});
+
+test("an anything-park wake turn that fails non-retryably stops in anything mode and revives on a plain post", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 1, mentions_only: false })]),
+  ]);
+  await add(harness, { name: "w1", brief: "watch" });
+  await idle(harness, "w1");
+  const parked = await awaitRow(
+    harness,
+    "w1",
+    (member) => member.state === "waiting" && member.parkedOn !== null,
+  );
+  assert.equal(parked.parkedMode, "anything");
+
+  // A plain post wakes the anything park; that turn fails non-retryably (out of quota).
+  harness.respond([
+    fauxAssistantMessage("", {
+      stopReason: "error",
+      errorMessage:
+        '429: {"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}',
+    }),
+  ]);
+  await harness.runtime.post("coordinator", "plain news, no mention");
+  const stopped = await waitFor(
+    () => harness.roster.get("w1"),
+    (member) => member?.status === "stopped",
+    "w1 to stop after the quota failure",
+  );
+  assert.equal(stopped?.parkedMode, "anything");
+  const notice = await waitFor(
+    () => lastPost(harness),
+    (candidate) => candidate.text.includes("failed and stopped"),
+    "the stopped notice",
+  );
+  assert.match(notice.text, /switching its model keeps it stopped until mentioned/);
+
+  // The persisted anything park revives the worker on the next plain post, no mention needed.
+  // (The harness resets its prompt log per session, so the revival session counts from zero.)
+  harness.respond([fauxAssistantMessage("back")]);
+  await harness.runtime.post("coordinator", "another plain post");
+  await waitFor(
+    () => harness.prompts.get("w1")?.length ?? 0,
+    (count) => count === 1,
+    "the revival prompt",
+  );
+  const revivalPrompt = harness.prompts.get("w1")?.at(-1)?.text ?? "";
+  assert.ok(revivalPrompt.includes("another plain post"), revivalPrompt);
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
 });
 
 test("a worker whose brief turn settles without posting notifies its spawner once", async (t) => {
@@ -820,7 +881,7 @@ test("a failure report over MAX_POST_CHARS keeps its full text in a note", async
   assert.equal(post.text, `@coordinator read ${note}`);
   assert.deepEqual(post.mentions, ["coordinator"]);
   const full = await readFile(note, "utf8");
-  assert.match(full, /^@coordinator worker "w1" failed and is waiting: quota exhausted/);
+  assert.match(full, /^@coordinator worker "w1" failed and stopped: quota exhausted/);
   assert.match(full, /tail-marker/);
 });
 
@@ -846,7 +907,7 @@ test("a failed turn after its spawner was killed notifies the coordinator", asyn
   await harness.runtime.post("coordinator", "@h1 go");
   await idle(harness, "h1");
 
-  await awaitRow(harness, "h1", (member) => member.state === "waiting");
+  await awaitRow(harness, "h1", (member) => member.state === "stopped");
   const post = await waitFor(
     () => lastPost(harness),
     (candidate) => candidate.text.includes("provider down"),

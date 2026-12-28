@@ -1047,7 +1047,8 @@ test("an agy worker notifies its spawner on empty turns and reports a failed tur
 
   await harness.runtime.post("coordinator", "@w1 three");
   await postFrom(harness, "w1", (post) => post.text.includes("quota"), "failed-turn report");
-  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  // "quota" classifies non-retryable, so the failed turn stops the worker.
+  await awaitRow(harness, "w1", (member) => member.state === "stopped");
 
   const posts = (await readBoardFile(harness.swarmDir)).filter((post) => post.member === "w1");
   assert.equal(posts.length, 3);
@@ -1512,11 +1513,12 @@ test("a crashed agy worker reports the crash and refused resume, then recovers o
 
   await addWorker(harness, { name: "w1", brief: "one", model: "agy#m1" });
   await postFrom(harness, "w1", (post) => post.text.includes("exit code 3"), "crash report");
-  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  // The process is gone, so the crash stops the worker; the refused resume leaves it stopped.
+  await awaitRow(harness, "w1", (member) => member.state === "stopped");
 
   await harness.runtime.post("coordinator", "@w1 two");
   await postFrom(harness, "w1", (post) => post.text.includes("gone"), "refused resume report");
-  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  await awaitRow(harness, "w1", (member) => member.state === "stopped");
 
   await harness.runtime.post("coordinator", "@w1 three");
   await postFrom(harness, "w1", (post) => post.text === "[done] three", "recovery reply");
@@ -1599,7 +1601,10 @@ test("a delayed agy reply post does not park while the next turn is failing", {
   timeout: 15_000,
 }, async (t) => {
   const { harness } = await withAgyHarness(t, {
-    turns: [{ updates: [chunk("[done] one")] }, { promptError: "boom" }],
+    turns: [
+      { updates: [chunk("[done] one")] },
+      { promptError: "429 rate limit exceeded: retry after 20s" },
+    ],
   });
   const replyGate = holdBoardPost(
     harness,
