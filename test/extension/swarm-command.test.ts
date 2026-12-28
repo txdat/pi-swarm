@@ -285,8 +285,14 @@ test("the overlay renders a valid plan.json grouped by outcome", async (t) => {
   const lines = [...panel.render(100)];
   panel.dispose();
 
-  assert.ok(lines.includes("Swarm: Demo · 0 working · 2 waiting · #3"), lines.join("\n"));
-  assert.ok(lines.includes("Goal: Ship DC-4b — Pane first, then its skill."), lines.join("\n"));
+  assert.ok(
+    lines.some((line) => line.includes("Swarm: Demo · 0 working · 2 waiting · #3")),
+    lines.join("\n"),
+  );
+  assert.ok(
+    lines.some((line) => line.includes("Goal: Ship DC-4b — Pane first, then its skill.")),
+    lines.join("\n"),
+  );
   assert.ok(
     sectionAfter(lines, "Outcome: Pane — Pane ships").some(
       (line) => line.includes("w1") && line.includes("Render the pane"),
@@ -322,7 +328,10 @@ test("the overlay falls back to the flat roster without plan.json", async (t) =>
   const lines = [...panel.render(100)];
   panel.dispose();
 
-  assert.ok(lines.includes("Swarm: Demo · 0 working · 2 waiting · #2"), lines.join("\n"));
+  assert.ok(
+    lines.some((line) => line.includes("Swarm: Demo · 0 working · 2 waiting · #2")),
+    lines.join("\n"),
+  );
   for (const [name, state] of [
     ["coordinator", "waiting"],
     ["w1", "waiting"],
@@ -334,7 +343,7 @@ test("the overlay falls back to the flat roster without plan.json", async (t) =>
     );
   }
   assert.equal(
-    lines.some((line) => line.startsWith("Goal:")),
+    lines.some((line) => line.includes("Goal:")),
     false,
     lines.join("\n"),
   );
@@ -358,7 +367,10 @@ test("the overlay falls back to the flat roster when plan.json is malformed", as
   const lines = [...panel.render(100)];
   panel.dispose();
 
-  assert.ok(lines.includes("Swarm: Demo · 0 working · 2 waiting · #2"), lines.join("\n"));
+  assert.ok(
+    lines.some((line) => line.includes("Swarm: Demo · 0 working · 2 waiting · #2")),
+    lines.join("\n"),
+  );
   for (const [name, state] of [
     ["coordinator", "waiting"],
     ["w1", "waiting"],
@@ -370,7 +382,7 @@ test("the overlay falls back to the flat roster when plan.json is malformed", as
     );
   }
   assert.equal(
-    lines.some((line) => line.startsWith("Goal:")),
+    lines.some((line) => line.includes("Goal:")),
     false,
     lines.join("\n"),
   );
