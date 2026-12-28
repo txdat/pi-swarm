@@ -5,8 +5,10 @@ import { type BoardPost, BoardStore, detail } from "../board/board-store.ts";
 import {
   type AcpAgentRegistry,
   acpAgentOfModelRef,
+  assertAcpRuntimeSwitch,
   mergeAcpAgents,
   parseAcpModelRef,
+  resolveAcpModelRef,
 } from "../runtime/acp-registry.ts";
 import { authorize, DEFAULT_MAX_DEPTH, type SwarmAction } from "../runtime/authorization.ts";
 import {
@@ -274,24 +276,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
    * exactly, so the runtime, `roster.json`, revival, and inheriting helpers never re-resolve an id.
    */
   const knownModel = (ref: string): { canonical: string; bare: string } => {
-    const parsedAcp = parseAcpModelRef(ref, acpAgents);
-    if (parsedAcp.kind === "unknown_agent") {
-      throw new Error(
-        `model "${clipText(ref)}" names unknown ACP agent "${clipText(parsedAcp.agent)}"; configured ACP agents: ${parsedAcp.configured.join(", ")}`,
-      );
-    }
-    if (parsedAcp.kind === "empty_model") {
-      throw new Error(`model "${clipText(ref)}" needs a model name after "${parsedAcp.agent}#"`);
-    }
-    if (parsedAcp.kind === "ok") {
-      const profile = acpAgents[parsedAcp.ref.agent];
-      // Reject an unsupported explicit level before any mutation so the request is never silently
-      // ignored and no unrevivable reference is written to roster.json.
-      if (parsedAcp.ref.thinkingLevel !== undefined && profile?.thinkingConfigId === undefined) {
-        throw new Error(
-          `model "${clipText(ref)}" asks for thinking level "${parsedAcp.ref.thinkingLevel}", but ACP agent "${clipText(parsedAcp.ref.agent)}" has no thinkingConfigId`,
-        );
-      }
+    if (resolveAcpModelRef(ref, acpAgents) !== undefined) {
       // An external-runtime reference keeps its prefix in the canonical form so revival and every
       // later lookup route the same way; the ACP server validates the model ID and level when it
       // opens.
@@ -534,20 +519,7 @@ export function createSwarmActions(deps: SwarmActionsDeps): SwarmActionHandler {
         throw new Error(`"${clipText(caller)}" has no model to switch to: pass model`);
       }
       const { canonical: ref, bare } = knownModel(rawRef);
-      const requestedAgent = requestedAcpAgent(ref);
-      if (target.name === COORDINATOR && requestedAgent !== undefined) {
-        throw new Error(
-          `the coordinator cannot run on the ACP model "${clipText(ref)}": the coordinator is Pi's own session`,
-        );
-      }
-      const currentAgent = acpAgentOfModelRef(target.model, acpAgents);
-      // Persisted session ids belong to the originating ACP server and cannot be resumed by a
-      // different CLI process, so switching is allowed only between Pi models or within one ACP agent.
-      if (target.name !== COORDINATOR && requestedAgent !== currentAgent) {
-        throw new Error(
-          `cannot switch "${clipText(target.name)}" between ${currentAgent ?? "Pi"} and ${requestedAgent ?? "Pi"} models: their session histories are not interchangeable; add a new worker instead`,
-        );
-      }
+      assertAcpRuntimeSwitch(target.name, target.model, ref, acpAgents);
 
       if (target.name === COORDINATOR) {
         if (!(await deps.setCoordinatorModel(ref))) {

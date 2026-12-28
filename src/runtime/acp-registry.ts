@@ -1,3 +1,4 @@
+import { clipText } from "./names.ts";
 import { thinkingSuffix, type WorkerThinkingLevel } from "./worker-session.ts";
 
 export type AcpSystemPromptMode = "antigravity-meta" | "prepend";
@@ -81,6 +82,67 @@ export const acpAgentOfModelRef = (
   const parsed = parseAcpModelRef(ref, registry);
   if (parsed.kind === "none") return undefined;
   return parsed.kind === "ok" ? parsed.ref.agent : parsed.agent;
+};
+
+export interface ResolvedAcpModelRef extends AcpModelRef {
+  profile: AcpAgentProfile;
+}
+
+/**
+ * Validates and resolves an `<agent>#<model>[:<thinking>]` reference, or returns `undefined` for
+ * a Pi reference (no `#`). Rejects unknown agents, empty model names, and explicit thinking levels
+ * on profiles without `thinkingConfigId` before any state mutation.
+ */
+export const resolveAcpModelRef = (
+  ref: string,
+  registry: AcpAgentRegistry,
+): ResolvedAcpModelRef | undefined => {
+  const parsed = parseAcpModelRef(ref, registry);
+  if (parsed.kind === "none") return undefined;
+  if (parsed.kind === "unknown_agent") {
+    throw new Error(
+      `model "${clipText(ref)}" names unknown ACP agent "${clipText(parsed.agent)}"; configured ACP agents: ${parsed.configured.join(", ")}`,
+    );
+  }
+  if (parsed.kind === "empty_model") {
+    throw new Error(`model "${clipText(ref)}" needs a model name after "${parsed.agent}#"`);
+  }
+  const profile = registry[parsed.ref.agent];
+  if (parsed.ref.thinkingLevel !== undefined && profile.thinkingConfigId === undefined) {
+    throw new Error(
+      `model "${clipText(ref)}" asks for thinking level "${parsed.ref.thinkingLevel}", but ACP agent "${clipText(parsed.ref.agent)}" has no thinkingConfigId`,
+    );
+  }
+  return { ...parsed.ref, profile };
+};
+
+/**
+ * Enforces runtime-kind compatibility on a model switch: the coordinator stays on Pi, and a worker
+ * switches only within Pi or within the same ACP agent because session histories cannot cross
+ * runtimes or ACP CLIs.
+ */
+export const assertAcpRuntimeSwitch = (
+  targetName: string,
+  currentModel: string | null | undefined,
+  requestedRef: string,
+  registry: AcpAgentRegistry,
+): void => {
+  const parsed = parseAcpModelRef(requestedRef, registry);
+  const requestedAgent = parsed.kind === "ok" ? parsed.ref.agent : undefined;
+  if (targetName === "coordinator") {
+    if (requestedAgent !== undefined) {
+      throw new Error(
+        `the coordinator cannot run on the ACP model "${clipText(requestedRef)}": the coordinator is Pi's own session`,
+      );
+    }
+    return;
+  }
+  const currentAgent = acpAgentOfModelRef(currentModel, registry);
+  if (requestedAgent !== currentAgent) {
+    throw new Error(
+      `cannot switch "${clipText(targetName)}" between ${currentAgent ?? "Pi"} and ${requestedAgent ?? "Pi"} models: their session histories are not interchangeable; add a new worker instead`,
+    );
+  }
 };
 
 /**

@@ -25,10 +25,11 @@ import {
 import {
   type AcpAgentRegistry,
   type AcpSteerMode,
-  acpAgentOfModelRef,
+  assertAcpRuntimeSwitch,
   DEFAULT_ACP_AGENTS,
   mergeAcpAgents,
   parseAcpModelRef,
+  resolveAcpModelRef,
 } from "./acp-registry.ts";
 import {
   type AcpSessionConfig,
@@ -988,30 +989,29 @@ export class WorkerRuntime {
     }
   }
 
-  async switchModel(
+  switchModel(
     caller: string,
     name: string,
     ref: string,
   ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
+    const run = this.#switchModel(caller, name, ref);
+    this.#track(
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
+  }
+
+  async #switchModel(
+    caller: string,
+    name: string,
+    ref: string,
+  ): Promise<{ model: string; state: RosterState; switched: "self" | "waiting" | "stopped" }> {
+    if (this.#closed) throw new Error("the swarm is shutting down");
     const callerIdentity = caller === COORDINATOR ? undefined : this.#roster.get(caller);
     const { model, thinkingLevel } = await this.#resolveModel(ref);
-    const parsedRequested = parseAcpModelRef(ref, this.#acpAgents);
-    const requestedAgent = parsedRequested.kind === "ok" ? parsedRequested.ref.agent : undefined;
-    const assertRuntimeKind = (target: RosterMember): void => {
-      const currentAgent = acpAgentOfModelRef(target.model, this.#acpAgents);
-      if (target.name === COORDINATOR && requestedAgent !== undefined) {
-        throw new Error(
-          `the coordinator cannot run on the ACP model "${clipText(ref)}": the coordinator is Pi's own session`,
-        );
-      }
-      // Persisted session ids belong to the originating ACP server and cannot be resumed by a
-      // different CLI process, so switching is allowed only between Pi models or within one ACP agent.
-      if (requestedAgent !== currentAgent) {
-        throw new Error(
-          `cannot switch "${clipText(target.name)}" between ${currentAgent ?? "Pi"} and ${requestedAgent ?? "Pi"} models: their session histories are not interchangeable; add a new worker instead`,
-        );
-      }
-    };
     const callerNow = caller === COORDINATOR ? undefined : this.#roster.get(caller);
     if (
       caller !== COORDINATOR &&
@@ -1025,20 +1025,21 @@ export class WorkerRuntime {
       this.#assertActiveCaller(caller);
       throw new Error(`"${clipText(caller)}" changed identity and cannot act`);
     }
-    this.#assertActiveCaller(caller);
-    let member = this.#roster.get(name);
-    if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
-    if (member.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
-    assertRuntimeKind(member);
+    const loadTarget = (): RosterMember => {
+      if (this.#closed) throw new Error("the swarm is shutting down");
+      this.#assertActiveCaller(caller);
+      const target = this.#roster.get(name);
+      if (target === undefined) throw new Error(`unknown member "${clipText(name)}"`);
+      if (target.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
+      assertAcpRuntimeSwitch(target.name, target.model, ref, this.#acpAgents);
+      return target;
+    };
+    let member = loadTarget();
 
     const hibernating = this.#hibernating.get(name);
     if (hibernating !== undefined) {
       await hibernating.catch(() => undefined);
-      this.#assertActiveCaller(caller);
-      member = this.#roster.get(name);
-      if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
-      if (member.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
-      assertRuntimeKind(member);
+      member = loadTarget();
     }
 
     if (member.status === "stopped") {
@@ -1047,11 +1048,7 @@ export class WorkerRuntime {
       const revival = this.#revivals.get(name);
       if (revival !== undefined && !revival.done) {
         await revival.outcome.catch(() => undefined);
-        this.#assertActiveCaller(caller);
-        member = this.#roster.get(name);
-        if (member === undefined) throw new Error(`unknown member "${clipText(name)}"`);
-        if (member.status === "killed") throw new Error(`member "${clipText(name)}" is killed`);
-        assertRuntimeKind(member);
+        member = loadTarget();
       }
     }
 
@@ -1072,6 +1069,14 @@ export class WorkerRuntime {
       );
     }
 
+    const assertStillActive = (): void => {
+      if (this.#closed) throw new Error("the swarm is shutting down");
+      if (live.disposed || this.#roster.get(name)?.status !== "active") {
+        throw new Error(`member "${clipText(name)}" was killed while its model was being switched`);
+      }
+      this.#assertActiveCaller(caller);
+    };
+
     const previousRef = member.model;
     live.switching = true;
     try {
@@ -1081,32 +1086,16 @@ export class WorkerRuntime {
         await live.session.setModel(model);
         modelChanged = true;
         // A kill of the target or of the caller may have landed while the model was being set.
-        if (live.disposed || this.#roster.get(name)?.status !== "active") {
-          throw new Error(
-            `member "${clipText(name)}" was killed while its model was being switched`,
-          );
-        }
-        this.#assertActiveCaller(caller);
+        assertStillActive();
         // Only an explicit suffix overrides the level Pi's `setModel` picks.
         if (thinkingLevel !== undefined) {
           await live.session.setThinkingLevel(thinkingLevel);
-          // A kill of the target or the caller may have landed while the level was being set.
-          if (live.disposed || this.#roster.get(name)?.status !== "active") {
-            throw new Error(
-              `member "${clipText(name)}" was killed while its model was being switched`,
-            );
-          }
-          this.#assertActiveCaller(caller);
+          assertStillActive();
         } else if (live.acp) {
           // ACP's setModel cleared every explicit level; reapply the configured default (ignoring
           // a level this model does not offer) just like a fresh connect.
           await live.session.resetThinkingLevel?.();
-          if (live.disposed || this.#roster.get(name)?.status !== "active") {
-            throw new Error(
-              `member "${clipText(name)}" was killed while its model was being switched`,
-            );
-          }
-          this.#assertActiveCaller(caller);
+          assertStillActive();
         }
       } catch (error) {
         // `setModel` itself applies a default thinking level before returning; if that or the
@@ -1443,30 +1432,9 @@ export class WorkerRuntime {
    * `workerThinkingLevel` for the session it opens.
    */
   async #resolveModel(ref: string): Promise<ResolvedModel> {
-    const parsedAcp = parseAcpModelRef(ref, this.#acpAgents);
-    if (parsedAcp.kind === "unknown_agent") {
-      throw new Error(
-        `model "${clipText(ref)}" names unknown ACP agent "${clipText(parsedAcp.agent)}"; configured ACP agents: ${parsedAcp.configured.join(", ")}`,
-      );
-    }
-    if (parsedAcp.kind === "empty_model") {
-      throw new Error(`model "${clipText(ref)}" needs a model name after "${parsedAcp.agent}#"`);
-    }
-    if (parsedAcp.kind === "ok") {
-      const { agent, model: modelId, thinkingLevel } = parsedAcp.ref;
-      const profile = this.#acpAgents[agent];
-      if (profile === undefined) {
-        throw new Error(
-          `model "${clipText(ref)}" names unknown ACP agent "${clipText(agent)}"; configured ACP agents: ${Object.keys(this.#acpAgents).sort().join(", ")}`,
-        );
-      }
-      if (thinkingLevel !== undefined && profile.thinkingConfigId === undefined) {
-        // Reject before any mutation so an explicit thinking request is never silently ignored
-        // and no unrevivable reference is written to roster.json.
-        throw new Error(
-          `model "${clipText(ref)}" asks for thinking level "${thinkingLevel}", but ACP agent "${clipText(agent)}" has no thinkingConfigId`,
-        );
-      }
+    const resolvedAcp = resolveAcpModelRef(ref, this.#acpAgents);
+    if (resolvedAcp !== undefined) {
+      const { agent, profile, model: modelId, thinkingLevel } = resolvedAcp;
       const config: AcpSessionConfig = {
         sessionDir: this.#sessions.sessionDir,
         agent,

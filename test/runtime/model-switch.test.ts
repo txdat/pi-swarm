@@ -128,7 +128,8 @@ test("omitted model defaults to caller's model and switching a stopped worker pe
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
 
-  await harness.runtime.shutdown(500);
+  await harness.runtime.dispose();
+  await harness.roster.update("w1", { status: "stopped" });
   assert.equal(harness.roster.get("w1")?.status, "stopped");
 
   await harness.actions.model("coordinator", { model: ALT });
@@ -315,4 +316,65 @@ test("a switch without a suffix leaves Pi's thinking level, ignoring workerThink
   // No Pi default in the test agentDir, so `setModel` keeps the current level, as before suffixes.
   assert.equal(harness.sessions.get("w1")?.thinkingLevel, "high");
   assert.equal(harness.roster.get("w1")?.model, ALT);
+});
+
+test("switchModel rejects once runtime.shutdown() has run (F89)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const modelBefore = harness.roster.get("w1")?.model;
+  await harness.runtime.shutdown(1000);
+  await assert.rejects(
+    () => harness.runtime.switchModel("coordinator", "w1", ALT),
+    /shutting down/,
+  );
+  assert.equal(harness.roster.get("w1")?.model, modelBefore);
+});
+
+test("runtime.shutdown() drains an in-flight switchModel before resolving (F89)", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([fauxAssistantMessage("done")]);
+  await addWorker(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  let enteredSetModel!: () => void;
+  const setModelEntered = new Promise<void>((resolve) => {
+    enteredSetModel = resolve;
+  });
+  let releaseSetModel!: () => void;
+  const setModelGate = new Promise<void>((resolve) => {
+    releaseSetModel = resolve;
+  });
+  const originalSetModel = session.setModel.bind(session);
+  session.setModel = async (model) => {
+    enteredSetModel();
+    await setModelGate;
+    return originalSetModel(model);
+  };
+
+  const switching = harness.runtime.switchModel("coordinator", "w1", ALT);
+  await setModelEntered;
+  let shutdownDone = false;
+  const shuttingDown = harness.runtime.shutdown(1000).then(() => {
+    shutdownDone = true;
+  });
+  // Yield a few microtasks: shutdown must stay pending until the tracked switch settles.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(shutdownDone, false);
+
+  releaseSetModel();
+  await assert.rejects(() => switching, /shutting down/);
+  await shuttingDown;
+  assert.equal(shutdownDone, true);
+  assert.equal(harness.roster.get("w1")?.status, "stopped");
 });
