@@ -58,9 +58,6 @@ export const acpModelFor = (agent: string, id: string): WorkerModel => ({
   maxTokens: 0,
 });
 
-/** Thin `agy` alias kept so existing SDK callers and tests compile without churn. */
-export const agyModelFor = (id: string): WorkerModel => acpModelFor("agy", id);
-
 // agy reports no price and runs on a subscription, so every recorded cost is zero.
 const zeroUsage = (): Usage => ({
   input: 0,
