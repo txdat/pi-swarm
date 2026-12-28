@@ -321,7 +321,7 @@ test("the overlay shows the swarm banner only when the viewport is wide and tall
   await tall.panel.refresh();
   const wideLines = rendered(tall.panel, BANNER_MIN_WIDTH);
   assert.equal(wideLines[0], SWARM_BANNER[0]);
-  assert.ok(wideLines[2]?.includes("Swarm: Demo"), wideLines[2]);
+  assert.ok(wideLines[6]?.includes("Swarm: Demo"), wideLines[6]);
 
   const narrowLines = rendered(tall.panel, BANNER_MIN_WIDTH - 1);
   assert.ok(narrowLines[0]?.startsWith("Swarm: Demo"), narrowLines[0]);

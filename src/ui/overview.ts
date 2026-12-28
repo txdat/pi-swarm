@@ -81,23 +81,33 @@ export interface RenderOptions {
 }
 
 export const SWARM_BANNER: readonly string[] = [
-  "       π",
-  "      π π",
-  "     π   π",
-  "    π π π π",
-  "   π       π",
-  "  π π     π π",
-  " π   π   π   π",
-  "π π π π π π π π",
+  "               π",
+  "              π π",
+  "             π   π",
+  "            π π π π",
+  "           π       π",
+  "          π π     π π",
+  "         π   π   π   π",
+  "        π π π π π π π π",
+  "       π               π",
+  "      π π             π π",
+  "     π   π           π   π",
+  "    π π π π         π π π π",
+  "   π       π       π       π",
+  "  π π     π π     π π     π π",
+  " π   π   π   π   π   π   π   π",
+  "π π π π π π π π π π π π π π π π",
 ];
-export const BANNER_MIN_WIDTH = 60;
-export const BANNER_MIN_ROWS = 20;
+export const BANNER_MIN_WIDTH = 72;
+export const BANNER_MIN_ROWS = 28;
 
 const BANNER_WIDTH = Math.max(...SWARM_BANNER.map((line) => line.length));
 const BANNER_GAP = "   ";
+const BANNER_TITLE_ROW = 6;
+const BANNER_GOAL_ROW = 7;
 
 const paintBannerLine = (line: string, index: number, paint: Paint): string =>
-  paint.fg(index < 4 ? "accent" : "muted", line);
+  paint.fg(index < SWARM_BANNER.length / 2 ? "accent" : "muted", line);
 
 /** A member row of the overview and the line it is drawn on. */
 export interface OverviewRow {
@@ -294,7 +304,8 @@ export const layoutOverview = (
     for (let index = 0; index < SWARM_BANNER.length; index += 1) {
       const raw = SWARM_BANNER[index] ?? "";
       const art = paintBannerLine(raw, index, paint);
-      const right = index === 2 ? titleLine : index === 3 ? goalLine : undefined;
+      const right =
+        index === BANNER_TITLE_ROW ? titleLine : index === BANNER_GOAL_ROW ? goalLine : undefined;
       if (right === undefined) {
         lines.push(art);
       } else {
