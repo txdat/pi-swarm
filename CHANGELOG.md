@@ -8,6 +8,33 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [Unreleased]
+
+### Added
+
+- **Workers stop on non-retryable turn failures:** when a turn fails in a way the runtime has
+  already given up retrying (Pi's `isRetryableAssistantError` verdict — out of quota or balance
+  included), the worker is persisted `stopped` and its session closed instead of returning to
+  `waiting` and flushing queued mentions into another failing turn, freeing its live slot. Its
+  spawner is told once, including that switching its model keeps it stopped until mentioned; the
+  next mention revives it and delivers the queued posts. Retryable failures (transient rate
+  limits, capacity, overload) and prompts rejected before their turn starts keep the previous
+  waiting-and-flush behavior, as do anything-mode and `from`-scoped parks, which survive the
+  stop. For ACP workers the classifier runs on the synthesized assistant message, so it applies
+  when the server surfaces a turn error (`stopReason: "error"`, a JSON-RPC prompt error, or a
+  mid-turn process exit); an error reported as plain reply text — as `agy` 1.6.4 reports quota,
+  ending the turn normally — still reaches the spawner as a normal result instead of stopping
+  the worker.
+- **Sierpinski π banner in the `/swarm` overlay:** the overlay draws the banner beside its
+  header when the viewport is wide and tall enough, and the README gains the matching π icon.
+
+### Changed
+
+- **Bundled skills, README, and ACP docs:** the `swarm`, `swarm-pane`, and `swarm-monitor`
+  skills are tightened to the actions agents actually need, the README is rewritten around the
+  current tool surface and configuration, and the architecture document's ACP sections are synced
+  with the shipped profiles.
+
 ## [0.5.1] - 2026-12-27
 
 ### Added
