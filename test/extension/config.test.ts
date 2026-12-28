@@ -278,12 +278,14 @@ test("workerSkills, workerContextFiles, and workerThinkingLevel parse, warn on i
   assert.equal(recordedOptions[0]?.thinkingLevel, "low");
 });
 
-test("acpAgents steer accepts cancel and queue and warns on an invalid value", async (t) => {
+test("acpAgents steer accepts inject and queue, defaults an omitted steer to inject, and warns on cancel and other invalid values", async (t) => {
   const dir = await agentDirWith(
     JSON.stringify({
       acpAgents: {
         q: { command: ["x"], steer: "queue" },
-        c: { command: ["x"], steer: "cancel" },
+        inj: { command: ["x"], steer: "inject" },
+        def: { command: ["x"] },
+        old: { command: ["x"], steer: "cancel" },
         bad: { command: ["x"], steer: "abort" },
       },
     }),
@@ -291,10 +293,15 @@ test("acpAgents steer accepts cancel and queue and warns on an invalid value", a
   t.after(dir.cleanup);
 
   const loaded = await loadUserSettings(dir.dir);
-  assert.deepEqual(Object.keys(loaded.settings.acpAgents ?? {}).sort(), ["c", "q"]);
+  assert.equal((DEFAULT_ACP_AGENTS.agy as { steer?: string } | undefined)?.steer, "inject");
+  assert.deepEqual(Object.keys(loaded.settings.acpAgents ?? {}).sort(), ["def", "inj", "q"]);
   assert.deepEqual(loaded.settings.acpAgents?.q, { command: ["x"], steer: "queue" });
-  assert.deepEqual(loaded.settings.acpAgents?.c, { command: ["x"], steer: "cancel" });
-  assert.equal(loaded.warnings.length, 1);
-  assert.ok(loaded.warnings[0]?.includes("bad"), JSON.stringify(loaded.warnings));
-  assert.ok(loaded.warnings[0]?.includes("steer"), JSON.stringify(loaded.warnings));
+  assert.deepEqual(loaded.settings.acpAgents?.inj, { command: ["x"], steer: "inject" });
+  assert.deepEqual(loaded.settings.acpAgents?.def, { command: ["x"] });
+  assert.equal(loaded.warnings.length, 2, JSON.stringify(loaded.warnings));
+  for (const agent of ["old", "bad"]) {
+    const warning = loaded.warnings.find((entry) => entry.includes(agent));
+    assert.ok(warning !== undefined, JSON.stringify(loaded.warnings));
+    assert.ok(warning.includes("steer"), warning);
+  }
 });

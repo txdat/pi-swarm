@@ -45,6 +45,10 @@ interface FakeTurn {
   response?: { stopReason?: string; usage?: Record<string, number> };
   holdUntilFile?: string;
   holdUntilCancel?: boolean;
+  holdUntilNextPrompt?: boolean;
+  onNextPromptUpdates?: unknown[];
+  refuseConcurrentPrompt?: boolean;
+  refuseConcurrentAndEndSameChunk?: boolean;
   incomingRequests?: { method: string; params?: unknown }[];
   lateRequest?: { delayMs: number; requestId: number; method: string; params?: unknown };
   crashAfterChunk?: { after: number; code: number; stderr?: string };
@@ -1090,6 +1094,108 @@ test("a mid-turn custom message resolves without reaching the server", {
 
   await writeFile(releaseFile, "go");
   await prompt;
+  await session.dispose();
+});
+
+test("injecting a prompt while assistant text streams closes that message before the injected user message and starts a fresh reply", {
+  timeout: 10_000,
+}, async (t) => {
+  const chunkTurn = (text: string) => ({
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text },
+  });
+  const env = await createEnv(t, {
+    turns: [
+      { updates: [chunkTurn("part 1")], holdUntilNextPrompt: true },
+      { updates: [chunkTurn("part 2")] },
+    ],
+  });
+  const session = await openSession(t, env);
+  const seen = watch(session);
+  const prompt = session.prompt("start");
+  await waitFor(
+    () => contentText(session.state.streamingMessage),
+    (text) => text.includes("part 1"),
+    "the first streamed reply",
+  );
+
+  const accepted = session.injectPrompt?.("steer now");
+  assert.equal(accepted, true);
+  await prompt;
+
+  const describe = (captured: CapturedEvent): string => {
+    const { event } = captured;
+    if (event.type === "message_start" || event.type === "message_end") {
+      return `${event.type}:${event.message.role}:${contentText(event.message)}`;
+    }
+    return event.type;
+  };
+  const sequence = seen.map(describe);
+  const endOfPart1 = sequence.indexOf("message_end:assistant:part 1");
+  const startOfUser = sequence.indexOf("message_start:user:steer now");
+  const endOfUser = sequence.indexOf("message_end:user:steer now");
+  const startOfPart2 = sequence.findIndex(
+    (entry, index) => index > endOfUser && entry.startsWith("message_start:assistant"),
+  );
+  const endOfPart2 = sequence.indexOf("message_end:assistant:part 2");
+  assert.ok(endOfPart1 >= 0, sequence.join(" | "));
+  assert.ok(startOfUser > endOfPart1, sequence.join(" | "));
+  assert.ok(endOfUser > startOfUser, sequence.join(" | "));
+  assert.ok(startOfPart2 > endOfUser, sequence.join(" | "));
+  assert.ok(endOfPart2 > startOfPart2, sequence.join(" | "));
+  const agentEnd = seen.findLast(({ event }) => event.type === "agent_end");
+  assert.ok(agentEnd !== undefined && agentEnd.event.type === "agent_end");
+  const finalText = agentEnd.event.messages.map((message) => contentText(message)).join("");
+  assert.equal(finalText, "part 2");
+  assert.equal(assistantTexts(session.messages).includes("part 1part 2"), false);
+  await session.dispose();
+});
+
+test("a thinking chunk after a refused inject does not wipe out the pre-inject reply fallback", {
+  timeout: 10_000,
+}, async (t) => {
+  const env = await createEnv(t, {
+    turns: [
+      {
+        updates: [
+          {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "original reply" },
+          },
+        ],
+        holdUntilNextPrompt: true,
+        refuseConcurrentPrompt: true,
+        onNextPromptUpdates: [
+          {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "thinking", thinking: "final thought only" },
+          },
+        ],
+      },
+    ],
+  });
+  const session = await openSession(t, env);
+  const seen = watch(session);
+  const prompt = session.prompt("start");
+  await waitFor(
+    () => contentText(session.state.streamingMessage),
+    (text) => text.includes("original reply"),
+    "the pre-inject reply",
+  );
+
+  let refused = false;
+  const accepted = session.injectPrompt?.("steer now", {
+    onRefused: () => {
+      refused = true;
+    },
+  });
+  assert.equal(accepted, true);
+  await prompt;
+  assert.equal(refused, true);
+  const agentEnd = seen.findLast(({ event }) => event.type === "agent_end");
+  assert.ok(agentEnd !== undefined && agentEnd.event.type === "agent_end");
+  const finalText = agentEnd.event.messages.map((message) => contentText(message)).join("");
+  assert.equal(finalText, "original reply");
   await session.dispose();
 });
 

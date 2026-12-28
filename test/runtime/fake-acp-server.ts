@@ -9,6 +9,10 @@ interface Turn {
   promptError?: string;
   holdUntilFile?: string;
   holdUntilCancel?: boolean;
+  holdUntilNextPrompt?: boolean;
+  onNextPromptUpdates?: unknown[];
+  refuseConcurrentPrompt?: boolean;
+  refuseConcurrentAndEndSameChunk?: boolean;
   incomingRequests?: { method: string; params?: unknown }[];
   lateRequest?: { delayMs: number; requestId: number; method: string; params?: unknown };
   crashAfterChunk?: { after: number; code: number; stderr?: string };
@@ -100,8 +104,19 @@ if (scenario.ignoreStdinClose) {
 
 const pendingServerRequests = new Map<number, (message: Record<string, unknown>) => void>();
 let nextServerRequestId = 900;
-let activeCancel: (() => void) | undefined;
-let promptResponded = false;
+
+interface OpenPrompt {
+  id: unknown;
+  turn: Turn;
+  responded: boolean;
+  nextPrompt: () => void;
+  nextPromptPromise: Promise<void>;
+  done: () => void;
+  donePromise: Promise<void>;
+  cancelWaiters: (() => void)[];
+}
+
+const openPrompts = new Set<OpenPrompt>();
 
 const respond = (id: unknown, result: unknown): void => {
   send({ jsonrpc: "2.0", id, result });
@@ -111,46 +126,48 @@ const respondError = (id: unknown, code: number, message: string): void => {
   send({ jsonrpc: "2.0", id, error: { code, message } });
 };
 
-const runPrompt = async (
-  id: unknown,
-  params: Record<string, unknown> | undefined,
-): Promise<void> => {
-  const promptIndex = countMethod("session/prompt") - 1;
+const sendUpdate = (item: unknown): void => {
+  const record = item as Record<string, unknown> | undefined;
+  const update =
+    record !== undefined && typeof record === "object" && "update" in record ? record.update : item;
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+};
+
+const runPrompt = async (id: unknown, promptIndex: number): Promise<void> => {
   const turn = scenario.turns?.[promptIndex] ?? {};
-  promptResponded = false;
-  let cancelWaiter: (() => void) | undefined;
-  const cancelled = new Promise<void>((resolve) => {
-    cancelWaiter = resolve;
+  let wakeNextPrompt: () => void = () => undefined;
+  const nextPromptPromise = new Promise<void>((resolve) => {
+    wakeNextPrompt = resolve;
   });
-  activeCancel = () => {
-    if (promptResponded) return;
-    if (scenario.ignoreCancel === true) return;
-    promptResponded = true;
-    if (scenario.cancelHoldFile !== undefined) {
-      const holdFile = scenario.cancelHoldFile;
-      void (async () => {
-        while (!existsSync(holdFile)) await sleep(10);
-        respond(id, { stopReason: "cancelled", usage: defaultUsage() });
-        cancelWaiter?.();
-      })();
-      return;
-    }
-    respond(id, { stopReason: "cancelled", usage: defaultUsage() });
-    cancelWaiter?.();
+  let finishDone: () => void = () => undefined;
+  const donePromise = new Promise<void>((resolve) => {
+    finishDone = resolve;
+  });
+  const ctx: OpenPrompt = {
+    id,
+    turn,
+    responded: false,
+    nextPrompt: wakeNextPrompt,
+    nextPromptPromise,
+    done: finishDone,
+    donePromise,
+    cancelWaiters: [],
   };
+  openPrompts.add(ctx);
+  const cancelled = new Promise<void>((resolve) => {
+    ctx.cancelWaiters.push(resolve);
+  });
   try {
     const updates = turn.updates ?? [];
     for (let index = 0; index < updates.length; index += 1) {
-      if (promptResponded) return;
+      if (ctx.responded) return;
       const item = updates[index] as Record<string, unknown> | undefined;
-      const update =
-        item !== undefined && typeof item === "object" && "update" in item ? item.update : item;
       const delayMs =
         item !== undefined && typeof item === "object" && "delayMs" in item
           ? Number(item.delayMs)
           : 0;
       if (delayMs > 0) await sleep(delayMs);
-      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+      sendUpdate(item);
       if (turn.crashAfterChunk !== undefined && index + 1 >= turn.crashAfterChunk.after) {
         if (turn.crashAfterChunk.stderr !== undefined) {
           process.stderr.write(turn.crashAfterChunk.stderr);
@@ -173,17 +190,25 @@ const runPrompt = async (
         }),
       );
     }
-    if (promptResponded) return;
-    if (turn.holdUntilFile !== undefined) {
-      while (!existsSync(turn.holdUntilFile) && !promptResponded) await sleep(10);
+    if (ctx.responded) return;
+    if (turn.holdUntilNextPrompt === true) {
+      await ctx.nextPromptPromise;
+      for (const item of turn.onNextPromptUpdates ?? []) {
+        if (ctx.responded) return;
+        sendUpdate(item);
+      }
+    } else if (turn.refuseConcurrentAndEndSameChunk === true) {
+      await ctx.nextPromptPromise;
+    } else if (turn.holdUntilFile !== undefined) {
+      while (!existsSync(turn.holdUntilFile) && !ctx.responded) await sleep(10);
     }
-    if (promptResponded) return;
+    if (ctx.responded) return;
     if (turn.holdUntilCancel === true) {
       await cancelled;
       return;
     }
-    if (promptResponded) return;
-    promptResponded = true;
+    if (ctx.responded) return;
+    ctx.responded = true;
     if (turn.promptError !== undefined) {
       respondError(id, -32603, turn.promptError);
       return;
@@ -205,9 +230,14 @@ const runPrompt = async (
       }, late.delayMs);
     }
   } finally {
-    if (activeCancel !== undefined) activeCancel = undefined;
+    openPrompts.delete(ctx);
+    ctx.done();
   }
-  void params;
+};
+
+const wakePrompt = (ctx: OpenPrompt): void => {
+  ctx.nextPrompt();
+  for (const resolve of ctx.cancelWaiters.splice(0)) resolve();
 };
 
 const handle = async (message: Record<string, unknown>): Promise<void> => {
@@ -272,11 +302,69 @@ const handle = async (message: Record<string, unknown>): Promise<void> => {
     return;
   }
   if (method === "session/prompt") {
-    void runPrompt(id, params);
+    // The log survives a stopped worker's process restart, so prompt indexes stay aligned
+    // with the scenario turns across processes.
+    const promptIndex = countMethod("session/prompt") - 1;
+    const existing = [...openPrompts].filter((ctx) => !ctx.responded);
+    const sameChunk = existing.find((ctx) => ctx.turn.refuseConcurrentAndEndSameChunk === true);
+    if (sameChunk !== undefined) {
+      const response = sameChunk.turn.response ?? {};
+      const errorLine = JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: "busy" },
+      });
+      const responseLine = JSON.stringify({
+        jsonrpc: "2.0",
+        id: sameChunk.id,
+        result: {
+          stopReason: response.stopReason ?? "end_turn",
+          usage: response.usage ?? defaultUsage(),
+        },
+      });
+      sameChunk.responded = true;
+      // One write carries the refusal before the earlier prompt's response, so the client
+      // settles the refusal while the earlier prompt is still open.
+      process.stdout.write(`${errorLine}\n${responseLine}\n`);
+      wakePrompt(sameChunk);
+      return;
+    }
+    if (existing.some((ctx) => ctx.turn.refuseConcurrentPrompt === true)) {
+      respondError(id, -32000, "busy");
+      for (const ctx of existing) {
+        if (ctx.turn.holdUntilNextPrompt === true) ctx.nextPrompt();
+      }
+      return;
+    }
+    const handingOff = existing.filter((ctx) => ctx.turn.holdUntilNextPrompt === true);
+    for (const ctx of handingOff) ctx.nextPrompt();
+    if (handingOff.length > 0) {
+      await Promise.all(handingOff.map((ctx) => ctx.donePromise));
+    }
+    void runPrompt(id, promptIndex);
     return;
   }
   if (method === "session/cancel") {
-    activeCancel?.();
+    if (scenario.ignoreCancel === true) return;
+    const targets = [...openPrompts].filter((ctx) => !ctx.responded);
+    if (scenario.cancelHoldFile !== undefined) {
+      const holdFile = scenario.cancelHoldFile;
+      void (async () => {
+        while (!existsSync(holdFile)) await sleep(10);
+        for (const ctx of targets) {
+          if (ctx.responded) continue;
+          ctx.responded = true;
+          respond(ctx.id, { stopReason: "cancelled", usage: defaultUsage() });
+          wakePrompt(ctx);
+        }
+      })();
+      return;
+    }
+    for (const ctx of targets) {
+      ctx.responded = true;
+      respond(ctx.id, { stopReason: "cancelled", usage: defaultUsage() });
+      wakePrompt(ctx);
+    }
     return;
   }
   if (id !== undefined) respondError(id, -32601, `Method not found: ${method}`);

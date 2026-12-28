@@ -190,6 +190,13 @@ interface LiveWorker {
   heldBelowCursor: Set<number>;
   omitted: number;
   /**
+   * Wake batches already injected into the open turn but not yet committed: their posts left
+   * `pending`, yet `readSeq`/`delivered` stay behind them until a clean settlement.
+   */
+  injected: { posts: BoardPost[]; omitted: number }[];
+  /** Set when the server refused an injected prompt; later mentions wait for the next turn. */
+  injectRefused: boolean;
+  /**
    * Highest queued seq a board notice has announced, so a retry or continuation repeats none;
    * `Infinity` while a notice waits in Pi's queue, since it covers every post until delivered.
    */
@@ -697,6 +704,8 @@ export class WorkerRuntime {
       acpSteer: resolved.acpSteer,
       reply: null,
       lastActivityAt: Date.now(),
+      injected: [],
+      injectRefused: false,
       spawnChecks: true,
     };
     live.unsubscribe = this.#observe(input.name, session);
@@ -1241,7 +1250,10 @@ export class WorkerRuntime {
     // A second wake joining this revival rescans the same park point and recounts the same
     // omitted posts; keep the larger count instead of adding them twice.
     if (omitted > 0) target.omitted = Math.max(target.omitted, omitted);
-    this.#nudge(member, target);
+    // ACP posts that triggered a revival stay queued for the flush after the revived
+    // session's first turn settles: injecting them into a redispatch brief turn would merge
+    // the brief's reply with theirs into one post. Mentions arriving after revival inject.
+    if (!reviving || !target.acp) this.#nudge(member, target);
     this.#track(
       this.#flushWakes(member).catch((error: unknown) =>
         this.#failWorker(member, promptFailure(detail(error))).catch((err: unknown) =>
@@ -1266,15 +1278,36 @@ export class WorkerRuntime {
     );
     if (first === undefined || !live.pending.some((post) => post.seq > live.nudgedSeq)) return;
     if (live.acp) {
-      // `sendCustomMessage` is a delivery API, not a turn-cancellation API, so cooperative ACP
-      // cancel-and-reprompt lives here where `nudgedSeq` dedupe, `#track` draining, and the
-      // `steer: "queue"` opt-out stay in one place. Setting `nudgedSeq` to Infinity before the
-      // in-flight cancel coalesces burst mentions into one `session/cancel`; `agent_settled` then
-      // flushes `live.pending` into the next turn with no extra reprompt flag. A concurrent
-      // kill/shutdown sets `live.disposed`, so that settlement starts no reprompt turn.
-      if (live.acpSteer === "queue") return;
-      live.nudgedSeq = Number.POSITIVE_INFINITY;
-      this.#track(abortQuietly(live.session));
+      // Inject immediately, with no debounce: each wake's queued posts become one added prompt
+      // on the open turn, so running tools keep their results. `nudgedSeq` advances only past
+      // this batch, so a later mention in the same turn injects again instead of waiting.
+      // Cursor and delivered commits stay deferred until a clean settlement (see
+      // `#commitInjected`): `readSeq` only moves forward and `delivered` only grows, so a
+      // commit now could not be rolled back if this prompt is refused or the turn fails.
+      if (live.acpSteer === "queue" || live.injectRefused) return;
+      const batchPosts = live.pending.filter(
+        (post) =>
+          (post.seq > readSeq || live.heldBelowCursor.has(post.seq)) &&
+          !this.#board.isDelivered(name, post.seq),
+      );
+      if (batchPosts.length === 0) return;
+      const batchSeqs = new Set(batchPosts.map((post) => post.seq));
+      live.pending = live.pending.filter((post) => !batchSeqs.has(post.seq));
+      const batch = { posts: batchPosts, omitted: live.omitted };
+      live.omitted = 0;
+      live.injected.push(batch);
+      live.nudgedSeq = batchPosts.reduce((max, post) => Math.max(max, post.seq), 0);
+      const content = this.#wakeContent(name, batchPosts, batch.omitted);
+      let accepted = false;
+      try {
+        accepted =
+          live.session.injectPrompt?.(content, {
+            onRefused: () => this.#requeueInjectedBatch(live, batch),
+          }) ?? false;
+      } catch {
+        accepted = false;
+      }
+      if (!accepted) this.#requeueInjectedBatch(live, batch);
       return;
     }
     live.nudgedSeq = Number.POSITIVE_INFINITY;
@@ -1450,7 +1483,7 @@ export class WorkerRuntime {
         model: acpModelFor(agent, modelId),
         ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
         acp: true,
-        acpSteer: profile.steer ?? "cancel",
+        acpSteer: profile.steer ?? "inject",
         open: (request) => startAcpSession(config, { ...input, cwd: request.cwd }),
         reopen: (request) =>
           reopenAcpSession(config, {
@@ -1473,7 +1506,7 @@ export class WorkerRuntime {
       model: parsed.model,
       ...(parsed.thinkingLevel === undefined ? {} : { thinkingLevel: parsed.thinkingLevel }),
       acp: false,
-      acpSteer: "cancel",
+      acpSteer: "inject",
       open: (request) => startWorkerSession(sessions, request),
       reopen: (request) => reopenWorkerSession(sessions, request),
     };
@@ -1581,10 +1614,17 @@ export class WorkerRuntime {
     if (live.failure !== null) {
       const failure = live.failure;
       live.failure = null;
+      // The turn failed, so its injected mentions were never committed: queue them for the
+      // recovery turn instead of dropping them or marking them delivered.
+      this.#requeueInjected(live);
       await this.#failWorker(name, failure);
       return;
     }
     if (live.acp) {
+      // Commit injected batches only now, on this clean, non-disposed settlement; an aborted
+      // settlement (`reply` undefined) re-queues them for the next turn instead.
+      if (live.reply === undefined) this.#requeueInjected(live);
+      else this.#commitInjected(name, live);
       // Take the turn's reply before the first await: a mention may start the next turn while the
       // board write is pending. Post through `post` so it checks the worker is still active and
       // records the leading `[done]` that lets an idle worker free its slot. The explicit mention
@@ -1658,6 +1698,72 @@ export class WorkerRuntime {
     live.watching = live.pending.length > 0;
   }
 
+  /** The one wake rendering shared by a post-turn flush and a mid-turn inject. */
+  #wakeContent(name: string, posts: readonly BoardPost[], omitted: number): string {
+    return formatWake(posts, omitted, (kept) => this.#board.expandForDelivery(name, kept)).content;
+  }
+
+  /**
+   * Advances the cursor and delivered set past a wake batch the member has accepted. An
+   * omission documents older skipped posts, so the cursor jumps to the batch's highest seq;
+   * otherwise it stops at the first mention outside the batch.
+   */
+  #commitWake(name: string, posts: readonly BoardPost[], omitted: number): void {
+    const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
+    if (highest === 0) return;
+    if (omitted > 0) {
+      this.#board.advanceReadSeq(name, highest);
+    } else {
+      const seen = new Set(posts.map((post) => post.seq));
+      this.#board.advanceReadUntilMention(name, highest, seen);
+      this.#board.markDelivered(name, seen);
+    }
+  }
+
+  /**
+   * Returns one refused or unwritten injected batch to `pending`, restoring its omission
+   * count. `heldBelowCursor` is never cleared by an inject, so spawn-window posts in the
+   * batch stay protected from `#dropRead` while they wait for the next turn.
+   */
+  #requeueInjectedBatch(live: LiveWorker, batch: LiveWorker["injected"][number]): void {
+    const index = live.injected.indexOf(batch);
+    if (index < 0) return;
+    live.injected.splice(index, 1);
+    live.injectRefused = true;
+    live.omitted += batch.omitted;
+    this.#mergePending(live, batch.posts);
+  }
+
+  /** Returns every un-committed injected batch to `pending`, for a non-clean settlement. */
+  #requeueInjected(live: LiveWorker): void {
+    if (live.injected.length === 0) return;
+    const batches = live.injected;
+    live.injected = [];
+    const posts: BoardPost[] = [];
+    for (const batch of batches) {
+      live.omitted += batch.omitted;
+      posts.push(...batch.posts);
+    }
+    this.#mergePending(live, posts);
+  }
+
+  #mergePending(live: LiveWorker, posts: readonly BoardPost[]): void {
+    const known = new Set(live.pending.map((post) => post.seq));
+    live.pending = [...live.pending, ...posts.filter((post) => !known.has(post.seq))].sort(
+      (left, right) => left.seq - right.seq,
+    );
+  }
+
+  /** Commits injected batches and releases their spawn-window holds, on a clean settlement. */
+  #commitInjected(name: string, live: LiveWorker): void {
+    const batches = live.injected;
+    live.injected = [];
+    for (const batch of batches) {
+      this.#commitWake(name, batch.posts, batch.omitted);
+      for (const post of batch.posts) live.heldBelowCursor.delete(post.seq);
+    }
+  }
+
   /** Drops queued posts the member already read, e.g. with `read_board` during its turn. */
   #dropRead(name: string, live: LiveWorker): void {
     const { readSeq } = this.#board.counters(name);
@@ -1690,6 +1796,8 @@ export class WorkerRuntime {
     live.done = false;
     live.reply = null;
     live.nudgedSeq = 0;
+    live.injected = [];
+    live.injectRefused = false;
     live.lastActivityAt = Date.now();
     this.#roster.setLiveState(name, "working");
     const signal = started();
@@ -1784,17 +1892,7 @@ export class WorkerRuntime {
       wake.content,
       wake.posts.map((post) => post.seq),
     );
-    if (accepted) {
-      const highest = posts.reduce((max, post) => Math.max(max, post.seq), 0);
-      if (highest > 0 && omitted > 0) {
-        // The wake's omission hint documents the older skipped posts; read_board can page them.
-        this.#board.advanceReadSeq(name, highest);
-      } else if (highest > 0) {
-        const seen = new Set(posts.map((post) => post.seq));
-        this.#board.advanceReadUntilMention(name, highest, seen);
-        this.#board.markDelivered(name, seen);
-      }
-    }
+    if (accepted) this.#commitWake(name, posts, omitted);
   }
 
   async #failWorker(name: string, failure: TurnFailure): Promise<void> {
@@ -1803,6 +1901,7 @@ export class WorkerRuntime {
     live.failing = true;
     const wasWatching = live.watching;
     live.watching = false;
+    this.#requeueInjected(live);
     try {
       await live.session.abort().catch(() => undefined);
       await live.session.waitForIdle().catch(() => undefined);
@@ -2141,6 +2240,8 @@ export class WorkerRuntime {
           acpSteer: resolved.acpSteer,
           reply: null,
           lastActivityAt: Date.now(),
+          injected: [],
+          injectRefused: false,
         };
         this.#live.set(name, live);
         let killedDuringRevive = false;

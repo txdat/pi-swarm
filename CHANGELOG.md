@@ -8,7 +8,7 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
-## [Unreleased]
+## [0.5.2] - 2026-12-28
 
 ### Added
 
@@ -30,6 +30,14 @@ heading.
 
 ### Changed
 
+- **Mid-turn `steer: "inject"` replaces `steer: "cancel"` for ACP workers:** `AcpAgentProfile.steer`
+  now accepts `"inject"` or `"queue"` and defaults to `"inject"` for both the built-in `agy`
+  preset and configured agents that omit `steer` (`"cancel"` is removed and warns as an invalid
+  value). A mid-turn `@mention` sends another `session/prompt` without `session/cancel`, letting
+  running tool calls finish and keep their results in the transcript while the prompts settle as
+  one turn with summed usage and a single final reply; if an ACP server refuses an added prompt,
+  the active turn continues without losing any pre-inject reply and the mention is delivered after
+  settlement.
 - **Bundled skills, README, and ACP docs:** the `swarm`, `swarm-pane`, and `swarm-monitor`
   skills are tightened to the actions agents actually need, the README is rewritten around the
   current tool surface and configuration, and the architecture document's ACP sections are synced
