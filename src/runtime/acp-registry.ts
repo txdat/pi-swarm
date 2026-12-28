@@ -2,15 +2,16 @@ import { thinkingSuffix, type WorkerThinkingLevel } from "./worker-session.ts";
 
 export type AcpSystemPromptMode = "antigravity-meta" | "prepend";
 
-export type AcpSteerMode = "cancel" | "queue";
+export type AcpSteerMode = "inject" | "queue";
 
 export interface AcpAgentProfile {
   command: readonly string[];
   systemPromptMode?: AcpSystemPromptMode;
   thinkingConfigId?: string;
   /**
-   * How a mid-turn mention steers a running turn; omitted defaults to "cancel" to match Pi's
-   * mid-turn responsiveness, while "queue" opts out for ACP CLIs whose cancel is slow or unsupported.
+   * How a mid-turn mention steers a running turn; omitted defaults to "inject" so the mention
+   * joins the open turn without cancelling running tools, while "queue" opts out when an ACP
+   * CLI cannot take a concurrent prompt.
    */
   steer?: AcpSteerMode;
 }
@@ -28,7 +29,7 @@ export const DEFAULT_ACP_AGENTS: AcpAgentRegistry = {
     ],
     systemPromptMode: "antigravity-meta",
     thinkingConfigId: "thought_level",
-    steer: "cancel",
+    steer: "inject",
   },
 };
 
@@ -119,7 +120,7 @@ const isSystemPromptMode = (value: unknown): value is AcpSystemPromptMode =>
   value === "antigravity-meta" || value === "prepend";
 
 const isSteerMode = (value: unknown): value is AcpSteerMode =>
-  value === "cancel" || value === "queue";
+  value === "inject" || value === "queue";
 
 const validThinkingConfigId = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0;
@@ -173,7 +174,7 @@ export const validateAcpAgents = (value: unknown): AcpAgentsValidation => {
       continue;
     }
     if (rawProfile.steer !== undefined && !isSteerMode(rawProfile.steer)) {
-      warnings.push(`ignoring "${label}": steer must be "cancel" or "queue"`);
+      warnings.push(`ignoring "${label}": steer must be "inject" or "queue"`);
       continue;
     }
     agents[agent] = {

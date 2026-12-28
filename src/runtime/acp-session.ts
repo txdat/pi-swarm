@@ -183,6 +183,24 @@ const qualifiesAsFinalText = (message: AssistantMessage): boolean => {
   return last !== undefined && last.type === "text" && last.text.length > 0;
 };
 
+const assistantTextOf = (message: AssistantMessage): string =>
+  message.content
+    .filter((block): block is TextContent => block.type === "text")
+    .map((block) => block.text)
+    .join("");
+
+// One logical turn may hold several prompts open at once; usage is the sum across them, so a
+// handoff `end_turn` never settles the turn while a later prompt still owes its reply.
+const addUsage = (left: Usage, right: Usage): Usage => ({
+  input: left.input + right.input,
+  output: left.output + right.output,
+  cacheRead: left.cacheRead + right.cacheRead,
+  cacheWrite: left.cacheWrite + right.cacheWrite,
+  reasoning: (left.reasoning ?? 0) + (right.reasoning ?? 0),
+  totalTokens: left.totalTokens + right.totalTokens,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+});
+
 interface OpenTool {
   toolCallId: string;
   name: string;
@@ -193,6 +211,12 @@ interface StreamingAssistant {
   messageId?: string;
 }
 
+interface PromptEntry {
+  order: number;
+  injected: boolean;
+  onRefused?: () => void;
+}
+
 interface Turn {
   done: boolean;
   aborted: boolean;
@@ -201,6 +225,10 @@ interface Turn {
   abortTimer?: ReturnType<typeof setTimeout>;
   abortWaiters: (() => void)[];
   resolvePrompt: () => void;
+  openPrompts: Set<PromptEntry>;
+  usage: Usage;
+  nextInjectOrder: number;
+  preInjectFallback?: { text: string; injectOrder: number };
 }
 
 type TurnOutcome =
@@ -335,6 +363,7 @@ export class AcpAgentSession implements WorkerSession {
     const promptDone = new Promise<void>((resolve) => {
       resolvePrompt = resolve;
     });
+    const firstEntry: PromptEntry = { order: 0, injected: false };
     const turn: Turn = {
       done: false,
       aborted: false,
@@ -342,6 +371,9 @@ export class AcpAgentSession implements WorkerSession {
       forceAbort: false,
       abortWaiters: [],
       resolvePrompt,
+      openPrompts: new Set([firstEntry]),
+      usage: zeroUsage(),
+      nextInjectOrder: 0,
     };
     // Acceptance is signaled after the request is written, not when the answer arrives: the
     // runtime waits for preflightResult before `swarm(add)` returns, while agy answers only at
@@ -360,10 +392,10 @@ export class AcpAgentSession implements WorkerSession {
     // rejected response is never left unhandled.
     responsePromise.then(
       (result) => {
-        this.#onPromptResponse(turn, result);
+        this.#onPromptResponse(turn, firstEntry, result);
       },
       (error: unknown) => {
-        this.#onPromptFailure(turn, error);
+        this.#onPromptFailure(turn, firstEntry, error);
       },
     );
     this.#turn = turn;
@@ -376,7 +408,69 @@ export class AcpAgentSession implements WorkerSession {
     await promptDone;
   }
 
-  /** ACP runs one prompt at a time; the runtime keeps a queued mention for after the turn ends. */
+  injectPrompt(text: string, options?: { onRefused?: () => void }): boolean {
+    const turn = this.#turn;
+    if (turn === undefined || turn.done || turn.aborted || turn.forceAbort || this.#disposed) {
+      return false;
+    }
+    const client = this.#client;
+    if (client === undefined || client.exited) return false;
+    // Write before closing the streaming message or queueing the user message: a synchronous
+    // write failure must leave the transcript untouched so the caller can re-queue the batch.
+    let responsePromise: Promise<unknown>;
+    try {
+      responsePromise = client.request("session/prompt", {
+        sessionId: this.#acpSessionId,
+        prompt: [{ type: "text", text }],
+      });
+    } catch {
+      return false;
+    }
+    const order = ++turn.nextInjectOrder;
+    const entry: PromptEntry = { order, injected: true, onRefused: options?.onRefused };
+    turn.openPrompts.add(entry);
+    // Attach directly, with no async hop, so a refusal in the same stdout chunk as the
+    // earlier prompt's response runs before that response can settle the turn.
+    responsePromise.then(
+      (result) => {
+        this.#onPromptResponse(turn, entry, result);
+      },
+      (error: unknown) => {
+        this.#onPromptFailure(turn, entry, error);
+      },
+    );
+    // Close the in-progress assistant message without touching open tool calls: an injected
+    // user message inside it would interleave the transcript and merge two replies into one.
+    if (this.#streaming !== undefined) {
+      const closed = this.#finishStreaming(
+        streamingStopReason(this.#streaming.message),
+        zeroUsage(),
+      );
+      if (qualifiesAsFinalText(closed)) {
+        turn.preInjectFallback = { text: assistantTextOf(closed), injectOrder: order };
+      }
+    } else if (this.#pendingEnd !== undefined) {
+      const closed = this.#endPending("stop", zeroUsage());
+      if (qualifiesAsFinalText(closed)) {
+        turn.preInjectFallback = { text: assistantTextOf(closed), injectOrder: order };
+      }
+    }
+    const userMessage: UserMessage = {
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp: Date.now(),
+    };
+    this.#messages.push(userMessage);
+    this.#persistQueue.push(userMessage);
+    this.#emit({ type: "message_start", message: userMessage });
+    this.#emit({ type: "message_end", message: userMessage });
+    return true;
+  }
+
+  /**
+   * Mid-turn delivery goes through `injectPrompt`, which can report a synchronous refusal;
+   * a board notice here has no turn to steer, so it stays a no-op.
+   */
   sendCustomMessage(
     _message: Parameters<WorkerSession["sendCustomMessage"]>[0],
     _options?: Parameters<WorkerSession["sendCustomMessage"]>[1],
@@ -726,28 +820,46 @@ export class AcpAgentSession implements WorkerSession {
     this.#settleTurn(turn, { kind: "error", message: client.exitMessage(info) });
   }
 
-  #onPromptResponse(turn: Turn, result: unknown): void {
+  #onPromptResponse(turn: Turn, entry: PromptEntry, result: unknown): void {
     if (turn.done || turn.forceAbort) return;
+    if (!turn.openPrompts.delete(entry)) return;
     const record =
       typeof result === "object" && result !== null
         ? (result as { stopReason?: unknown; usage?: unknown })
         : {};
     const rawReason = typeof record.stopReason === "string" ? record.stopReason : "end_turn";
     const stopReason = mapStopReason(rawReason);
-    const usage = mapUsage(record.usage);
+    turn.usage = addUsage(turn.usage, mapUsage(record.usage));
+    // An injected prompt that resolves supersedes text closed before it; an earlier prompt's
+    // handoff must not clear a later refused prompt's preserved fallback.
+    if (
+      entry.injected &&
+      turn.preInjectFallback !== undefined &&
+      entry.order >= turn.preInjectFallback.injectOrder
+    ) {
+      turn.preInjectFallback = undefined;
+    }
+    if (turn.openPrompts.size > 0) return;
     this.#settleTurn(turn, {
       kind: "response",
       stopReason,
-      usage,
+      usage: turn.usage,
       aborted: stopReason === "aborted" || turn.aborted,
     });
   }
 
-  #onPromptFailure(turn: Turn, error: unknown): void {
+  #onPromptFailure(turn: Turn, entry: PromptEntry, error: unknown): void {
     if (turn.done) return;
     if (turn.forceAbort) return;
+    if (!turn.openPrompts.delete(entry)) return;
     if (turn.aborted) {
       this.#settleTurn(turn, { kind: "abort" });
+      return;
+    }
+    // A refusal while an earlier prompt is still open is not a turn failure: report it
+    // synchronously so the caller re-queues now, before a later line settles the turn.
+    if (entry.injected && error instanceof AcpRpcError && turn.openPrompts.size > 0) {
+      entry.onRefused?.();
       return;
     }
     const message = error instanceof Error ? error.message : String(error);
@@ -772,6 +884,7 @@ export class AcpAgentSession implements WorkerSession {
   #settleTurn(turn: Turn, outcome: TurnOutcome): void {
     if (turn.done) return;
     turn.done = true;
+    turn.openPrompts.clear();
     if (turn.abortTimer !== undefined) {
       clearTimeout(turn.abortTimer);
       turn.abortTimer = undefined;
@@ -813,6 +926,15 @@ export class AcpAgentSession implements WorkerSession {
       }
     }
     this.#closeOpenTools();
+    // A refused inject leaves the text closed before it as the turn's reply: emit it as a new
+    // final message rather than rewriting the closed one already in the transcript.
+    if (
+      finalMessage === undefined &&
+      outcome.kind === "response" &&
+      turn.preInjectFallback !== undefined
+    ) {
+      finalMessage = this.#appendTextAssistant(turn.preInjectFallback.text, finalStop, finalUsage);
+    }
     if (finalMessage === undefined) {
       finalMessage =
         outcome.kind === "error"
@@ -901,6 +1023,18 @@ export class AcpAgentSession implements WorkerSession {
     return message;
   }
 
+  #appendTextAssistant(text: string, stopReason: StopReason, usage: Usage): AssistantMessage {
+    const message = this.#newAssistantMessage();
+    if (text.length > 0) message.content.push({ type: "text", text });
+    message.stopReason = stopReason;
+    message.usage = usage;
+    this.#emit({ type: "message_start", message: cloneAssistant(message) });
+    this.#messages.push(message);
+    this.#persistQueue.push(message);
+    this.#emit({ type: "message_end", message });
+    return message;
+  }
+
   #appendEmptyAssistant(
     stopReason: StopReason,
     usage: Usage,
@@ -922,6 +1056,9 @@ export class AcpAgentSession implements WorkerSession {
     if (turn === undefined || turn.done) return;
     const text = chunkText(update);
     if (text === undefined || text.length === 0) return;
+    // Newer text supersedes text closed before an inject, so it is no longer the fallback;
+    // thinking-only chunks must not clear it because they do not qualify as final text.
+    if (kind === "text") turn.preInjectFallback = undefined;
     // A finished tool already ended the previous text message for content; close its deferred end
     // event before the next assistant message starts.
     this.#flushPendingEnd();
@@ -979,6 +1116,7 @@ export class AcpAgentSession implements WorkerSession {
     if (turn === undefined || turn.done) return;
     const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
     if (toolCallId === undefined) return;
+    turn.preInjectFallback = undefined;
     const name = typeof update.name === "string" ? update.name : "tool";
     const rawInput = update.rawInput;
     const args = (

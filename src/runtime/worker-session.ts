@@ -115,6 +115,11 @@ export const isWorkerThinkingLevel = (v: unknown): v is WorkerThinkingLevel =>
  */
 export interface WorkerSession {
   prompt: AgentSession["prompt"];
+  /**
+   * Adds a prompt to the open turn, returning whether it was written. A refusal while an
+   * earlier prompt is still open invokes `onRefused` synchronously instead of failing the turn.
+   */
+  injectPrompt?(text: string, options?: { onRefused?: () => void }): boolean;
   sendCustomMessage: AgentSession["sendCustomMessage"];
   abort: AgentSession["abort"];
   waitForIdle: AgentSession["waitForIdle"];

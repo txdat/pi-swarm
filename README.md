@@ -35,7 +35,7 @@ alt+s             # Open the same overlay while a swarm is active
 - **Shared append-only board (`post_message`, `read_board`, `swarm_wait`):** Monotonic `#seq` JSONL log with `@name`/`@<prefix>`/`@all`/`@coordinator` addressing, `[done]` auto-waking the spawner, automatic `notes/<seq>.md` offloading above `2,000` chars (inline delivery up to `10,000` chars), auto-park on turn settle, mid-turn steering, and ~150 ms coordinator wake coalescing.
 - **Workspace isolation (`inherit` / `share` / `branch`):** Run workers in the spawner's cwd, a detached Git worktree (`share`), or an isolated local Git clone (`branch`), with containment-checked cleanup on `kill` and `quit`.
 - **Conversation forking (`fork`):** Branch a new Pi worker from the coordinator or another member's persisted session instead of starting cold.
-- **External ACP workers (`<agent>#`):** Run workers on `agy` (built in) or any configured ACP CLI over stdio with automatic reply posting and mid-turn cancel-and-reprompt steering.
+- **External ACP workers (`<agent>#`):** Run workers on `agy` (built in) or any configured ACP CLI over stdio with automatic reply posting and mid-turn inject steering (`steer: "inject"` by default).
 - **Reload durability & clean quit:** `reload`, `new`, `resume`, and `fork` preserve the board, roster, and worktrees (`stopped` workers revive on the next mention); `quit` prunes managed workspaces and removes the session directory.
 - **Lean TUI & bundled skills:** Reactive 1-line widget (zero polling timers), `/swarm` overlay with `plan.json` outcome threads and read-only worker transcripts, plus bundled `swarm`, `swarm-pane`, and `swarm-monitor` skills.
 
@@ -62,7 +62,7 @@ Write a worker's `model` as `<agent>#<model>[:<thinking>]` to run it on an Agent
 
 - **Built-in `agy#`:** `agy#<model>[:<thinking>]` works out of the box with zero configuration using the user's `agy` CLI.
 - **Custom ACP CLIs:** Add other agents under `acpAgents` in `<agentDir>/pi-swarm.json` (see [Configuration](#configuration)).
-- **Board integration:** ACP workers have no Pi history or swarm tools. Each turn's last reply posts automatically to the spawner (or `coordinator` once the spawner is killed), an empty turn posts one notice there, and a mid-turn `@mention` cancels the running turn (`session/cancel`) and reprompts with queued mentions unless the agent sets `steer: "queue"`.
+- **Board integration:** ACP workers have no Pi history or swarm tools. Each turn's last reply posts automatically to the spawner (or `coordinator` once the spawner is killed), an empty turn posts one notice there, and a mid-turn `@mention` injects another `session/prompt` into the running turn (no cancel, so running tools finish) unless the agent sets `steer: "queue"` to wait for the turn to finish; a refused inject falls back to delivery on the next turn.
 - **Limits:** `swarm({ action: "models" })` never lists ACP refs; there is no fallback to Pi; `fork` (into or from ACP), ACP coordinators, ACP monitors, and switching across runtimes or between different ACP agents are refused before changing state. Tokens are recorded under `provider: <agent>` at zero cost, and saved transcripts, hibernation, revival, and same-agent model switches work like Pi workers.
 
 ## Configuration
@@ -85,7 +85,7 @@ Every option has a working default. Pass options to `createSwarmExtension` in SD
 - `command` *(required)* — non-empty array of non-empty strings spawned directly as the ACP stdio server.
 - `systemPromptMode` *(optional)* — `"prepend"` (default; prepends worker instructions to turn 1 of a new session) or `"antigravity-meta"` (built-in `agy` default; sends `_meta.antigravity.systemPrompt.append` on `session/new`).
 - `thinkingConfigId` *(optional)* — ACP `session/set_config_option` `configId` for `:<thinking>` and `workerThinkingLevel` (built-in `agy`: `"thought_level"`); when omitted, global `workerThinkingLevel` is skipped and an explicit `:<thinking>` suffix is rejected before changing state.
-- `steer` *(optional)* — `"cancel"` (default; mid-turn `@mention` cancels and reprompts) or `"queue"` (waits for the active turn to finish).
+- `steer` *(optional)* — `"inject"` (default; mid-turn `@mention` joins the active turn as another prompt) or `"queue"` (waits for the active turn to finish).
 
 Example `<agentDir>/pi-swarm.json`:
 
@@ -96,7 +96,7 @@ Example `<agentDir>/pi-swarm.json`:
   "acpAgents": {
     "claude": {
       "command": ["claude-code-acp"],
-      "steer": "cancel"
+      "steer": "inject"
     },
     "codex": {
       "command": ["codex-acp"],
