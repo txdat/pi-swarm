@@ -58,6 +58,8 @@
     "prepare": "npm run build",
     "pretest": "npm run devtools:ensure",
     "test": "node --import ./test/devtools-resolve.mjs --test --test-isolation=none \"test/**/*.test.ts\"",
+    "pretest:live": "npm run devtools:ensure",
+    "test:live": "node --import ./test/devtools-resolve.mjs --test --test-isolation=none test/live/acp-acceptance.ts",
     "pretypecheck": "npm run devtools:ensure",
     "typecheck": "tsc --noEmit",
     "format:check": "biome check .",

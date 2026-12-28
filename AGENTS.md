@@ -34,7 +34,7 @@ The system design contract lives in [`docs/architecture/0_pi-swarm-extension.htm
 7. **Runtime `model` switch:** Omitted `name` resolves to the **caller**; omitted `model` defaults to the caller's current model. Worker self-switch calls `workerSession.setModel(model)` + persists to `roster.json` without changing state or calling `prompt(...)`; switching a `stopped` worker persists the new model for its next revival. A switch never crosses runtimes or ACP agents: an `<agent>#` worker switches only to another model of the same `<agent>` (a stopped one stores the model ID unchecked, while explicit `:<thinking>` without `thinkingConfigId` is rejected before mutating state) and a Pi worker only to a Pi model; the coordinator cannot run on an ACP agent.
 8. **Headless safety:** Skip all `ctx.ui.setWidget`, `ctx.ui.setStatus`, `ctx.ui.custom`, and `ctx.ui.notify` calls when `ctx.mode !== "tui"`.
 9. **Tracked async handlers:** Never leave session event handlers or rejected-`prompt` `failWorker` recoveries detached. Track every handler promise for `dispose()`/`shutdown()` to drain, and guard both spawn and revival against concurrent `kill`.
-10. **Plugin-agnostic & lean workers:** `pi-swarm` never references or hardcodes external plugins or workflows. Workers default to `workerExtensions: "none"` (built-in tools + the 4 swarm tools only) and receive any external instructions or file paths through their `brief`. An `<agent>#<model>[:<thinking>]` reference runs the worker on that configured ACP CLI (built-in `agy`, or `acpAgents` in `pi-swarm.json`) over stdio without Pi extensions or project context, is never chosen automatically (no fallback, never listed by `models`), and `agy#<model>[:<thinking>]` is the only model form besides `opencode-go/deepseek-v4.1-flash` permitted for real-worker testing.
+10. **Plugin-agnostic & lean workers:** `pi-swarm` never references or hardcodes external plugins or workflows. Workers default to `workerExtensions: "none"` (built-in tools + the 4 swarm tools only) and receive any external instructions or file paths through their `brief`. An `<agent>#<model>[:<thinking>]` reference runs the worker on that configured ACP CLI (built-in `agy`, or `acpAgents` in `pi-swarm.json`) over stdio without Pi extensions or project context, is never chosen automatically (no fallback, never listed by `models`), and `agy#<model>[:<thinking>]` and `claude#<model>[:<thinking>]` are the only model forms besides `opencode-go/deepseek-v4.1-flash` permitted for real-worker testing.
 
 ## Repository Layout
 
@@ -51,7 +51,7 @@ skills/
   swarm-pane/SKILL.md
   swarm-monitor/SKILL.md
 scripts/        # preview-extension.ts: the /swarm-preview overlay over fake data (not shipped)
-test/           # Unit & integration suites (node:test), run against src/
+test/           # Unit & integration suites (node:test), run against src/; test/live is opt-in (npm run test:live)
 dist/           # Generated ESM build (tsc); the Pi entry point lives here
 ```
 
@@ -59,6 +59,7 @@ dist/           # Generated ESM build (tsc); the Pi entry point lives here
 
 ```sh
 npm test               # node --test --test-isolation=none "test/**/*.test.ts"
+npm run test:live      # real agy#/claude# workers (spends quota; claude needs CLAUDE_ACP=<abs path to claude-acp.js>)
 npm run typecheck      # tsc --noEmit
 npm run format:check   # biome check .
 npm run build          # clean + tsc -p tsconfig.build.json -> dist/
@@ -70,7 +71,7 @@ Tests import `src/` directly, so a build is not needed to run them; rebuild befo
 
 ## Testing With Real Workers
 
-Whenever pi-swarm is tested with real workers (a live session, not unit tests or fakes), use **only** the model `opencode-go/deepseek-v4.1-flash` for every worker, e.g. `swarm({ action: "add", name: "w1", model: "opencode-go/deepseek-v4.1-flash" })`. Do not run real-worker tests on any other model, except a worker whose model is written `agy#<model>[:<thinking>]`, which runs on the user's `agy` CLI over ACP.
+Whenever pi-swarm is tested with real workers (a live session, not unit tests or fakes), use **only** the model `opencode-go/deepseek-v4.1-flash` for every worker, e.g. `swarm({ action: "add", name: "w1", model: "opencode-go/deepseek-v4.1-flash" })`. Do not run real-worker tests on any other model, except a worker whose model is written `agy#<model>[:<thinking>]`, which runs on the user's `agy` CLI over ACP, or `claude#<model>[:<thinking>]`, which runs on Claude Code through the `claude-acp` bridge configured in `acpAgents`.
 
 ## Auditing
 
