@@ -92,17 +92,29 @@ Example `<agentDir>/pi-swarm.json`, where `claude` runs Claude Code through the 
 ```json
 {
   "maxLiveWorkers": 8,
-  "workerExtensions": "none",
+  "workerExtensions": "load",
+  "workerThinkingLevel": "high",
   "acpAgents": {
     "claude": {
-      "command": ["node", "/path/to/dev-stack/plugins/claude-acp/dist/claude-acp.js"],
+      "command": [
+        "node",
+        "$DEV_STACK/plugins/claude-acp/dist/claude-acp.js",
+        "--plugin-dir",
+        "$DEV_STACK/dist/dev"
+      ],
       "thinkingConfigId": "effort",
       "steer": "inject"
     },
-    "codex": {
-      "command": ["codex-acp"],
-      "thinkingConfigId": "reasoning_effort",
-      "steer": "queue"
+    "agy": {
+      "command": [
+        "agy",
+        "acp",
+        "--include-default-customizations=false",
+        "--dangerously-skip-permissions"
+      ],
+      "systemPromptMode": "antigravity-meta",
+      "thinkingConfigId": "thought_level",
+      "steer": "inject"
     }
   }
 }
