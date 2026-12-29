@@ -99,6 +99,7 @@ export interface UserSettings {
   acpAgents?: AcpAgentRegistry;
   shutdownTimeoutMs?: number;
   watchdogIntervalMs?: number;
+  showBanner?: boolean;
 }
 
 export interface SwarmExtensionOptions extends UserSettings {
@@ -128,6 +129,7 @@ const SETTING_KEYS = new Set([
   "acpAgents",
   "shutdownTimeoutMs",
   "watchdogIntervalMs",
+  "showBanner",
 ]);
 
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
@@ -174,6 +176,10 @@ export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSett
   posField("maxLiveWorkers");
   posField("shutdownTimeoutMs");
   posField("watchdogIntervalMs");
+  if (doc.showBanner !== undefined) {
+    if (typeof doc.showBanner === "boolean") settings.showBanner = doc.showBanner;
+    else warnings.push(`${USER_CONFIG_FILE}: ignoring "showBanner": expected true or false`);
+  }
   if (doc.workerExtensions !== undefined) {
     if (isExtensions(doc.workerExtensions)) settings.workerExtensions = doc.workerExtensions;
     else {
@@ -232,6 +238,8 @@ export const resolveSettings = (
   const watchdogIntervalMs = isPosInt(explicit.watchdogIntervalMs)
     ? explicit.watchdogIntervalMs
     : file.watchdogIntervalMs;
+  const showBanner =
+    typeof explicit.showBanner === "boolean" ? explicit.showBanner : file.showBanner;
   const acpAgents =
     explicit.acpAgents === undefined && file.acpAgents === undefined
       ? undefined
@@ -245,6 +253,7 @@ export const resolveSettings = (
     ...(acpAgents === undefined ? {} : { acpAgents }),
     ...(shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs }),
     ...(watchdogIntervalMs === undefined ? {} : { watchdogIntervalMs }),
+    ...(showBanner === undefined ? {} : { showBanner }),
   };
 };
 
@@ -278,6 +287,8 @@ export const createSwarmExtension = (
   let bufferParked = false;
   /** The coordinator's current turns were started by an anything-mode park. */
   let watching = false;
+  /** Whether the `/swarm` overview draws the banner; off unless configured. */
+  let showBanner = false;
   /** A wake message was sent but `agent_start` has not yet acknowledged its turn. */
   let wakeTurnSent = false;
   let pendingCoordinatorReadSeq = 0;
@@ -464,6 +475,7 @@ export const createSwarmExtension = (
           tui,
           keybindings,
           settings: transcriptSettings(pi.getSettings()),
+          banner: showBanner,
           done,
           onStatus: (text) => ctx.ui.setStatus(STATUS_KEY, text),
           hyperlinks: getCapabilities().hyperlinks,
@@ -608,6 +620,7 @@ export const createSwarmExtension = (
       const user = await loadUserSettings(agentDir);
       for (const warning of user.warnings) notifyTui(ctx, `pi-swarm: ${warning}`, "warning");
       const settings = resolveSettings(options, user.settings);
+      showBanner = settings.showBanner ?? false;
       const bound = await SwarmSession.open({
         agentDir,
         cwd: ctx.cwd,

@@ -36,6 +36,8 @@ export interface SwarmPanelOptions {
   done?: (result: undefined) => void;
   onStatus?: (text: string | undefined) => void;
   hyperlinks?: boolean;
+  /** Show the Sierpinski π banner in the overview; off by default. */
+  banner?: boolean;
   paint?: Paint;
   fill?: boolean;
   keybindings?: TranscriptKeybindings;
@@ -131,6 +133,7 @@ export class SwarmPanel implements Component {
   }
 
   #showBanner(): boolean {
+    if (this.#options.banner !== true) return false;
     const rows = this.#options.tui.terminal?.rows;
     return (
       rows !== undefined &&
