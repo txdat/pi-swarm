@@ -49,7 +49,12 @@ test("a host setting overrides the user file and defaults workerExtensions to no
   const empty = await agentDirWith(null);
   t.after(empty.cleanup);
   const file = await agentDirWith(
-    JSON.stringify({ maxLiveWorkers: 3, shutdownTimeoutMs: 1500, watchdogIntervalMs: 900 }),
+    JSON.stringify({
+      maxLiveWorkers: 3,
+      shutdownTimeoutMs: 1500,
+      watchdogIntervalMs: 900,
+      showBanner: true,
+    }),
   );
   t.after(file.cleanup);
 
@@ -59,6 +64,7 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     maxLiveWorkers: 3,
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
+    showBanner: true,
   });
   assert.deepEqual(await loadUserSettings(empty.dir), { settings: {}, warnings: [] });
 
@@ -69,6 +75,7 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     workerContextFiles: "none",
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
+    showBanner: true,
   });
   assert.deepEqual(resolveSettings({ workerExtensions: "load" }, loaded.settings), {
     maxLiveWorkers: 3,
@@ -77,6 +84,7 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     workerContextFiles: "none",
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
+    showBanner: true,
   });
   assert.deepEqual(resolveSettings({ watchdogIntervalMs: 50 }, loaded.settings), {
     maxLiveWorkers: 3,
@@ -85,6 +93,16 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     workerContextFiles: "none",
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 50,
+    showBanner: true,
+  });
+  assert.deepEqual(resolveSettings({ showBanner: false }, loaded.settings), {
+    maxLiveWorkers: 3,
+    workerExtensions: "none",
+    workerSkills: "none",
+    workerContextFiles: "none",
+    shutdownTimeoutMs: 1500,
+    watchdogIntervalMs: 900,
+    showBanner: false,
   });
 });
 
@@ -113,6 +131,7 @@ test("an unknown key or wrong type warns while valid sibling keys and defaults k
       workerExtensions: "all",
       shutdownTimeoutMs: -1,
       watchdogIntervalMs: 0,
+      showBanner: "yes",
     }),
   );
   t.after(dir.cleanup);
@@ -125,6 +144,7 @@ test("an unknown key or wrong type warns while valid sibling keys and defaults k
       'ignoring "maxLiveWorker": unknown key',
       'ignoring "shutdownTimeoutMs": expected a positive integer',
       'ignoring "watchdogIntervalMs": expected a positive integer',
+      'ignoring "showBanner": expected true or false',
       'ignoring "workerExtensions": expected "load" or "none"',
     ],
   );

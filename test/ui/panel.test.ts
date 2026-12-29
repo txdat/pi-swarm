@@ -314,10 +314,16 @@ test("a filled overlay draws exactly the terminal's rows", async () => {
   panel.dispose();
 });
 
-test("the overlay shows the swarm banner only when the viewport is wide and tall enough", async () => {
+test("the overlay hides the swarm banner by default and shows it on request only when the viewport is wide and tall enough", async () => {
   const fake = fakeSource({ members: [member("coordinator"), member("w1")] });
 
-  const tall = openPanel(fake, BANNER_MIN_ROWS);
+  const byDefault = openPanel(fake, BANNER_MIN_ROWS);
+  await byDefault.panel.refresh();
+  const defaultLines = rendered(byDefault.panel, BANNER_MIN_WIDTH);
+  assert.ok(defaultLines[0]?.startsWith("Swarm: Demo"), defaultLines[0]);
+  byDefault.panel.dispose();
+
+  const tall = openPanel(fake, BANNER_MIN_ROWS, { banner: true });
   await tall.panel.refresh();
   const wideLines = rendered(tall.panel, BANNER_MIN_WIDTH);
   assert.equal(wideLines[0], SWARM_BANNER[0]);
@@ -327,7 +333,7 @@ test("the overlay shows the swarm banner only when the viewport is wide and tall
   assert.ok(narrowLines[0]?.startsWith("Swarm: Demo"), narrowLines[0]);
   tall.panel.dispose();
 
-  const short = openPanel(fake, BANNER_MIN_ROWS - 1);
+  const short = openPanel(fake, BANNER_MIN_ROWS - 1, { banner: true });
   await short.panel.refresh();
   const shortLines = rendered(short.panel, BANNER_MIN_WIDTH);
   assert.ok(shortLines[0]?.startsWith("Swarm: Demo"), shortLines[0]);

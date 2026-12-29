@@ -78,6 +78,7 @@ Every option has a working default. Pass options to `createSwarmExtension` in SD
 | `workerContextFiles` | `"none"` | `"none"` or `"inherit"` (load `AGENTS.md` / project context files). |
 | `workerThinkingLevel` | *(unset)* | Default worker thinking level (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`); overridden by `:<thinking>`. |
 | `watchdogIntervalMs` | `180000` | Stall watchdog tick interval (ms) while a `monitor`/`monitor-N` worker is live. |
+| `showBanner` | `false` | Draw the Sierpiński π banner in the `/swarm` overview when the viewport is wide and tall enough. |
 | `acpAgents` | `{ "agy": … }` | Map of `<agent>` names (`/^[a-z0-9][a-z0-9_-]*$/`) to ACP profiles, replacing each overridden agent's whole profile over the built-in `agy` preset. |
 
 ### `acpAgents` Profile Fields
