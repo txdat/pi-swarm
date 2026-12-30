@@ -8,6 +8,12 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.5.4] - 2026-12-30
+
+### Added
+
+- **`debug` config option (`boolean`, default `false`):** setting `"debug": true` in `<agentDir>/pi-swarm.json` (or SDK options) keeps the swarm session directory (`<agentDir>/swarm/<sessionId>/`) on disk after a `quit` shutdown instead of discarding it, while still stopping workers, releasing the owner claim, and clearing the TUI widget.
+
 ## [0.5.3] - 2026-12-30
 
 ### Added

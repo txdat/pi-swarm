@@ -79,6 +79,7 @@ Every option has a working default. Pass options to `createSwarmExtension` in SD
 | `workerThinkingLevel` | *(unset)* | Default worker thinking level (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`); overridden by `:<thinking>`. |
 | `watchdogIntervalMs` | `180000` | Stall watchdog tick interval (ms) while a `monitor`/`monitor-N` worker is live. |
 | `showBanner` | `false` | Draw the Sierpiński π banner in the `/swarm` overview when the viewport is wide and tall enough. |
+| `debug` | `false` | Keep the swarm session directory (`<agentDir>/swarm/<sessionId>/`) on disk after `quit` instead of removing it. |
 | `acpAgents` | `{ "agy": … }` | Map of `<agent>` names (`/^[a-z0-9][a-z0-9_-]*$/`) to ACP profiles, replacing each overridden agent's whole profile over the built-in `agy` preset. |
 
 ### `acpAgents` Profile Fields

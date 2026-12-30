@@ -100,6 +100,7 @@ export interface UserSettings {
   shutdownTimeoutMs?: number;
   watchdogIntervalMs?: number;
   showBanner?: boolean;
+  debug?: boolean;
 }
 
 export interface SwarmExtensionOptions extends UserSettings {
@@ -130,6 +131,7 @@ const SETTING_KEYS = new Set([
   "shutdownTimeoutMs",
   "watchdogIntervalMs",
   "showBanner",
+  "debug",
 ]);
 
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
@@ -182,6 +184,10 @@ export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSett
   if (doc.showBanner !== undefined) {
     if (typeof doc.showBanner === "boolean") settings.showBanner = doc.showBanner;
     else warnings.push(`${USER_CONFIG_FILE}: ignoring "showBanner": expected true or false`);
+  }
+  if (doc.debug !== undefined) {
+    if (typeof doc.debug === "boolean") settings.debug = doc.debug;
+    else warnings.push(`${USER_CONFIG_FILE}: ignoring "debug": expected true or false`);
   }
   if (doc.workerExtensions !== undefined) {
     if (isExtensions(doc.workerExtensions)) {
@@ -250,6 +256,7 @@ export const resolveSettings = (
     : file.watchdogIntervalMs;
   const showBanner =
     typeof explicit.showBanner === "boolean" ? explicit.showBanner : file.showBanner;
+  const debug = typeof explicit.debug === "boolean" ? explicit.debug : file.debug;
   const acpAgents =
     explicit.acpAgents === undefined && file.acpAgents === undefined
       ? undefined
@@ -264,6 +271,7 @@ export const resolveSettings = (
     ...(shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs }),
     ...(watchdogIntervalMs === undefined ? {} : { watchdogIntervalMs }),
     ...(showBanner === undefined ? {} : { showBanner }),
+    ...(debug === undefined ? {} : { debug }),
   };
 };
 
@@ -299,6 +307,8 @@ export const createSwarmExtension = (
   let watching = false;
   /** Whether the `/swarm` overview draws the banner; off unless configured. */
   let showBanner = false;
+  /** Whether a `quit` shutdown keeps the swarm directory on disk for inspection. */
+  let debug = false;
   /** A wake message was sent but `agent_start` has not yet acknowledged its turn. */
   let wakeTurnSent = false;
   let pendingCoordinatorReadSeq = 0;
@@ -631,6 +641,7 @@ export const createSwarmExtension = (
       for (const warning of user.warnings) notifyTui(ctx, `pi-swarm: ${warning}`, "warning");
       const settings = resolveSettings(options, user.settings);
       showBanner = settings.showBanner ?? false;
+      debug = settings.debug ?? false;
       const bound = await SwarmSession.open({
         agentDir,
         cwd: ctx.cwd,
@@ -773,7 +784,7 @@ export const createSwarmExtension = (
     clearTui(ctx);
   };
 
-  pi.on("session_shutdown", async (event, ctx) => close(ctx, event.reason === "quit"));
+  pi.on("session_shutdown", async (event, ctx) => close(ctx, event.reason === "quit" && !debug));
 
   return {
     current: () => session,
