@@ -72,7 +72,7 @@ test("a mention that lands inside a member's spawn window is delivered after the
   const reported = receipt.warnings.some((warning) => warning.includes("@w3"));
   assert.equal(delivered, !reported);
   assert.equal(
-    promptsFor(harness, "w3").filter((text) => text.endsWith("start the new job")).length,
+    promptsFor(harness, "w3").filter((text) => text.startsWith("start the new job")).length,
     1,
   );
   const w3 = await waitFor(
