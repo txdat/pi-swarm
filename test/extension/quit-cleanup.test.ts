@@ -123,6 +123,36 @@ test("a quit removes the whole swarm session directory", async (t) => {
   assert.deepEqual(instance.uiCalls.setWidget.at(-1), ["swarm", undefined]);
 });
 
+test("debug: true in pi-swarm.json keeps the swarm session directory on quit", async (t) => {
+  const harness = await createExtensionHarness();
+  t.after(harness.cleanup);
+  await writeFile(path.join(harness.agentDir, "pi-swarm.json"), JSON.stringify({ debug: true }));
+  harness.respond([fauxAssistantMessage("acknowledged")]);
+  const instance = await harness.start({ mode: "tui" });
+  await instance.call("swarm", {
+    action: "add",
+    name: "w1",
+    brief: "work",
+    model: harness.modelRef,
+  });
+  await harness.sessionFor("w1").waitForIdle();
+  await writePlan(harness.swarmDir);
+
+  await instance.emit("session_shutdown", { reason: "quit" });
+
+  const kept = await listing(harness.swarmDir);
+  for (const name of ["roster.json", "board.jsonl", "plan.json", "sessions"]) {
+    assert.ok(kept.includes(name), `debug quit removed ${name}`);
+  }
+  assert.equal(row(await readRoster(harness.swarmDir), "w1").status, "stopped");
+  assert.equal(
+    (await readdir(harness.swarmDir)).some((name) => name.startsWith("owner.")),
+    false,
+    "owner claim should be released on debug quit",
+  );
+  assert.deepEqual(instance.uiCalls.setWidget.at(-1), ["swarm", undefined]);
+});
+
 test("a reload, new, resume, or fork shutdown keeps the session directory until the next quit removes it", async (t) => {
   for (const reason of ["reload", "new", "resume", "fork"]) {
     const harness = await createExtensionHarness();

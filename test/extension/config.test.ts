@@ -54,6 +54,7 @@ test("a host setting overrides the user file and defaults workerExtensions to no
       shutdownTimeoutMs: 1500,
       watchdogIntervalMs: 900,
       showBanner: true,
+      debug: true,
     }),
   );
   t.after(file.cleanup);
@@ -65,6 +66,7 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
     showBanner: true,
+    debug: true,
   });
   assert.deepEqual(await loadUserSettings(empty.dir), { settings: {}, warnings: [] });
 
@@ -76,6 +78,7 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
     showBanner: true,
+    debug: true,
   });
   assert.deepEqual(resolveSettings({ workerExtensions: "load" }, loaded.settings), {
     maxLiveWorkers: 3,
@@ -85,6 +88,7 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
     showBanner: true,
+    debug: true,
   });
   assert.deepEqual(resolveSettings({ watchdogIntervalMs: 50 }, loaded.settings), {
     maxLiveWorkers: 3,
@@ -94,8 +98,9 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 50,
     showBanner: true,
+    debug: true,
   });
-  assert.deepEqual(resolveSettings({ showBanner: false }, loaded.settings), {
+  assert.deepEqual(resolveSettings({ showBanner: false, debug: false }, loaded.settings), {
     maxLiveWorkers: 3,
     workerExtensions: "none",
     workerSkills: "none",
@@ -103,6 +108,7 @@ test("a host setting overrides the user file and defaults workerExtensions to no
     shutdownTimeoutMs: 1500,
     watchdogIntervalMs: 900,
     showBanner: false,
+    debug: false,
   });
 });
 
@@ -132,6 +138,7 @@ test("an unknown key or wrong type warns while valid sibling keys and defaults k
       shutdownTimeoutMs: -1,
       watchdogIntervalMs: 0,
       showBanner: "yes",
+      debug: "yes",
     }),
   );
   t.after(dir.cleanup);
@@ -145,6 +152,7 @@ test("an unknown key or wrong type warns while valid sibling keys and defaults k
       'ignoring "shutdownTimeoutMs": expected a positive integer',
       'ignoring "watchdogIntervalMs": expected a positive integer',
       'ignoring "showBanner": expected true or false',
+      'ignoring "debug": expected true or false',
       'ignoring "workerExtensions": expected "load", "none", or an array of non-empty paths',
     ],
   );
