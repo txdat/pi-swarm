@@ -6,10 +6,15 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { workerExtensionLoaderOptions } from "../../src/runtime/worker-session.ts";
 import { createExtensionHarness, type ExtensionHarness } from "./fixture.ts";
 
-test("workerExtensions maps load and none without granting host-wide discovery by default", () => {
+test("workerExtensions maps load, none, and path arrays without granting host-wide discovery by default", () => {
   assert.deepEqual(workerExtensionLoaderOptions(undefined), { noExtensions: true });
   assert.deepEqual(workerExtensionLoaderOptions("none"), { noExtensions: true });
+  assert.deepEqual(workerExtensionLoaderOptions([]), { noExtensions: true });
   assert.deepEqual(workerExtensionLoaderOptions("load"), { noExtensions: false });
+  assert.deepEqual(workerExtensionLoaderOptions(["/opt/dev.js"]), {
+    noExtensions: true,
+    additionalExtensionPaths: ["/opt/dev.js"],
+  });
 });
 
 /** The probes' log; `Symbol.for` keeps one log even when a loader evaluates a probe again. */
@@ -62,4 +67,13 @@ test("a worker defaults to none and skips host extensions unless workerExtension
 
   const isolatedLog = await spawnWorkerAndReadLog(isolated);
   assert.deepEqual(isolatedLog, []);
+
+  const selectedPath = path.join(isolated.base, "selected-probe.ts");
+  await installProbe(selectedPath, "selected");
+  const selective = await createExtensionHarness({ workerExtensions: [selectedPath] });
+  t.after(selective.cleanup);
+  await installProbe(path.join(selective.agentDir, "extensions", "host-probe.ts"), "host");
+
+  const selectiveLog = await spawnWorkerAndReadLog(selective);
+  assert.deepEqual(selectiveLog, ["selected"]);
 });

@@ -49,19 +49,24 @@ export interface TranscriptKeybindings {
 const EXPAND_KEY = "app.tools.expand";
 const FALLBACK_PAGE = 10;
 
-const BRIEF_START = /^You are "/;
+const BRIEF_LINE = /^You are "/;
 const MODEL_SWITCH = /^"[^"]+" switched your model to "[^"]+"\. Continue your unfinished work\.$/;
 const WAKE_LINE = /^#\d+ \S+: /;
 const WAKE_OMITTED = /^\(\d+ older matching posts omitted;/;
 
+const isBriefIdentityLine = (line: string): boolean =>
+  BRIEF_LINE.test(line) && line.includes('" (spawner: ');
+
 /**
  * The kind of user message pi-swarm itself sends, derived from its text so nothing extra is
- * persisted per dispatch. The brief is checked first: its second line is itself a `#<seq> <member>:`
- * line, which would otherwise read as a wake.
+ * persisted per dispatch. The brief is checked first: a brief may begin with a `#<seq> <member>:`
+ * line or carry legacy first-line identity, which would otherwise read as a wake.
  */
 export const messageLabel = (text: string): MessageLabel | undefined => {
-  const first = text.split("\n")[0] ?? "";
-  if (BRIEF_START.test(text) && first.includes('" (spawner: ')) return "brief";
+  const lines = text.split("\n");
+  const first = lines[0] ?? "";
+  const last = lines[lines.length - 1] ?? "";
+  if (isBriefIdentityLine(last) || isBriefIdentityLine(first)) return "brief";
   if (text.startsWith("[tick] ")) return "monitor tick";
   if (MODEL_SWITCH.test(text)) return "model switch";
   if (WAKE_LINE.test(first) || WAKE_OMITTED.test(first)) return "wake";

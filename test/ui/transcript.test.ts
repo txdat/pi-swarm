@@ -144,6 +144,7 @@ test("an aborted reply marks its rows failed with Operation aborted and ignores 
 
 test("kind labels cover the four runtime formats and nothing else", () => {
   const cases: [string, string | undefined][] = [
+    ['build\n\nYou are "w1" (spawner: coordinator, workspace: inherit /w, brief: #3).', "brief"],
     ['You are "w1" (spawner: coordinator, workspace: inherit /w).\n#3 coordinator: build', "brief"],
     ["#7 w2: @w1 done", "wake"],
     [

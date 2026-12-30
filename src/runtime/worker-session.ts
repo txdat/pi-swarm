@@ -43,7 +43,7 @@ When finished, post a concise summary starting with "[done]" mentioning your spa
 Use @name only to wake members who must act now, never as a CC.
 In "share" or "branch" workspaces, commit changes before reporting done.
 You may spawn helpers with swarm(add) and check status/models or switch your model with swarm.
-Your name, spawner, and workspace appear at the top of your initial brief message.
+Your name, spawner, and workspace appear at the end of your initial brief message.
 </swarm_worker>`;
 
 /**
@@ -88,7 +88,7 @@ export const settleForkedLeaf = (manager: SessionManager): string[] => {
   return settled;
 };
 
-export type WorkerExtensions = "load" | "none";
+export type WorkerExtensions = "load" | "none" | readonly string[];
 export type WorkerSkills = "none" | "inherit";
 export type WorkerContextFiles = "none" | "inherit";
 export type WorkerThinkingLevel = Extract<
@@ -235,13 +235,21 @@ export const resolveWorkerTools = (
 
 export interface WorkerExtensionLoaderOptions {
   noExtensions: boolean;
+  additionalExtensionPaths?: string[];
 }
 
 export const workerExtensionLoaderOptions = (
   workerExtensions: WorkerExtensions | undefined,
-): WorkerExtensionLoaderOptions => ({
-  noExtensions: workerExtensions !== "load",
-});
+): WorkerExtensionLoaderOptions => {
+  if (workerExtensions === "load") return { noExtensions: false };
+  if (Array.isArray(workerExtensions) && workerExtensions.length > 0) {
+    return { noExtensions: true, additionalExtensionPaths: [...workerExtensions] };
+  }
+  return { noExtensions: true };
+};
+
+const loadsExtensions = (options: WorkerExtensionLoaderOptions): boolean =>
+  !options.noExtensions || (options.additionalExtensionPaths?.length ?? 0) > 0;
 
 type DefaultLoaderOptions = ConstructorParameters<typeof DefaultResourceLoader>[0];
 
@@ -506,7 +514,7 @@ const resourceLoaderFor = async (
       ? await loadStatic()
       : await config.resourceCache.acquire(cacheCwd, config.agentDir, loadStatic, variant);
   const monitor = isMonitorName(input.worker.name);
-  if (extensionOptions.noExtensions) return staticWorkerLoader(shared, monitor);
+  if (!loadsExtensions(extensionOptions)) return staticWorkerLoader(shared, monitor);
   const loader = create({
     cwd: input.cwd,
     agentDir: config.agentDir,
@@ -546,7 +554,7 @@ const createWorkerSession = async (
       sessionManager,
       settingsManager,
       customTools: config.customTools?.(input.worker.name) ?? [],
-      ...(extensionOptions.noExtensions ? { tools: resolveWorkerTools(settingsManager) } : {}),
+      ...(!loadsExtensions(extensionOptions) ? { tools: resolveWorkerTools(settingsManager) } : {}),
       ...(config.workerThinkingLevel === undefined
         ? {}
         : { thinkingLevel: config.workerThinkingLevel }),

@@ -216,7 +216,7 @@ test("a mention after a reload revives a stopped worker with its history", async
   );
   assert.equal(revived.sessionFile, firstSession.sessionFile);
   assert.deepEqual(transcriptText(revived, "user"), [
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: work`,
+    `work\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
     "#3 coordinator: @w1 resume the plan",
   ]);
   assert.deepEqual(transcriptText(revived, "assistant"), ["acknowledged", "back on it"]);

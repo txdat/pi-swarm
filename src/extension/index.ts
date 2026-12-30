@@ -135,7 +135,10 @@ const SETTING_KEYS = new Set([
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const isExtensions = (v: unknown): v is WorkerExtensions => v === "none" || v === "load";
+const isExtensions = (v: unknown): v is WorkerExtensions =>
+  v === "none" ||
+  v === "load" ||
+  (Array.isArray(v) && v.every((item) => typeof item === "string" && item.trim().length > 0));
 const isInheritOrNone = (v: unknown): v is "none" | "inherit" => v === "none" || v === "inherit";
 
 export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSettings> => {
@@ -181,9 +184,14 @@ export const loadUserSettings = async (agentDir: string): Promise<LoadedUserSett
     else warnings.push(`${USER_CONFIG_FILE}: ignoring "showBanner": expected true or false`);
   }
   if (doc.workerExtensions !== undefined) {
-    if (isExtensions(doc.workerExtensions)) settings.workerExtensions = doc.workerExtensions;
-    else {
-      warnings.push(`${USER_CONFIG_FILE}: ignoring "workerExtensions": expected "load" or "none"`);
+    if (isExtensions(doc.workerExtensions)) {
+      settings.workerExtensions = Array.isArray(doc.workerExtensions)
+        ? [...doc.workerExtensions]
+        : doc.workerExtensions;
+    } else {
+      warnings.push(
+        `${USER_CONFIG_FILE}: ignoring "workerExtensions": expected "load", "none", or an array of non-empty paths`,
+      );
     }
   }
   const modeField = (key: "workerSkills" | "workerContextFiles"): void => {
@@ -221,7 +229,9 @@ export const resolveSettings = (
     ? explicit.maxLiveWorkers
     : file.maxLiveWorkers;
   const workerExtensions = isExtensions(explicit.workerExtensions)
-    ? explicit.workerExtensions
+    ? Array.isArray(explicit.workerExtensions)
+      ? [...explicit.workerExtensions]
+      : explicit.workerExtensions
     : (file.workerExtensions ?? "none");
   const workerSkills = isInheritOrNone(explicit.workerSkills)
     ? explicit.workerSkills

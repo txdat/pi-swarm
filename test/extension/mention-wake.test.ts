@@ -26,7 +26,7 @@ interface Receipt {
 
 /** Initial brief prompt format sent to a worker on inherit workspace. */
 const briefPrompt = (harness: ExtensionHarness, name: string, seq: number, text: string): string =>
-  `You are "${name}" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#${seq} coordinator: ${text}`;
+  `${text}\n\nYou are "${name}" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #${seq}).`;
 
 /** The prompts one member's sessions were dispatched, in dispatch order. */
 const promptsFor = (harness: ExtensionHarness, name: string): string[] =>

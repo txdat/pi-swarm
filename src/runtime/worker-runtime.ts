@@ -1809,12 +1809,8 @@ export class WorkerRuntime {
     workspace: WorkspaceRecord,
     brief: Pick<BoardPost, "seq" | "member" | "text">,
   ): Promise<boolean> {
-    const identity = `You are "${name}" (spawner: ${brief.member}, workspace: ${workspace.mode} ${workspace.path}).`;
-    const accepted = await this.#dispatch(
-      name,
-      `${identity}\n#${brief.seq} ${brief.member}: ${brief.text}`,
-      [brief.seq],
-    );
+    const identity = `You are "${name}" (spawner: ${brief.member}, workspace: ${workspace.mode} ${workspace.path}, brief: #${brief.seq}).`;
+    const accepted = await this.#dispatch(name, `${brief.text}\n\n${identity}`, [brief.seq]);
     if (accepted) {
       this.#board.advanceReadSeq(name, brief.seq);
       this.#markBriefAccepted(name);

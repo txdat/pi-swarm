@@ -145,8 +145,27 @@ test("an unknown key or wrong type warns while valid sibling keys and defaults k
       'ignoring "shutdownTimeoutMs": expected a positive integer',
       'ignoring "watchdogIntervalMs": expected a positive integer',
       'ignoring "showBanner": expected true or false',
-      'ignoring "workerExtensions": expected "load" or "none"',
+      'ignoring "workerExtensions": expected "load", "none", or an array of non-empty paths',
     ],
+  );
+});
+
+test("workerExtensions accepts an array of extension paths in pi-swarm.json", async (t) => {
+  const dir = await agentDirWith(
+    JSON.stringify({ workerExtensions: ["/opt/dev.js", "/opt/a.js"] }),
+  );
+  t.after(dir.cleanup);
+
+  const loaded = await loadUserSettings(dir.dir);
+  assert.deepEqual(loaded.warnings, []);
+  assert.deepEqual(loaded.settings, { workerExtensions: ["/opt/dev.js", "/opt/a.js"] });
+  assert.deepEqual(resolveSettings({}, loaded.settings).workerExtensions, [
+    "/opt/dev.js",
+    "/opt/a.js",
+  ]);
+  assert.deepEqual(
+    resolveSettings({ workerExtensions: ["/opt/override.js"] }, loaded.settings).workerExtensions,
+    ["/opt/override.js"],
   );
 });
 
@@ -155,7 +174,7 @@ test("invalid workerExtensions warns in TUI and falls back to none", async (t) =
   t.after(harness.cleanup);
   await writeFile(
     path.join(harness.agentDir, USER_CONFIG_FILE),
-    JSON.stringify({ workerExtensions: ["/opt/ext.js"] }),
+    JSON.stringify({ workerExtensions: [""] }),
   );
 
   const instance = await harness.start({ mode: "tui" });

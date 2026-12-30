@@ -318,7 +318,7 @@ test("a coordinator fork reads the session file the host has when the fork is re
   assert.ok(
     inherited <
       user.indexOf(
-        `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: take it from here`,
+        `take it from here\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
       ),
     user.join("\n"),
   );
@@ -385,7 +385,7 @@ test("reload persists readSeq for worker and coordinator and resumes unread ment
   assert.deepEqual(
     (harness.prompts.get("w1") ?? []).map((p) => p.text),
     [
-      `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: initial task`,
+      `initial task\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
       "#2 coordinator: @w1 unread task",
     ],
   );

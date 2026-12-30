@@ -176,7 +176,7 @@ test("briefs and wakeups are dispatched with prompt templates disabled and #seq 
   assert.equal(dispatched.length, 2);
   assert.equal(
     dispatched[0].text,
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: /literal-brief`,
+    `/literal-brief\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
   );
   assert.match(dispatched[1].text, /^#\d+ coordinator: @w1 \/literal-wake$/);
   for (const call of dispatched) {
@@ -189,7 +189,9 @@ test("briefs and wakeups are dispatched with prompt templates disabled and #seq 
   const session = harness.sessions.get("w1");
   assert.ok(session !== undefined);
   const user = transcriptText(session, "user");
-  assert.ok(user.some((text) => text.includes("#1 coordinator: /literal-brief")));
+  assert.ok(
+    user.some((text) => text.startsWith("/literal-brief\n\n") && text.includes("brief: #1")),
+  );
   assert.ok(user.some((text) => text.includes("/literal-wake")));
 });
 
@@ -1524,7 +1526,7 @@ test("a mention landing during roster.update after receipt.seq is caught in the 
 
   const dispatched = (harness.prompts.get("w1") ?? []).map((entry) => entry.text);
   assert.equal(dispatched.length, 2);
-  assert.match(dispatched[0], /#1 coordinator: work$/);
+  assert.match(dispatched[0], /^work\n\nYou are "w1" \(spawner: coordinator, .+, brief: #1\)\.$/);
   assert.equal(dispatched[1], "#2 coordinator: @w1 late window note");
 });
 
@@ -1633,7 +1635,7 @@ test("spawn brief longer than MAX_POST_CHARS is posted to the board untruncated 
   assert.deepEqual(posts[2]?.mentions, ["w1", "w2"]);
   assert.equal(
     harness.prompts.get("w1")?.[0]?.text,
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#3 coordinator: ${longBrief}`,
+    `${longBrief}\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #3).`,
   );
 });
 

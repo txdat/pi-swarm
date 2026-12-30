@@ -30,7 +30,7 @@ test("only a live idle monitor takes a synthetic prompt", async (t) => {
   assert.deepEqual(
     (harness.prompts.get("monitor") ?? []).map((entry) => entry.text),
     [
-      `You are "monitor" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: watch the swarm`,
+      `watch the swarm\n\nYou are "monitor" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
     ],
   );
 
@@ -42,7 +42,7 @@ test("only a live idle monitor takes a synthetic prompt", async (t) => {
   assert.equal(parked, true);
   const prompts = (harness.prompts.get("monitor") ?? []).map((entry) => entry.text);
   assert.deepEqual(prompts.slice(0, 1), [
-    `You are "monitor" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: watch the swarm`,
+    `watch the swarm\n\nYou are "monitor" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
   ]);
   assert.equal(prompts.length, 2);
   assert.ok(prompts[1]?.startsWith("[tick]"));
@@ -54,9 +54,7 @@ test("only a live idle monitor takes a synthetic prompt", async (t) => {
   assert.equal(worker, false);
   assert.deepEqual(
     (harness.prompts.get("w1") ?? []).map((entry) => entry.text),
-    [
-      `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#2 coordinator: work`,
-    ],
+    [`work\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #2).`],
   );
 
   await harness.runtime.shutdown(5000);
