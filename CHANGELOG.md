@@ -8,6 +8,21 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.5.3] - 2026-12-30
+
+### Added
+
+- **Selective `workerExtensions` path list (`"none" | "load" | string[]`):** `<agentDir>/pi-swarm.json` now accepts an array of explicit extension paths for `workerExtensions`, loading only those extensions via `additionalExtensionPaths` with host-wide discovery disabled (`noExtensions: true`) so workers avoid pulling unused host tool schemas.
+- **`showBanner` opt-in for the `/swarm` overlay:** the Sierpiński π banner is now hidden by default and enabled via `"showBanner": true` in `pi-swarm.json`.
+
+### Changed
+
+- **Brief-first initial worker prompt ordering:** initial worker briefs now place the shared brief text first and move the per-worker identity footer (`You are "<name>" (spawner: ..., workspace: ..., brief: #<seq>).`) to the end of the message so workers in `tasks` and `n` batches share a byte-identical prompt prefix; the transcript viewer detects both the new trailing identity line and legacy leading lines.
+
+### Fixed
+
+- Resolved audit pass 11 findings (F89, S4–S6) in runtime handling and updated live-test coverage for `agy#` and `claude#` ACP workers.
+
 ## [0.5.2] - 2026-12-28
 
 ### Added
