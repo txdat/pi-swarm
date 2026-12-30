@@ -65,7 +65,7 @@ test("a stopped worker revives from its session file with its history and the wa
 
   assert.equal(reopened.sessionFile, sessionFile);
   assert.deepEqual(transcriptText(reopened, "user"), [
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: remember the plan`,
+    `remember the plan\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
     "#2 coordinator: @w1 resume the plan",
   ]);
   assert.deepEqual(transcriptText(reopened, "assistant"), [
@@ -272,7 +272,7 @@ test("a worker whose brief was rejected revives with a fresh session and gets th
   );
   assert.equal(
     prompts[0],
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: ${brief}`,
+    `${brief}\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
   );
   assert.match(prompts[1] ?? "", /@w1 try again/);
 });

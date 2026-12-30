@@ -48,8 +48,8 @@ test("a fork copies the source worker's conversation", async (t) => {
 
   const user = transcriptText(copy, "user");
   assert.deepEqual(user, [
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: start the work`,
-    `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#3 coordinator: finish the work`,
+    `start the work\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
+    `finish the work\n\nYou are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #3).`,
   ]);
   assert.deepEqual(transcriptText(copy, "assistant"), [
     "w1 finished the first half",
@@ -94,7 +94,7 @@ test("a fork settles an unresolved tool call on the source's trailing leaf", asy
   assert.match(settled[0].text, /swarm/);
   assert.deepEqual(transcriptText(copy, "user"), [
     "unfinished work",
-    `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: continue the call`,
+    `continue the call\n\nYou are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
   ]);
 
   await awaitRow(harness, "w2", (member) => member.state === "waiting");
@@ -161,7 +161,7 @@ test("a fork of the coordinator uses the host session's file", async (t) => {
   assert.ok(copy !== undefined);
   assert.deepEqual(transcriptText(copy, "user"), [
     "the coordinator's request",
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: take it from here`,
+    `take it from here\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
   ]);
   assert.deepEqual(transcriptText(copy, "assistant"), [
     "the coordinator's plan",

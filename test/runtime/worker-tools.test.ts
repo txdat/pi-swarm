@@ -121,11 +121,42 @@ test("two workers share a byte-identical system prompt while identity sits in ea
   );
   assert.equal(
     harness.prompts.get("w1")?.[0]?.text,
-    `You are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: work`,
+    `work\n\nYou are "w1" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
   );
   assert.equal(
     harness.prompts.get("w2")?.[0]?.text,
-    `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#3 coordinator: other work`,
+    `other work\n\nYou are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #3).`,
+  );
+});
+
+test("tasks batch places shared brief before per-worker target and identity for prompt-cache prefix sharing", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+  harness.respond([fauxAssistantMessage("done a"), fauxAssistantMessage("done b")]);
+
+  const shared = "Shared architecture spec and constraints for the whole batch.";
+  await harness.actions.add("coordinator", {
+    name: "slice",
+    brief: shared,
+    tasks: ["slice A", "slice B"],
+    model: harness.models[0],
+  });
+  await idle(harness, "slice-1");
+  await idle(harness, "slice-2");
+
+  const p1 = harness.prompts.get("slice-1")?.[0]?.text ?? "";
+  const p2 = harness.prompts.get("slice-2")?.[0]?.text ?? "";
+  const expectedPrefix = `${shared}\n\nTarget: `;
+  assert.ok(p1.startsWith(expectedPrefix), p1);
+  assert.ok(p2.startsWith(expectedPrefix), p2);
+  assert.equal(p1.slice(0, expectedPrefix.length), p2.slice(0, expectedPrefix.length));
+  assert.match(
+    p1,
+    /\n\nTarget: slice A\n\nYou are "slice-1" \(spawner: coordinator, workspace: inherit .+, brief: #\d+\)\.$/,
+  );
+  assert.match(
+    p2,
+    /\n\nTarget: slice B\n\nYou are "slice-2" \(spawner: coordinator, workspace: inherit .+, brief: #\d+\)\.$/,
   );
 });
 
@@ -440,6 +471,31 @@ test("worker session options pin tools when workerExtensions is none and pass th
   });
   await idle(loadHarness, "w1");
   assert.equal(loadHarness.options.get("w1")?.tools, undefined);
+
+  const emptyListHarness = await makeHarness({ workerExtensions: [] });
+  t.after(emptyListHarness.cleanup);
+  emptyListHarness.respond([fauxAssistantMessage("ok")]);
+  await emptyListHarness.actions.add("coordinator", {
+    name: "w1",
+    brief: "work",
+    model: "faux/faux-1",
+  });
+  await idle(emptyListHarness, "w1");
+  assert.deepEqual(
+    emptyListHarness.options.get("w1")?.tools,
+    resolveWorkerTools(undefined, "linux"),
+  );
+
+  const selectiveHarness = await makeHarness({ workerExtensions: ["/opt/ext.js"] });
+  t.after(selectiveHarness.cleanup);
+  selectiveHarness.respond([fauxAssistantMessage("ok")]);
+  await selectiveHarness.actions.add("coordinator", {
+    name: "w1",
+    brief: "work",
+    model: "faux/faux-1",
+  });
+  await idle(selectiveHarness, "w1");
+  assert.equal(selectiveHarness.options.get("w1")?.tools, undefined);
 });
 
 test("swarm(kill) warns about the helpers the killed member leaves running", async (t) => {

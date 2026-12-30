@@ -35,7 +35,7 @@ test("the swarm(add) tool result carries the brief's warnings", async (t) => {
   assert.deepEqual(
     (harness.prompts.get("w2") ?? []).map((entry) => entry.text),
     [
-      `You are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#3 coordinator: take over from @w1 please`,
+      `take over from @w1 please\n\nYou are "w2" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #3).`,
     ],
   );
 });

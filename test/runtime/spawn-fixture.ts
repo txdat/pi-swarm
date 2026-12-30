@@ -23,6 +23,7 @@ import { createSwarmActions, type ModelRef } from "../../src/extension/session.t
 import { RosterStore } from "../../src/runtime/roster.ts";
 import { createWorkerTools, type SwarmActionHandler } from "../../src/runtime/tools.ts";
 import { WorkerRuntime } from "../../src/runtime/worker-runtime.ts";
+import type { WorkerExtensions } from "../../src/runtime/worker-session.ts";
 import { WorkspaceManager } from "../../src/workspace/workspace-manager.ts";
 
 export interface SpawnSessionRequest {
@@ -35,7 +36,7 @@ export interface SpawnHarnessOptions {
   models?: FauxModelDefinition[];
   createSession?: (request: SpawnSessionRequest) => Promise<CreateAgentSessionResult>;
   beforeSession?: (name: string) => Promise<void> | void;
-  workerExtensions?: "load" | "none";
+  workerExtensions?: WorkerExtensions;
   coordinatorSessionFile?: () => string | undefined;
   setCoordinatorModel?: (ref: string) => boolean | Promise<boolean>;
   maxLiveWorkers?: number;

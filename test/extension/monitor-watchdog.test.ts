@@ -67,7 +67,7 @@ test("session shutdown clears the watchdog interval and no later tick prompts th
   assert.deepEqual(
     prompts.map((entry) => entry.text),
     [
-      `You are "monitor" (spawner: coordinator, workspace: inherit ${harness.repo}).\n#1 coordinator: watch the swarm`,
+      `watch the swarm\n\nYou are "monitor" (spawner: coordinator, workspace: inherit ${harness.repo}, brief: #1).`,
     ],
   );
 

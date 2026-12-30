@@ -73,7 +73,7 @@ Every option has a working default. Pass options to `createSwarmExtension` in SD
 |---|---|---|
 | `maxLiveWorkers` | `8` | Maximum live workers per swarm (positive integer). |
 | `shutdownTimeoutMs` | `5000` | Grace deadline (ms) before force-disposing workers on shutdown. |
-| `workerExtensions` | `"none"` | `"none"` (built-in tools + 4 swarm tools only) or `"load"` (host extensions). |
+| `workerExtensions` | `"none"` | `"none"` (built-in tools + 4 swarm tools only), `"load"` (all host extensions), or an array of extension paths to load without host discovery. |
 | `workerSkills` | `"none"` | `"none"` (monitors still get `swarm-monitor`) or `"inherit"`. |
 | `workerContextFiles` | `"none"` | `"none"` or `"inherit"` (load `AGENTS.md` / project context files). |
 | `workerThinkingLevel` | *(unset)* | Default worker thinking level (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`); overridden by `:<thinking>`. |

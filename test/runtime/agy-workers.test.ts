@@ -342,8 +342,8 @@ test("a worker on a configured ACP agent runs its command verbatim, prepends the
   const prompts = promptTexts(messages);
   assert.equal(prompts.length, 2);
   assert.ok(prompts[0]?.startsWith(ACP_PROMPT_START));
-  assert.ok(prompts[0]?.includes(`\n\nYou are "w1"`));
-  assert.ok(prompts[0]?.includes("do task 1"));
+  assert.ok(prompts[0]?.includes("\n\ndo task 1"));
+  assert.ok(prompts[0]?.includes('\n\nYou are "w1"'));
   assert.ok(prompts[1]?.includes("follow up"));
   assert.equal(prompts[1]?.includes("Agent Client Protocol (ACP)"), false);
 
@@ -371,7 +371,8 @@ test("a worker on a configured ACP agent runs its command verbatim, prepends the
     assert.equal(assistant.provider, "custom");
     const user = transcript.messages.find((message) => message.role === "user");
     assert.ok(user !== undefined);
-    assert.ok(contentText(user).startsWith('You are "w1"'));
+    assert.ok(contentText(user).startsWith("do task 1"));
+    assert.ok(contentText(user).includes('You are "w1"'));
   }
 });
 
