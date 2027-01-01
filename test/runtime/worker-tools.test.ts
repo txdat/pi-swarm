@@ -498,6 +498,42 @@ test("worker session options pin tools when workerExtensions is none and pass th
   assert.equal(selectiveHarness.options.get("w1")?.tools, undefined);
 });
 
+test("post_message terminates only a worker's warning-free [done] post", async () => {
+  const postTool = (caller: string, warnings: string[] = []) => {
+    const actions = {
+      post: async () => ({ seq: 7, mentions: [], warnings }),
+    } as unknown as SwarmActionHandler;
+    const tool = createWorkerTools({ caller, actions }).find(
+      (entry) => entry.name === "post_message",
+    );
+    assert.ok(tool !== undefined);
+    return tool;
+  };
+  const run = async (caller: string, text: string, warnings: string[] = []) => {
+    const result = await postTool(caller, warnings).execute(
+      "call",
+      { text },
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    return {
+      text: result.content.map((block) => ("text" in block ? block.text : "")).join(""),
+      terminate: result.terminate === true,
+    };
+  };
+
+  assert.deepEqual(await run("w1", "[done] finished"), { text: "#7", terminate: true });
+  assert.deepEqual(await run("w1", "progress update"), { text: "#7", terminate: false });
+  assert.deepEqual(await run("coordinator", "[done] shipped"), { text: "#7", terminate: false });
+  assert.deepEqual(await run("monitor", "[done] alert"), { text: "#7", terminate: false });
+  assert.deepEqual(await run("monitor-1", "[done] alert"), { text: "#7", terminate: false });
+  assert.deepEqual(await run("w1", "[done] @ghost", ["unknown mention @ghost"]), {
+    text: "#7\nwarn: unknown mention @ghost",
+    terminate: false,
+  });
+});
+
 test("swarm(kill) warns about the helpers the killed member leaves running", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);

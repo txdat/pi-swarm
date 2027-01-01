@@ -552,7 +552,6 @@ test("a worker's [done] result without a mention wakes the parked coordinator on
     fauxAssistantMessage([
       fauxToolCall("post_message", { text: "[done] review-feature pr2.spec.md: NEEDS CHANGES" }),
     ]),
-    fauxAssistantMessage("posted"),
   ]);
   const instance = await harness.start();
   await instance.call("swarm_wait", { since: 0 });

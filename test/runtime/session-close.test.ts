@@ -76,10 +76,7 @@ test("hibernating a done worker disposes its session once and a mention revives 
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })]),
-    fauxAssistantMessage("settled"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })])]);
   await addWorker(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
@@ -246,10 +243,7 @@ test("pending workspace cleanup skips a member whose hibernating session is stil
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })]),
-    fauxAssistantMessage("settled"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })])]);
   await addWorker(harness, { name: "w1", brief: "work", workspace: "share" });
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
@@ -303,9 +297,7 @@ test("a hibernating helper stays a workspace dependent while its session closes"
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
   harness.respond([
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] helper" })]),
-    fauxAssistantMessage("settled"),
     fauxAssistantMessage("parent acknowledged"),
-    fauxAssistantMessage("extra"),
   ]);
   await harness.runtime.spawn({
     caller: "w1",
@@ -417,10 +409,7 @@ test("hibernation completes when dispose rejects and a concurrent mention still 
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })]),
-    fauxAssistantMessage("settled"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })])]);
   await addWorker(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
@@ -463,10 +452,7 @@ test("a mention queued during a failing hibernation wakes the worker after it se
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })]),
-    fauxAssistantMessage("settled"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })])]);
   await addWorker(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
@@ -520,10 +506,7 @@ test("a concurrent kill during revival does not dispose the revived session twic
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })]),
-    fauxAssistantMessage("settled"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })])]);
   await addWorker(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
@@ -675,10 +658,7 @@ test("hibernation waits for a close that started while its stop write was pendin
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
 
-  harness.respond([
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })]),
-    fauxAssistantMessage("settled"),
-  ]);
+  harness.respond([fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] ok" })])]);
   await addWorker(harness, { name: "w1", brief: "work" });
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting");
