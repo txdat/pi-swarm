@@ -8,6 +8,16 @@ Pi shows the sections newer than the installed version under "Extension Updates"
 matching entries against `version` in `package.json`, so each release gets a `## [<version>]`
 heading.
 
+## [0.5.5] - 2027-01-01
+
+### Changed
+
+- **A worker's standalone `[done]` post ends its turn:** `post_message` now sets Pi's `terminate` hint for a non-coordinator, non-monitor worker's warning-free leading `[done]` post, so the turn settles straight into auto-park instead of paying for a closing "posted as #seq" model turn. A post with a warning keeps the next turn to fix it, and another tool call in the same batch still continues as before. `agy` 1.6.7 workers continue after `post_message` and call `swarm_wait` in the same turn for a final result, so this is a deliberate parity deviation.
+
+### Fixed
+
+- **Coordinator answers the user before parking:** the `swarm_wait` description now says parking ends the turn with no further turn, so any text to send belongs in the same message before the call and `alone` means no other tool call rather than no text; `COORDINATOR_GUIDELINES` says to reply to the user before ending a turn or parking and never to call `read_board` just to confirm an `add` or `post_message` whose result already carries `#seq`.
+
 ## [0.5.4] - 2026-12-30
 
 ### Added

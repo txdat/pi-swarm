@@ -6,6 +6,7 @@ import {
   formatChars,
   formatOmittedNotice,
   formatPostLine,
+  isDonePost,
   MAX_DELIVERED_POST_CHARS,
   MAX_POST_CHARS,
   MAX_READ_POSTS,
@@ -16,7 +17,7 @@ import {
   type WaitResult,
 } from "../board/board-store.ts";
 import type { WorkspaceMode } from "../workspace/workspace-manager.ts";
-import { clipText, MAX_BATCH_WORKERS, MAX_NAME_LENGTH } from "./names.ts";
+import { clipText, isMonitorName, MAX_BATCH_WORKERS, MAX_NAME_LENGTH } from "./names.ts";
 import type { RosterState } from "./roster.ts";
 import type { KilledWorker, SpawnedWorker } from "./worker-runtime.ts";
 
@@ -334,8 +335,17 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     label: "Post Message",
     description: `Post to the shared board as caller; text over ${formatChars(MAX_POST_CHARS)} chars is saved to a note and the board shows \`@<names> read <path>\` (a note up to ${formatChars(MAX_DELIVERED_POST_CHARS)} chars reaches a member it names, or a spawner via \`[done]\`, whole). @name, @<prefix>, or @all wakes matching members.`,
     parameters: postParameters,
-    execute: async (_toolCallId, params) =>
-      textResult(formatPost(await actions.post(caller, params.text))),
+    execute: async (_toolCallId, params) => {
+      const receipt = await actions.post(caller, params.text);
+      const result = textResult(formatPost(receipt));
+      // A warning needs a next turn to fix; otherwise a standalone [done] ends the worker's run.
+      const workerDone =
+        caller !== "coordinator" &&
+        !isMonitorName(caller) &&
+        isDonePost(params.text) &&
+        receipt.warnings.length === 0;
+      return workerDone ? { ...result, terminate: true } : result;
+    },
   };
 
   const readBoard: ToolDefinition<typeof readParameters> = {
@@ -363,7 +373,7 @@ export const createWorkerTools = (binding: WorkerToolBinding): ToolDefinition[] 
     name: "swarm_wait",
     label: "Swarm Wait",
     description:
-      "Park on posts after your read cursor, or after `since` if it is later (`mentions_only` default true, or false when `from` is set to wait on specific members); never returns posts you already read (re-read with `read_board`). Returns unread posts or parked status immediately; parking ends your turn, so call it last and alone (never `sleep`).",
+      "Park on posts after your read cursor, or after `since` if it is later (`mentions_only` default true, or false when `from` is set to wait on specific members); never returns posts you already read (re-read with `read_board`). Returns unread posts or parked status immediately. Parking ends your turn with no further turn after it, so put any text you need to send in the same message before this call. Call it last and alone: no other tool call in the batch, though text before it is fine (never `sleep`).",
     parameters: waitParameters,
     execute: async (_toolCallId, params) => {
       const wait = actions.wait(caller, params.since, params.mentions_only, params.from);

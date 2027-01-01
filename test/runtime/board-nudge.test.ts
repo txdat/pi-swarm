@@ -46,7 +46,6 @@ test("a busy worker is told of new mentions before its next request and reads th
         stopReason: "toolUse",
       });
     },
-    fauxAssistantMessage("finished"),
   ]);
   await spawn(harness);
   await settled(harness);

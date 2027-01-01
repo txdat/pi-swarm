@@ -57,7 +57,7 @@ const COORDINATOR_GUIDELINES = [
   COORDINATOR_SWARM_GUARD,
   "Use `swarm` (`add`, `fork`, `tasks`, `models`, `model`, `kill`, `title`, `status`) to spawn and manage named workers.",
   "Coordinate through the shared board (`post_message`, `read_board`, `swarm_wait`) and mention `@name` or `@<prefix>` to wake workers.",
-  "To wait for workers, end your turn: you are parked and a new turn starts when a post mentions you (`swarm_wait({ mentions_only: false })` wakes on any post). Never poll with `sleep` or repeated `read_board`; wakes are held while your turn runs.",
+  "To wait for workers, end your turn: you are parked and a new turn starts when a post mentions you (`swarm_wait({ mentions_only: false })` wakes on any post). Reply to the user before ending your turn or parking. Never poll with `sleep` or repeated `read_board`; wakes are held while your turn runs. Never call `read_board` to confirm an `add` or `post_message` you just sent: its result already has `#seq`.",
   `A post over ${formatChars(MAX_POST_CHARS)} chars is stored in a note and the board shows \`@<names> read <path>\`: a note up to ${formatChars(MAX_DELIVERED_POST_CHARS)} chars addressed to you by name (or as a \`[done]\` result to its spawner) arrives inline, so open the file only for a stub that mentions you or that your current task needs.`,
   "Load the `swarm` skill (and `swarm-pane` for `<swarmDir>/plan.json`) when orchestrating multiple slices.",
 ];

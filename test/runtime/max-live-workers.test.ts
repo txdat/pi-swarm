@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
 import { test } from "node:test";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { BoardStore } from "../../src/board/board-store.ts";
 import { createSwarmActions, type ModelRef } from "../../src/extension/session.ts";
 import { RosterStore } from "../../src/runtime/roster.ts";
@@ -354,14 +354,16 @@ test("auto-hibernates idle [done] workers to stopped when maxLiveWorkers is reac
   t.after(harness.cleanup);
 
   harness.respond([
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] round 1 from w1" })]),
-    fauxAssistantMessage("w1 finished round 1"),
+    fauxAssistantMessage([
+      fauxText("w1 finished round 1"),
+      fauxToolCall("post_message", { text: "[done] round 1 from w1" }),
+    ]),
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] round 1 from w2" })]),
-    fauxAssistantMessage("w2 finished round 1"),
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] work from w3" })]),
-    fauxAssistantMessage("w3 finished"),
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] round 2 from w1" })]),
-    fauxAssistantMessage("w1 finished round 2"),
+    fauxAssistantMessage([
+      fauxText("w1 finished round 2"),
+      fauxToolCall("post_message", { text: "[done] round 2 from w1" }),
+    ]),
   ]);
 
   await harness.actions.add("coordinator", {
@@ -449,10 +451,11 @@ test("auto-hibernating a worker parked with swarm_wait({ from }) preserves its f
   harness.respond([
     // w2 never posts [done], so only w1 is ever eligible for auto-hibernation.
     fauxAssistantMessage("w2 working"),
-    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] round 1 from w1" })]),
-    fauxAssistantMessage([fauxToolCall("swarm_wait", { since: 4, from: ["w2"] })]),
+    fauxAssistantMessage([
+      fauxToolCall("post_message", { text: "[done] round 1 from w1" }),
+      fauxToolCall("swarm_wait", { since: 4, from: ["w2"] }),
+    ]),
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] work from w3" })]),
-    fauxAssistantMessage("w3 finished"),
     fauxAssistantMessage("w1 revived"),
   ]);
 
@@ -567,9 +570,7 @@ test("reclaimSlots skips an ineligible oldest candidate (missing sessionFile) an
 
   harness.respond([
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] w1 done" })]),
-    fauxAssistantMessage("w1 ok"),
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] w2 done" })]),
-    fauxAssistantMessage("w2 ok"),
     fauxAssistantMessage("w3 ok"),
   ]);
 
@@ -626,7 +627,6 @@ test("a failed roster write during hibernation keeps the live session intact", a
 
   harness.respond([
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] w1 done" })]),
-    fauxAssistantMessage("w1 ok"),
     fauxAssistantMessage("w1 round 2"),
   ]);
 
@@ -680,7 +680,6 @@ test("switchModel racing with hibernation cleanly switches the stopped worker wi
 
   harness.respond([
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] w1 done" })]),
-    fauxAssistantMessage("w1 ok"),
   ]);
 
   await harness.actions.add("coordinator", {

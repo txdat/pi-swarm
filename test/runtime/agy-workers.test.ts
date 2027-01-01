@@ -1306,7 +1306,6 @@ test("unsupported agy uses fail without changing the swarm", { timeout: 15_000 }
   await settledPi(harness, "p1");
   harness.respond([
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] p2 done" })]),
-    fauxAssistantMessage("settled"),
   ]);
   await addWorker(harness, { name: "p2", brief: "stand by" });
   await idle(harness, "p2");

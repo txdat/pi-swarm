@@ -780,6 +780,47 @@ test("a worker that posts its result, or parks itself, sends no silent-worker no
   );
 });
 
+test("a worker's standalone [done] post ends its turn without another model turn, and a mention still wakes it", async (t) => {
+  const harness = await createSpawnHarness();
+  t.after(harness.cleanup);
+
+  harness.respond([
+    fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] result" })]),
+  ]);
+  await add(harness, { name: "w1", brief: "work" });
+  await idle(harness, "w1");
+  const session = harness.sessions.get("w1");
+  assert.ok(session !== undefined);
+  assert.equal(session.messages.at(-1)?.role, "toolResult");
+  assert.equal(session.state.messages.filter((message) => message.role === "assistant").length, 1);
+  const parked = await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  assert.notEqual(parked.parkedOn, null);
+  const posts = await readBoardFile(harness.swarmDir);
+  assert.deepEqual(
+    posts.filter((post) => post.member === "w1").map((post) => post.text),
+    ["[done] result"],
+  );
+  assert.equal(
+    posts.some((post) => post.text.includes("without posting a result")),
+    false,
+  );
+
+  harness.respond([fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] woken" })])]);
+  await harness.runtime.post("coordinator", "@w1 follow up");
+  await waitFor(
+    () => harness.prompts.get("w1")?.length ?? 0,
+    (count) => count === 2,
+    "the follow-up prompt",
+  );
+  await idle(harness, "w1");
+  await awaitRow(harness, "w1", (member) => member.state === "waiting");
+  const after = await readBoardFile(harness.swarmDir);
+  assert.deepEqual(
+    after.filter((post) => post.member === "w1").map((post) => post.text),
+    ["[done] result", "[done] woken"],
+  );
+});
+
 test("a helper's unmentioned [done] result wakes its parked spawner once, with the post (#144)", async (t) => {
   const harness = await createSpawnHarness();
   t.after(harness.cleanup);
@@ -792,10 +833,8 @@ test("a helper's unmentioned [done] result wakes its parked spawner once, with t
   await idle(harness, "w1");
   await awaitRow(harness, "w1", (member) => member.state === "waiting" && member.parkedOn !== null);
 
-  // The helper's turn and w1's wake turn may interleave, so their closing steps are identical.
   harness.respond([
     fauxAssistantMessage([fauxToolCall("post_message", { text: "[done] helper result" })]),
-    fauxAssistantMessage("ok"),
     fauxAssistantMessage("ok"),
   ]);
   await harness.actions.add("w1", { name: "h1", brief: "help", model: MODEL });
@@ -838,7 +877,6 @@ test("a helper's long [done] result reaches its spawner whole, while the board k
   const report = `[done] ${"r".repeat(3000)} report-tail`;
   harness.respond([
     fauxAssistantMessage([fauxToolCall("post_message", { text: report })]),
-    fauxAssistantMessage("ok"),
     fauxAssistantMessage("ok"),
   ]);
   await harness.actions.add("w1", { name: "h1", brief: "help", model: MODEL });
