@@ -89,7 +89,7 @@ Every option has a working default. Pass options to `createSwarmExtension` in SD
 - `thinkingConfigId` *(optional)* — ACP `session/set_config_option` `configId` for `:<thinking>` and `workerThinkingLevel` (built-in `agy`: `"thought_level"`); when omitted, global `workerThinkingLevel` is skipped and an explicit `:<thinking>` suffix is rejected before changing state.
 - `steer` *(optional)* — `"inject"` (default; mid-turn `@mention` joins the active turn as another prompt) or `"queue"` (waits for the active turn to finish).
 
-Example `<agentDir>/pi-swarm.json`, where `claude` runs Claude Code through the [`claude-acp`](https://github.com/txdat/dev-stack/tree/main/plugins/claude-acp) bridge (its README covers the build and login), so a worker's model is `claude#haiku` or `claude#sonnet:high`:
+Example `<agentDir>/pi-swarm.json`, where `claude` runs Claude Code through the [`claude-acp`](https://github.com/txdat/claude-acp) bridge (its README covers the build and login), so a worker's model is `claude#haiku` or `claude#sonnet:high`:
 
 ```json
 {
@@ -100,7 +100,7 @@ Example `<agentDir>/pi-swarm.json`, where `claude` runs Claude Code through the 
     "claude": {
       "command": [
         "node",
-        "$DEV_STACK/plugins/claude-acp/dist/claude-acp.js",
+        "$CLAUDE_ACP/dist/claude-acp.js",
         "--plugin-dir",
         "$DEV_STACK/dist/dev"
       ],
